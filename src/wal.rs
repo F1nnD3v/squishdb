@@ -245,17 +245,26 @@ impl WalOp {
 
     fn read_binary(buf: &[u8], pos: &mut usize) -> Result<Self> {
         let tag = read_u8(buf, pos)?;
+        let rem = |p: usize| buf.len().saturating_sub(p);
         match tag {
             1 => {
                 let id = read_uvarint(buf, pos)? as u32;
                 let name = read_str(buf, pos)?;
                 let next_rowid = read_zigzag_varint(buf, pos)?;
-                let cb_len = read_uvarint(buf, pos)? as usize;
+                let cb_len = usize::try_from(read_uvarint(buf, pos)?)
+                    .map_err(|_| Error::Corruption("WAL cluster_by length overflow".into()))?;
+                if cb_len > rem(*pos) {
+                    return Err(Error::Corruption("WAL cluster_by count exceeds payload".into()));
+                }
                 let mut cluster_by = Vec::with_capacity(cb_len);
                 for _ in 0..cb_len {
                     cluster_by.push(read_str(buf, pos)?);
                 }
-                let ncols = read_uvarint(buf, pos)? as usize;
+                let ncols = usize::try_from(read_uvarint(buf, pos)?)
+                    .map_err(|_| Error::Corruption("WAL columns length overflow".into()))?;
+                if ncols > rem(*pos) {
+                    return Err(Error::Corruption("WAL column count exceeds payload".into()));
+                }
                 let mut columns = Vec::with_capacity(ncols);
                 for _ in 0..ncols {
                     columns.push(read_col_def(buf, pos)?);
@@ -274,22 +283,38 @@ impl WalOp {
                 let id = read_uvarint(buf, pos)? as u32;
                 let name = read_str(buf, pos)?;
                 let next_rowid = read_zigzag_varint(buf, pos)?;
-                let cb_len = read_uvarint(buf, pos)? as usize;
+                let cb_len = usize::try_from(read_uvarint(buf, pos)?)
+                    .map_err(|_| Error::Corruption("WAL cluster_by length overflow".into()))?;
+                if cb_len > rem(*pos) {
+                    return Err(Error::Corruption("WAL cluster_by count exceeds payload".into()));
+                }
                 let mut cluster_by = Vec::with_capacity(cb_len);
                 for _ in 0..cb_len {
                     cluster_by.push(read_str(buf, pos)?);
                 }
-                let ncols = read_uvarint(buf, pos)? as usize;
+                let ncols = usize::try_from(read_uvarint(buf, pos)?)
+                    .map_err(|_| Error::Corruption("WAL columns length overflow".into()))?;
+                if ncols > rem(*pos) {
+                    return Err(Error::Corruption("WAL column count exceeds payload".into()));
+                }
                 let mut columns = Vec::with_capacity(ncols);
                 for _ in 0..ncols {
                     columns.push(read_col_def(buf, pos)?);
                 }
-                let nchk = read_uvarint(buf, pos)? as usize;
+                let nchk = usize::try_from(read_uvarint(buf, pos)?)
+                    .map_err(|_| Error::Corruption("WAL check_constraints length overflow".into()))?;
+                if nchk > rem(*pos) {
+                    return Err(Error::Corruption("WAL check count exceeds payload".into()));
+                }
                 let mut check_constraints = Vec::with_capacity(nchk);
                 for _ in 0..nchk {
                     check_constraints.push(read_check_constraint(buf, pos)?);
                 }
-                let nfk = read_uvarint(buf, pos)? as usize;
+                let nfk = usize::try_from(read_uvarint(buf, pos)?)
+                    .map_err(|_| Error::Corruption("WAL foreign_keys length overflow".into()))?;
+                if nfk > rem(*pos) {
+                    return Err(Error::Corruption("WAL FK count exceeds payload".into()));
+                }
                 let mut foreign_keys = Vec::with_capacity(nfk);
                 for _ in 0..nfk {
                     foreign_keys.push(read_foreign_key(buf, pos)?);
@@ -307,11 +332,19 @@ impl WalOp {
             2 => Ok(WalOp::DropTable(read_str(buf, pos)?)),
             3 | 5 => {
                 let table_name = read_str(buf, pos)?;
-                let nrows = read_uvarint(buf, pos)? as usize;
+                let nrows = usize::try_from(read_uvarint(buf, pos)?)
+                    .map_err(|_| Error::Corruption("WAL row count overflow".into()))?;
+                if nrows > rem(*pos) {
+                    return Err(Error::Corruption("WAL row count exceeds payload".into()));
+                }
                 let mut rows = Vec::with_capacity(nrows);
                 for _ in 0..nrows {
                     let rowid = read_zigzag_varint(buf, pos)?;
-                    let nvals = read_uvarint(buf, pos)? as usize;
+                    let nvals = usize::try_from(read_uvarint(buf, pos)?)
+                        .map_err(|_| Error::Corruption("WAL value count overflow".into()))?;
+                    if nvals > rem(*pos) {
+                        return Err(Error::Corruption("WAL value count exceeds payload".into()));
+                    }
                     let mut values = Vec::with_capacity(nvals);
                     for _ in 0..nvals {
                         values.push(Value::read_binary(buf, pos)?);
@@ -326,7 +359,11 @@ impl WalOp {
             }
             4 => {
                 let table_name = read_str(buf, pos)?;
-                let n = read_uvarint(buf, pos)? as usize;
+                let n = usize::try_from(read_uvarint(buf, pos)?)
+                    .map_err(|_| Error::Corruption("WAL delete count overflow".into()))?;
+                if n > rem(*pos) {
+                    return Err(Error::Corruption("WAL delete count exceeds payload".into()));
+                }
                 let mut rowids = Vec::with_capacity(n);
                 for _ in 0..n {
                     rowids.push(read_zigzag_varint(buf, pos)?);
@@ -343,7 +380,11 @@ impl WalOp {
                 let table_name = read_str(buf, pos)?;
                 let kind = IndexKind::from_u8(read_u8(buf, pos)?)?;
                 let unique = read_u8(buf, pos)? != 0;
-                let clen = read_uvarint(buf, pos)? as usize;
+                let clen = usize::try_from(read_uvarint(buf, pos)?)
+                    .map_err(|_| Error::Corruption("WAL index column count overflow".into()))?;
+                if clen > rem(*pos) {
+                    return Err(Error::Corruption("WAL index column count exceeds payload".into()));
+                }
                 let mut columns = Vec::with_capacity(clen);
                 let mut desc = Vec::with_capacity(clen);
                 for _ in 0..clen {
@@ -362,7 +403,11 @@ impl WalOp {
             7 => Ok(WalOp::DropIndex(read_str(buf, pos)?)),
             8 => {
                 let table_name = read_str(buf, pos)?;
-                let n = read_uvarint(buf, pos)? as usize;
+                let n = usize::try_from(read_uvarint(buf, pos)?)
+                    .map_err(|_| Error::Corruption("WAL cluster_by count overflow".into()))?;
+                if n > rem(*pos) {
+                    return Err(Error::Corruption("WAL cluster_by count exceeds payload".into()));
+                }
                 let mut cluster_by = Vec::with_capacity(n);
                 for _ in 0..n {
                     cluster_by.push(read_str(buf, pos)?);
@@ -380,12 +425,20 @@ impl WalOp {
             12 => {
                 let table_name = read_str(buf, pos)?;
                 let column = read_col_def(buf, pos)?;
-                let nchk = read_uvarint(buf, pos)? as usize;
+                let nchk = usize::try_from(read_uvarint(buf, pos)?)
+                    .map_err(|_| Error::Corruption("WAL check count overflow".into()))?;
+                if nchk > rem(*pos) {
+                    return Err(Error::Corruption("WAL check count exceeds payload".into()));
+                }
                 let mut check_constraints = Vec::with_capacity(nchk);
                 for _ in 0..nchk {
                     check_constraints.push(read_check_constraint(buf, pos)?);
                 }
-                let nfk = read_uvarint(buf, pos)? as usize;
+                let nfk = usize::try_from(read_uvarint(buf, pos)?)
+                    .map_err(|_| Error::Corruption("WAL FK count overflow".into()))?;
+                if nfk > rem(*pos) {
+                    return Err(Error::Corruption("WAL FK count exceeds payload".into()));
+                }
                 let mut foreign_keys = Vec::with_capacity(nfk);
                 for _ in 0..nfk {
                     foreign_keys.push(read_foreign_key(buf, pos)?);
@@ -420,6 +473,7 @@ pub struct WalFile {
     path: PathBuf,
     file: Option<File>,
     read_only: bool,
+    scratch: Vec<u8>,
 }
 
 impl WalFile {
@@ -431,25 +485,36 @@ impl WalFile {
 
     pub fn open(db_path: &Path) -> Result<Self> {
         let path = Self::wal_path_for(db_path);
+        let existed = path.exists();
         let file = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
+            .truncate(false)
             .open(&path)?;
+        if !existed {
+            crate::lock::sync_parent_dir(&path);
+        }
         Ok(WalFile {
             path,
             file: Some(file),
             read_only: false,
+            scratch: Vec::new(),
         })
     }
 
     pub fn open_readonly(db_path: &Path) -> Result<Self> {
         let path = Self::wal_path_for(db_path);
-        let file = OpenOptions::new().read(true).open(&path).ok();
+        let file = match OpenOptions::new().read(true).open(&path) {
+            Ok(f) => Some(f),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(Error::Io(e)),
+        };
         Ok(WalFile {
             path,
             file,
             read_only: true,
+            scratch: Vec::new(),
         })
     }
 
@@ -498,11 +563,21 @@ impl WalFile {
             if hasher.finalize() != expected_crc {
                 break;
             }
+            if base_gen > current_gen {
+                return Err(Error::Corruption(format!(
+                    "WAL frame generation {} exceeds database generation {}",
+                    base_gen, current_gen
+                )));
+            }
             pos = payload_end;
 
-            if base_gen >= current_gen {
+            if base_gen == current_gen {
                 let mut p = 0usize;
-                let num_ops = read_uvarint(payload, &mut p)? as usize;
+                let num_ops = usize::try_from(read_uvarint(payload, &mut p)?)
+                    .map_err(|_| Error::Corruption("WAL op count overflow".into()))?;
+                if num_ops > payload.len().saturating_sub(p) {
+                    return Err(Error::Corruption("WAL op count exceeds payload".into()));
+                }
                 let mut ops = Vec::with_capacity(num_ops);
                 for _ in 0..num_ops {
                     ops.push(WalOp::read_binary(payload, &mut p)?);
@@ -523,27 +598,41 @@ impl WalFile {
         if ops.is_empty() {
             return Ok(());
         }
-        let mut payload = Vec::new();
-        write_uvarint(ops.len() as u64, &mut payload);
+        self.scratch.clear();
+        self.scratch.resize(20, 0);
+        write_uvarint(ops.len() as u64, &mut self.scratch);
         for op in ops {
-            op.write_binary(&mut payload);
+            op.write_binary(&mut self.scratch);
         }
-        let mut header = [0u8; 20];
-        header[0..4].copy_from_slice(WAL_MAGIC);
-        header[4..12].copy_from_slice(&base_generation.to_le_bytes());
-        header[12..16].copy_from_slice(&(payload.len() as u32).to_le_bytes());
-        let mut hasher = crc32fast::Hasher::new();
-        hasher.update(&header[0..16]);
-        hasher.update(&payload);
-        let crc = hasher.finalize();
-        header[16..20].copy_from_slice(&crc.to_le_bytes());
+        let payload_len = self.scratch.len() - 20;
+        let payload_len_u32 = u32::try_from(payload_len)
+            .map_err(|_| Error::InvalidData("WAL frame payload exceeds 4 GiB".into()))?;
 
-        let f = self.file.as_mut().unwrap();
-        f.seek(SeekFrom::End(0))?;
-        f.write_all(&header)?;
-        f.write_all(&payload)?;
+        self.scratch[0..4].copy_from_slice(WAL_MAGIC);
+        self.scratch[4..12].copy_from_slice(&base_generation.to_le_bytes());
+        self.scratch[12..16].copy_from_slice(&payload_len_u32.to_le_bytes());
+        let mut hasher = crc32fast::Hasher::new();
+        hasher.update(&self.scratch[0..16]);
+        hasher.update(&self.scratch[20..]);
+        let crc = hasher.finalize();
+        self.scratch[16..20].copy_from_slice(&crc.to_le_bytes());
+
+        let f = self.file.as_mut().ok_or_else(|| {
+            Error::Io(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "WAL file handle is closed",
+            ))
+        })?;
+        let pre_len = f.seek(SeekFrom::End(0))?;
+        if let Err(e) = f.write_all(&self.scratch) {
+            let _ = f.set_len(pre_len);
+            return Err(Error::Io(e));
+        }
         if sync {
-            f.sync_data()?;
+            if let Err(e) = f.sync_data() {
+                let _ = f.set_len(pre_len);
+                return Err(Error::Io(e));
+            }
         }
         Ok(())
     }
@@ -567,16 +656,20 @@ impl WalFile {
         Ok(())
     }
 
-    pub fn remove_if_empty(&self) {
+    pub fn remove_if_empty(&mut self) {
         if self.read_only {
             return;
         }
-        if let Some(f) = self.file.as_ref() {
-            if let Ok(meta) = f.metadata() {
-                if meta.len() == 0 {
-                    let _ = std::fs::remove_file(&self.path);
-                }
-            }
+        let is_empty = self
+            .file
+            .as_ref()
+            .and_then(|f| f.metadata().ok())
+            .map(|m| m.len() == 0)
+            .unwrap_or(false);
+        if is_empty {
+            // Close the OS handle before unlinking so Windows does not leave a delete-pending file.
+            let _ = self.file.take();
+            let _ = std::fs::remove_file(&self.path);
         }
     }
 

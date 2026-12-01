@@ -9,9 +9,14 @@ use squishdb::types::{ColumnDef, ColumnType, Error, Result, Value};
 use squishdb::{migrate_sqlite, Database, DbOptions, MigrateOptions, QueryResult};
 
 const MAX_STREAM_ITEM_BYTES: usize = 256 * 1024 * 1024; // 256 MiB safety cap
+const MAX_STREAM_IDENT_BYTES: usize = 65_536;
+const MAX_STREAM_COLS: usize = 65_536;
 
 fn print_usage() {
-    eprintln!("SquishDB v0.5.0-alpha.1, a compressed single-file SQL database.");
+    eprintln!(
+        "SquishDB v{}, a compressed single-file SQL database.",
+        env!("CARGO_PKG_VERSION")
+    );
     eprintln!();
     eprintln!("Usage:");
     eprintln!("  squishdb <file.sqdb>                                  Interactive SQL REPL");
@@ -28,15 +33,25 @@ fn print_usage() {
     eprintln!("Profiles: fast | balanced (default) | max | none");
 }
 
-/// Returns true if `sql` has a top-level terminating `;` outside single/double quotes and `--` comments.
+/// Returns true if `sql` has a top-level terminating `;` outside quotes and `--` / `/* ... */` comments.
 fn has_complete_statement(sql: &str) -> bool {
     let bytes = sql.as_bytes();
     let mut i = 0usize;
     let mut in_single = false;
     let mut in_double = false;
+    let mut in_block_comment = false;
     let mut last_non_ws = b'\0';
     while i < bytes.len() {
         let b = bytes[i];
+        if in_block_comment {
+            if b == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                in_block_comment = false;
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
         if in_single {
             if b == b'\'' {
                 if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
@@ -65,6 +80,11 @@ fn has_complete_statement(sql: &str) -> bool {
             }
             continue;
         }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            in_block_comment = true;
+            i += 2;
+            continue;
+        }
         if b == b'\'' {
             in_single = true;
             last_non_ws = b;
@@ -76,15 +96,19 @@ fn has_complete_statement(sql: &str) -> bool {
         }
         i += 1;
     }
-    !in_single && !in_double && last_non_ws == b';'
+    !in_single && !in_double && !in_block_comment && last_non_ws == b';'
 }
 
-fn parse_profile(s: &str) -> CompressionProfile {
+fn parse_profile(s: &str) -> Result<CompressionProfile> {
     match s.to_ascii_lowercase().as_str() {
-        "fast" => CompressionProfile::Fast,
-        "max" => CompressionProfile::Max,
-        "none" => CompressionProfile::None,
-        _ => CompressionProfile::Balanced,
+        "fast" => Ok(CompressionProfile::Fast),
+        "balanced" => Ok(CompressionProfile::Balanced),
+        "max" => Ok(CompressionProfile::Max),
+        "none" => Ok(CompressionProfile::None),
+        other => Err(Error::InvalidData(format!(
+            "Invalid compression profile '{}' (expected: fast, balanced, max, none)",
+            other
+        ))),
     }
 }
 
@@ -126,12 +150,17 @@ fn run_repl(db_path: &Path) -> Result<()> {
                 break;
             }
             if trimmed.eq_ignore_ascii_case(".stats") {
-                println!("{}", db.stats()?.format_report());
+                match db.stats() {
+                    Ok(s) => println!("{}", s.format_report()),
+                    Err(e) => eprintln!("Error: {}", e),
+                }
                 continue;
             }
             if trimmed.eq_ignore_ascii_case(".vacuum") {
-                db.vacuum()?;
-                println!("VACUUM complete.");
+                match db.vacuum() {
+                    Ok(()) => println!("VACUUM complete."),
+                    Err(e) => eprintln!("Error: {}", e),
+                }
                 continue;
             }
             if trimmed.eq_ignore_ascii_case(".tables") {
@@ -153,6 +182,13 @@ fn run_repl(db_path: &Path) -> Result<()> {
             buffer.clear();
             let _ = stdout.flush();
         }
+    }
+    if !buffer.trim().is_empty() {
+        match db.execute(&buffer) {
+            Ok(res) => print_query_results(&res),
+            Err(e) => eprintln!("Error: {}", e),
+        }
+        let _ = stdout.flush();
     }
     if db.is_dirty() && !db.in_transaction() {
         db.checkpoint()?;
@@ -191,15 +227,33 @@ fn run_import_bin(
     let mut reader = BufReader::with_capacity(1 << 20, stdin.lock());
 
     let name_len = read_u32_le(&mut reader)? as usize;
+    if name_len == 0 || name_len > MAX_STREAM_IDENT_BYTES {
+        return Err(Error::InvalidData(format!(
+            "Invalid stream table name length: {}",
+            name_len
+        )));
+    }
     let mut name_buf = vec![0u8; name_len];
     reader.read_exact(&mut name_buf)?;
     let table_name = String::from_utf8(name_buf)
         .map_err(|e| Error::InvalidData(format!("Invalid table name UTF-8: {}", e)))?;
 
     let num_cols = read_u32_le(&mut reader)? as usize;
+    if num_cols == 0 || num_cols > MAX_STREAM_COLS {
+        return Err(Error::InvalidData(format!(
+            "Invalid stream column count: {}",
+            num_cols
+        )));
+    }
     let mut cols = Vec::with_capacity(num_cols);
     for _ in 0..num_cols {
         let clen = read_u32_le(&mut reader)? as usize;
+        if clen == 0 || clen > MAX_STREAM_IDENT_BYTES {
+            return Err(Error::InvalidData(format!(
+                "Invalid stream column name length: {}",
+                clen
+            )));
+        }
         let mut cbuf = vec![0u8; clen];
         reader.read_exact(&mut cbuf)?;
         let cname = String::from_utf8(cbuf)
@@ -300,13 +354,19 @@ fn run_export_bin(db_path: &Path, table_name: &str) -> Result<()> {
                     w.write_all(&f.to_bits().to_le_bytes())?;
                 }
                 Value::Text(s) => {
+                    let len = u32::try_from(s.len()).map_err(|_| {
+                        Error::InvalidData("Exported text value exceeds 4 GiB binary limit".into())
+                    })?;
                     w.write_all(&[3u8])?;
-                    w.write_all(&(s.len() as u32).to_le_bytes())?;
+                    w.write_all(&len.to_le_bytes())?;
                     w.write_all(s.as_bytes())?;
                 }
                 Value::Blob(b) => {
+                    let len = u32::try_from(b.len()).map_err(|_| {
+                        Error::InvalidData("Exported blob value exceeds 4 GiB binary limit".into())
+                    })?;
                     w.write_all(&[4u8])?;
-                    w.write_all(&(b.len() as u32).to_le_bytes())?;
+                    w.write_all(&len.to_le_bytes())?;
                     w.write_all(b)?;
                 }
             }
@@ -319,13 +379,14 @@ fn run_export_bin(db_path: &Path, table_name: &str) -> Result<()> {
 fn run_bench_lookup(db_path: &Path) -> Result<()> {
     let mut db = Database::open(db_path)?;
     let stdin = io::stdin();
-    let queries: Vec<String> = stdin
-        .lock()
-        .lines()
-        .filter_map(|l| l.ok())
-        .map(|l| l.trim().to_string())
-        .filter(|l| !l.is_empty())
-        .collect();
+    let mut queries = Vec::new();
+    for line_res in stdin.lock().lines() {
+        let line = line_res?;
+        let trimmed = line.trim();
+        if !trimmed.is_empty() {
+            queries.push(trimmed.to_string());
+        }
+    }
 
     let t0 = Instant::now();
     let mut total_rows = 0usize;
@@ -364,11 +425,11 @@ fn main() {
 
     let res = match args[1].as_str() {
         "stats" => {
-            if args.len() < 3 {
+            if args.len() != 3 {
                 print_usage();
                 std::process::exit(1);
             }
-            Database::open(&args[2]).and_then(|db| {
+            Database::open_readonly(&args[2]).and_then(|db| {
                 println!("{}", db.stats()?.format_report());
                 Ok(())
             })
@@ -382,61 +443,112 @@ fn main() {
             let dst = Path::new(&args[3]);
             let mut mopts = MigrateOptions::default();
             let mut cluster_map: HashMap<String, Vec<String>> = HashMap::new();
+            let mut parse_err: Option<Error> = None;
             let mut i = 4;
             while i < args.len() {
                 match args[i].as_str() {
-                    "--profile" if i + 1 < args.len() => {
-                        mopts.compression = parse_profile(&args[i + 1]);
+                    "--profile" => {
+                        if i + 1 >= args.len() {
+                            parse_err = Some(Error::InvalidData("Missing value for --profile".into()));
+                            break;
+                        }
+                        match parse_profile(&args[i + 1]) {
+                            Ok(p) => mopts.compression = p,
+                            Err(e) => {
+                                parse_err = Some(e);
+                                break;
+                            }
+                        }
                         i += 1;
                     }
-                    "--threads" if i + 1 < args.len() => {
-                        mopts.parallel_workers = args[i + 1].parse().unwrap_or(0);
+                    "--threads" => {
+                        if i + 1 >= args.len() {
+                            parse_err = Some(Error::InvalidData("Missing value for --threads".into()));
+                            break;
+                        }
+                        match args[i + 1].parse::<usize>() {
+                            Ok(n) => mopts.parallel_workers = n,
+                            Err(_) => {
+                                parse_err = Some(Error::InvalidData(format!(
+                                    "Invalid --threads value: '{}'",
+                                    args[i + 1]
+                                )));
+                                break;
+                            }
+                        }
                         i += 1;
                     }
-                    "--cluster" if i + 1 < args.len() => {
+                    "--cluster" => {
+                        if i + 1 >= args.len() {
+                            parse_err = Some(Error::InvalidData("Missing value for --cluster".into()));
+                            break;
+                        }
                         if let Some((tbl, cols)) = args[i + 1].split_once(':') {
                             let list: Vec<String> = cols
                                 .split(',')
                                 .map(|s| s.trim().to_string())
                                 .filter(|s| !s.is_empty())
                                 .collect();
+                            if tbl.trim().is_empty() || list.is_empty() {
+                                parse_err = Some(Error::InvalidData(format!(
+                                    "Invalid --cluster spec '{}' (expected table:col1,col2)",
+                                    args[i + 1]
+                                )));
+                                break;
+                            }
                             cluster_map.insert(tbl.trim().to_ascii_lowercase(), list);
+                        } else {
+                            parse_err = Some(Error::InvalidData(format!(
+                                "Invalid --cluster spec '{}' (expected table:col1,col2)",
+                                args[i + 1]
+                            )));
+                            break;
                         }
                         i += 1;
                     }
-                    _ => {}
+                    unknown => {
+                        parse_err = Some(Error::InvalidData(format!(
+                            "Unknown migrate option: '{}'",
+                            unknown
+                        )));
+                        break;
+                    }
                 }
                 i += 1;
             }
-            mopts.cluster_by = cluster_map;
-            let t0 = Instant::now();
-            migrate_sqlite(src, dst, mopts).map(|rep| {
-                let ratio = if rep.sqdb_bytes > 0 {
-                    (rep.sqlite_bytes as f64) / (rep.sqdb_bytes as f64)
-                } else {
-                    1.0
-                };
-                println!(
-                    "Migrated {} tables, {} indexes, {} rows in {:.2}s: {} bytes -> {} bytes ({:.2}x smaller)",
-                    rep.tables_migrated,
-                    rep.indexes_migrated,
-                    rep.total_rows,
-                    t0.elapsed().as_secs_f64(),
-                    rep.sqlite_bytes,
-                    rep.sqdb_bytes,
-                    ratio
-                );
-            })
+            if let Some(e) = parse_err {
+                Err(e)
+            } else {
+                mopts.cluster_by = cluster_map;
+                let t0 = Instant::now();
+                migrate_sqlite(src, dst, mopts).map(|rep| {
+                    let ratio = if rep.sqdb_bytes > 0 {
+                        (rep.sqlite_bytes as f64) / (rep.sqdb_bytes as f64)
+                    } else {
+                        1.0
+                    };
+                    println!(
+                        "Migrated {} tables, {} indexes, {} rows in {:.2}s: {} bytes -> {} bytes ({:.2}x smaller)",
+                        rep.tables_migrated,
+                        rep.indexes_migrated,
+                        rep.total_rows,
+                        t0.elapsed().as_secs_f64(),
+                        rep.sqlite_bytes,
+                        rep.sqdb_bytes,
+                        ratio
+                    );
+                })
+            }
         }
         "import-bin" => {
-            if args.len() < 3 {
+            if args.len() < 3 || args.len() > 5 {
                 print_usage();
                 std::process::exit(1);
             }
-            let profile = args
-                .get(3)
-                .map(|s| parse_profile(s))
-                .unwrap_or(CompressionProfile::Balanced);
+            let profile_res = match args.get(3) {
+                Some(s) => parse_profile(s),
+                None => Ok(CompressionProfile::Balanced),
+            };
             let cluster_by = args
                 .get(4)
                 .map(|s| {
@@ -446,17 +558,17 @@ fn main() {
                         .collect()
                 })
                 .unwrap_or_default();
-            run_import_bin(Path::new(&args[2]), profile, cluster_by)
+            profile_res.and_then(|profile| run_import_bin(Path::new(&args[2]), profile, cluster_by))
         }
         "export-bin" => {
-            if args.len() < 4 {
+            if args.len() != 4 {
                 print_usage();
                 std::process::exit(1);
             }
             run_export_bin(Path::new(&args[2]), &args[3])
         }
         "bench-lookup" => {
-            if args.len() < 3 {
+            if args.len() != 3 {
                 print_usage();
                 std::process::exit(1);
             }
@@ -470,25 +582,46 @@ fn main() {
             let db_path = &args[2];
             let mut readonly = false;
             let mut opts = DbOptions::default();
+            let mut parse_err: Option<Error> = None;
             let mut i = 3;
             while i < args.len() {
                 match args[i].as_str() {
                     "--readonly" => readonly = true,
                     "--sync-wal" => opts.sync_wal = true,
-                    "--profile" if i + 1 < args.len() => {
-                        opts.compression = parse_profile(&args[i + 1]);
+                    "--profile" => {
+                        if i + 1 >= args.len() {
+                            parse_err = Some(Error::InvalidData("Missing value for --profile".into()));
+                            break;
+                        }
+                        match parse_profile(&args[i + 1]) {
+                            Ok(p) => opts.compression = p,
+                            Err(e) => {
+                                parse_err = Some(e);
+                                break;
+                            }
+                        }
                         i += 1;
                     }
-                    _ => {}
+                    unknown => {
+                        parse_err = Some(Error::InvalidData(format!(
+                            "Unknown rpc option: '{}'",
+                            unknown
+                        )));
+                        break;
+                    }
                 }
                 i += 1;
             }
-            let db_res = if readonly {
-                Database::open_readonly(db_path)
+            if let Some(e) = parse_err {
+                Err(e)
             } else {
-                Database::open_with_options(db_path, opts)
-            };
-            db_res.and_then(squishdb::rpc::run_rpc_loop)
+                let db_res = if readonly {
+                    Database::open_readonly(db_path)
+                } else {
+                    Database::open_with_options(db_path, opts)
+                };
+                db_res.and_then(squishdb::rpc::run_rpc_loop)
+            }
         }
         "-h" | "--help" | "help" => {
             print_usage();

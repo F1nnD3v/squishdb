@@ -56,6 +56,11 @@ extern "C" {
 /* Opaque Handles                                                            */
 /* ========================================================================= */
 
+/**
+ * Opaque database handle. Operations on a single SquishDb* are internally
+ * synchronized with a mutex; do not call squishdb_close() while another
+ * thread is still using the same handle.
+ */
 typedef struct SquishDb SquishDb;
 typedef struct SquishResults SquishResults;
 typedef struct SquishParams SquishParams;
@@ -68,8 +73,14 @@ typedef struct SquishBatch SquishBatch;
 /** Returns the static NUL-terminated SquishDB version string. */
 const char* squishdb_version(void);
 
-/** Returns the last error message on the current thread (empty string if none). */
+/**
+ * Returns the last error message on the current thread (empty string if none).
+ * The returned pointer remains valid until the next SquishDB API call on the same thread.
+ */
 const char* squishdb_last_error(void);
+
+/** Returns the last SQUISHDB_ERR_* status code on the current thread (SQUISHDB_OK if none). */
+int squishdb_last_error_code(void);
 
 /** Frees a heap string returned by squishdb_stats_report / squishdb_stats_json / squishdb_table_names_json. */
 void squishdb_string_free(char* s);

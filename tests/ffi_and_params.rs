@@ -226,7 +226,7 @@ fn test_c_ffi_roundtrip() {
             squishdb_params_push_text(params, txt.as_ptr() as *const _, txt.len()),
             SQUISHDB_OK
         );
-        squishdb_params_push_real(params, 3.14159);
+        squishdb_params_push_real(params, 12.345);
         let blob = [1u8, 2, 3, 255];
         assert_eq!(
             squishdb_params_push_blob(params, blob.as_ptr(), blob.len()),
@@ -290,14 +290,14 @@ fn test_c_ffi_roundtrip() {
         let _zptr = squishdb_result_value_blob(qr, 0, 0, 3, &mut zlen);
         assert_eq!(zlen, 0);
 
-        // Row 1: 42, "hello\0world", 3.14159, [1,2,3,255]
+        // Row 1: 42, "hello\0world", 12.345, [1,2,3,255]
         assert_eq!(squishdb_result_value_type(qr, 0, 1, 0), SQUISHDB_TYPE_INTEGER);
         assert_eq!(squishdb_result_value_int(qr, 0, 1, 0), 42);
         let mut tlen = 0usize;
         let tptr = squishdb_result_value_text(qr, 0, 1, 1, &mut tlen);
         assert_eq!(tlen, txt.len());
         assert_eq!(std::slice::from_raw_parts(tptr as *const u8, tlen), txt);
-        assert_eq!(squishdb_result_value_real(qr, 0, 1, 2), 3.14159);
+        assert_eq!(squishdb_result_value_real(qr, 0, 1, 2), 12.345);
         let mut blen = 0usize;
         let bptr = squishdb_result_value_blob(qr, 0, 1, 3, &mut blen);
         assert_eq!(blen, 4);

@@ -18,6 +18,28 @@ enum ValidityMode {
     Bitmap = 2,
 }
 
+fn encode_validity_refs(values: &[&Value], out: &mut Vec<u8>) -> (usize, bool) {
+    let null_count = values.iter().filter(|v| v.is_null()).count();
+    if null_count == 0 {
+        out.push(ValidityMode::AllValid as u8);
+        return (0, false);
+    }
+    if null_count == values.len() {
+        out.push(ValidityMode::AllNull as u8);
+        return (null_count, true);
+    }
+    out.push(ValidityMode::Bitmap as u8);
+    let byte_len = values.len().div_ceil(8);
+    let start = out.len();
+    out.resize(start + byte_len, 0);
+    for (i, v) in values.iter().enumerate() {
+        if !v.is_null() {
+            out[start + (i >> 3)] |= 1 << (i & 7);
+        }
+    }
+    (null_count, false)
+}
+
 fn encode_validity(values: &[Value], out: &mut Vec<u8>) -> (usize, bool) {
     let null_count = values.iter().filter(|v| v.is_null()).count();
     if null_count == 0 {
@@ -29,7 +51,7 @@ fn encode_validity(values: &[Value], out: &mut Vec<u8>) -> (usize, bool) {
         return (null_count, true);
     }
     out.push(ValidityMode::Bitmap as u8);
-    let byte_len = (values.len() + 7) / 8;
+    let byte_len = values.len().div_ceil(8);
     let start = out.len();
     out.resize(start + byte_len, 0);
     for (i, v) in values.iter().enumerate() {
@@ -46,7 +68,7 @@ fn decode_validity(buf: &[u8], pos: &mut usize, row_count: usize) -> Result<(Vec
         0 => Ok((vec![true; row_count], row_count)),
         1 => Ok((vec![false; row_count], 0)),
         2 => {
-            let byte_len = (row_count + 7) / 8;
+            let byte_len = row_count.div_ceil(8);
             let bytes = read_slice(buf, pos, byte_len)?;
             let mut valid = Vec::with_capacity(row_count);
             let mut non_null = 0usize;
@@ -76,18 +98,25 @@ pub fn bits_needed(max_val: u64) -> u8 {
     }
 }
 
-pub fn bitpack_encode(values: &[u64], bit_width: u8, out: &mut Vec<u8>) {
-    if bit_width == 0 || values.is_empty() {
+fn bitpack_encode_iter<I: ExactSizeIterator<Item = u64>>(
+    values: I,
+    bit_width: u8,
+    out: &mut Vec<u8>,
+) {
+    let count = values.len();
+    if bit_width == 0 || count == 0 {
         return;
     }
+    debug_assert!(bit_width <= 64);
     if bit_width == 64 {
-        for &v in values {
+        out.reserve(count.saturating_mul(8));
+        for v in values {
             out.extend_from_slice(&v.to_le_bytes());
         }
         return;
     }
-    let total_bits = values.len() * (bit_width as usize);
-    let total_bytes = (total_bits + 7) / 8;
+    let total_bits = count.saturating_mul(bit_width as usize);
+    let total_bytes = total_bits.div_ceil(8);
     out.reserve(total_bytes);
 
     let mut acc: u128 = 0;
@@ -95,7 +124,7 @@ pub fn bitpack_encode(values: &[u64], bit_width: u8, out: &mut Vec<u8>) {
     let bw = bit_width as u32;
     let mask: u128 = (1u128 << bw) - 1;
 
-    for &v in values {
+    for v in values {
         acc |= ((v as u128) & mask) << acc_bits;
         acc_bits += bw;
         while acc_bits >= 8 {
@@ -109,7 +138,17 @@ pub fn bitpack_encode(values: &[u64], bit_width: u8, out: &mut Vec<u8>) {
     }
 }
 
+pub fn bitpack_encode(values: &[u64], bit_width: u8, out: &mut Vec<u8>) {
+    bitpack_encode_iter(values.iter().copied(), bit_width, out);
+}
+
 pub fn bitpack_decode(buf: &[u8], pos: &mut usize, count: usize, bit_width: u8) -> Result<Vec<u64>> {
+    if bit_width > 64 {
+        return Err(Error::Corruption(format!(
+            "Invalid bitpack width: {}",
+            bit_width
+        )));
+    }
     if count == 0 {
         return Ok(Vec::new());
     }
@@ -117,16 +156,21 @@ pub fn bitpack_decode(buf: &[u8], pos: &mut usize, count: usize, bit_width: u8) 
         return Ok(vec![0u64; count]);
     }
     if bit_width == 64 {
+        let total_bytes = count
+            .checked_mul(8)
+            .ok_or_else(|| Error::Corruption("Bitpack 64-bit byte count overflow".into()))?;
+        let raw = read_slice(buf, pos, total_bytes)?;
         let mut out = Vec::with_capacity(count);
-        for _ in 0..count {
-            let b = read_exact::<8>(buf, pos)?;
-            out.push(u64::from_le_bytes(b));
+        for chunk in raw.chunks_exact(8) {
+            out.push(u64::from_le_bytes(chunk.try_into().unwrap()));
         }
         return Ok(out);
     }
     let bw = bit_width as u32;
-    let total_bits = count * (bit_width as usize);
-    let total_bytes = (total_bits + 7) / 8;
+    let total_bits = count
+        .checked_mul(bit_width as usize)
+        .ok_or_else(|| Error::Corruption("Bitpack bit count overflow".into()))?;
+    let total_bytes = total_bits.div_ceil(8);
     let raw = read_slice(buf, pos, total_bytes)?;
 
     let mut out = Vec::with_capacity(count);
@@ -178,11 +222,10 @@ pub fn encode_i64_stream(vals: &[i64], out: &mut Vec<u8>) -> IntCodec {
         return IntCodec::Constant;
     }
 
+    let raw_len = vals.len() * 8;
     let mut best_codec = IntCodec::Raw;
-    let mut best_buf: Vec<u8> = Vec::with_capacity(vals.len() * 8);
-    for &v in vals {
-        best_buf.extend_from_slice(&v.to_le_bytes());
-    }
+    let mut best_len = raw_len;
+    let mut best_buf: Vec<u8> = Vec::new();
 
     // 2. FOR (Frame-of-Reference) + Bitpack
     {
@@ -198,17 +241,18 @@ pub fn encode_i64_stream(vals: &[i64], out: &mut Vec<u8>) -> IntCodec {
         }
         let span = (max_v as u64).wrapping_sub(min_v as u64);
         let bw = bits_needed(span);
-        let est = 12 + (vals.len() * bw as usize + 7) / 8;
-        if est < best_buf.len() {
+        let est = 12 + (vals.len() * bw as usize).div_ceil(8);
+        if est < best_len {
             let mut cand = Vec::with_capacity(est);
             write_zigzag_varint(min_v, &mut cand);
             cand.push(bw);
-            let offsets: Vec<u64> = vals
-                .iter()
-                .map(|&v| (v as u64).wrapping_sub(min_v as u64))
-                .collect();
-            bitpack_encode(&offsets, bw, &mut cand);
-            if cand.len() < best_buf.len() {
+            bitpack_encode_iter(
+                vals.iter().map(|&v| (v as u64).wrapping_sub(min_v as u64)),
+                bw,
+                &mut cand,
+            );
+            if cand.len() < best_len {
+                best_len = cand.len();
                 best_buf = cand;
                 best_codec = IntCodec::ForBitpack;
             }
@@ -230,13 +274,14 @@ pub fn encode_i64_stream(vals: &[i64], out: &mut Vec<u8>) -> IntCodec {
 
         // 3a. Delta + Bitpack
         let bw = bits_needed(max_z);
-        let est = 12 + (zdeltas.len() * bw as usize + 7) / 8;
-        if est < best_buf.len() {
+        let est = 12 + (zdeltas.len() * bw as usize).div_ceil(8);
+        if est < best_len {
             let mut cand = Vec::with_capacity(est);
             write_zigzag_varint(first, &mut cand);
             cand.push(bw);
             bitpack_encode(&zdeltas, bw, &mut cand);
-            if cand.len() < best_buf.len() {
+            if cand.len() < best_len {
+                best_len = cand.len();
                 best_buf = cand;
                 best_codec = IntCodec::DeltaBitpack;
             }
@@ -244,55 +289,70 @@ pub fn encode_i64_stream(vals: &[i64], out: &mut Vec<u8>) -> IntCodec {
 
         // 3b. Delta + Varint (wins when occasional outliers inflate bit width)
         {
-            let mut cand = Vec::with_capacity(vals.len() * 2);
+            let mut cand = Vec::with_capacity(best_len.min(vals.len() * 2));
             write_zigzag_varint(first, &mut cand);
             for &z in &zdeltas {
                 write_uvarint(z, &mut cand);
-                if cand.len() >= best_buf.len() {
+                if cand.len() >= best_len {
                     break;
                 }
             }
-            if cand.len() < best_buf.len() {
+            if cand.len() < best_len {
+                best_len = cand.len();
                 best_buf = cand;
                 best_codec = IntCodec::DeltaVarint;
             }
         }
     }
 
-    // 5. RLE (Run-Length Encoding)
+    // 5. RLE (Run-Length Encoding) with early abort if too many runs
     {
-        let mut cand = Vec::new();
-        let mut runs: Vec<(i64, u64)> = Vec::new();
-        let mut cur = vals[0];
-        let mut len = 1u64;
+        let max_runs = vals.len() / 2;
+        let mut run_count = 1usize;
+        let mut prev = vals[0];
         for &v in &vals[1..] {
-            if v == cur {
-                len += 1;
-            } else {
-                runs.push((cur, len));
-                cur = v;
-                len = 1;
-            }
-        }
-        runs.push((cur, len));
-        if runs.len() * 2 < vals.len() {
-            write_uvarint(runs.len() as u64, &mut cand);
-            for &(v, r) in &runs {
-                write_zigzag_varint(v, &mut cand);
-                write_uvarint(r, &mut cand);
-                if cand.len() >= best_buf.len() {
+            if v != prev {
+                run_count += 1;
+                if run_count >= max_runs {
                     break;
                 }
+                prev = v;
             }
-            if cand.len() < best_buf.len() {
-                best_buf = cand;
-                best_codec = IntCodec::Rle;
+        }
+        if run_count < max_runs && run_count * 2 < best_len {
+            let mut cand = Vec::with_capacity(run_count * 4);
+            write_uvarint(run_count as u64, &mut cand);
+            let mut cur = vals[0];
+            let mut len = 1u64;
+            let mut aborted = false;
+            for &v in &vals[1..] {
+                if v == cur {
+                    len += 1;
+                } else {
+                    write_zigzag_varint(cur, &mut cand);
+                    write_uvarint(len, &mut cand);
+                    if cand.len() >= best_len {
+                        aborted = true;
+                        break;
+                    }
+                    cur = v;
+                    len = 1;
+                }
+            }
+            if !aborted {
+                write_zigzag_varint(cur, &mut cand);
+                write_uvarint(len, &mut cand);
+                if cand.len() < best_len {
+                    best_len = cand.len();
+                    best_buf = cand;
+                    best_codec = IntCodec::Rle;
+                }
             }
         }
     }
 
-    // 6. Dictionary + Bitpack (great for scattered 64-bit IDs / foreign keys)
-    if vals.len() >= 8 {
+    // 6. Dictionary + Bitpack (skip if already compressed below 2 bits/val)
+    if vals.len() >= 8 && best_len > vals.len() / 4 + 8 {
         let max_dict = (vals.len() / 2).min(4096);
         let mut map: HashMap<i64, u64> = HashMap::new();
         let mut dict: Vec<i64> = Vec::new();
@@ -314,14 +374,14 @@ pub fn encode_i64_stream(vals: &[i64], out: &mut Vec<u8>) -> IntCodec {
         }
         if ok && !dict.is_empty() {
             let bw = bits_needed((dict.len() - 1) as u64);
-            let mut cand = Vec::new();
+            let mut cand = Vec::with_capacity(dict.len() * 4 + (indices.len() * bw as usize).div_ceil(8));
             write_uvarint(dict.len() as u64, &mut cand);
             for &d in &dict {
                 write_zigzag_varint(d, &mut cand);
             }
             cand.push(bw);
             bitpack_encode(&indices, bw, &mut cand);
-            if cand.len() < best_buf.len() {
+            if cand.len() < best_len {
                 best_buf = cand;
                 best_codec = IntCodec::Dictionary;
             }
@@ -329,7 +389,14 @@ pub fn encode_i64_stream(vals: &[i64], out: &mut Vec<u8>) -> IntCodec {
     }
 
     out.push(best_codec as u8);
-    out.extend_from_slice(&best_buf);
+    if best_codec == IntCodec::Raw {
+        out.reserve(raw_len);
+        for &v in vals {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+    } else {
+        out.extend_from_slice(&best_buf);
+    }
     best_codec
 }
 
@@ -386,13 +453,22 @@ pub fn decode_i64_stream(buf: &[u8], pos: &mut usize, count: usize) -> Result<Ve
         4 => {
             // RLE
             let num_runs = read_uvarint(buf, pos)? as usize;
+            if num_runs > buf.len().saturating_sub(*pos) {
+                return Err(Error::Corruption("RLE int run count exceeds remaining bytes".into()));
+            }
             let mut out = Vec::with_capacity(count);
             for _ in 0..num_runs {
                 let v = read_zigzag_varint(buf, pos)?;
-                let r = read_uvarint(buf, pos)? as usize;
-                for _ in 0..r {
-                    out.push(v);
+                let r_u64 = read_uvarint(buf, pos)?;
+                let rem = (count - out.len()) as u64;
+                if r_u64 > rem {
+                    return Err(Error::Corruption(format!(
+                        "RLE int run length {} exceeds remaining count {}",
+                        r_u64, rem
+                    )));
                 }
+                let r = r_u64 as usize;
+                out.resize(out.len() + r, v);
             }
             if out.len() != count {
                 return Err(Error::Corruption(format!(
@@ -406,6 +482,10 @@ pub fn decode_i64_stream(buf: &[u8], pos: &mut usize, count: usize) -> Result<Ve
         5 => {
             // Dictionary
             let dict_len = read_uvarint(buf, pos)? as usize;
+            let rem = buf.len().saturating_sub(*pos);
+            if dict_len > rem {
+                return Err(Error::Corruption("Int dictionary length exceeds remaining bytes".into()));
+            }
             let mut dict = Vec::with_capacity(dict_len);
             for _ in 0..dict_len {
                 dict.push(read_zigzag_varint(buf, pos)?);
@@ -448,6 +528,9 @@ pub enum RealCodec {
 }
 
 fn try_scaled_decimal(vals: &[f64]) -> Option<(u8, Vec<i64>)> {
+    if vals.is_empty() {
+        return None;
+    }
     // Check powers of 10 from 10^0 to 10^6, verifying EXACT IEEE-754 bit round-trip!
     const SCALES: [(u8, f64); 7] = [
         (0, 1.0),
@@ -458,10 +541,27 @@ fn try_scaled_decimal(vals: &[f64]) -> Option<(u8, Vec<i64>)> {
         (5, 100_000.0),
         (6, 1_000_000.0),
     ];
+    let v0 = vals[0];
+    if !v0.is_finite() {
+        return None;
+    }
+    let mut ints = Vec::new();
     for &(pow, scale) in &SCALES {
-        let mut ints = Vec::with_capacity(vals.len());
+        // Fast reject on first value before allocating or scanning the column.
+        let s0 = (v0 * scale).round();
+        if s0 < (i64::MIN as f64) || s0 >= (i64::MAX as f64) {
+            continue;
+        }
+        let iv0 = s0 as i64;
+        if ((iv0 as f64) / scale).to_bits() != v0.to_bits() {
+            continue;
+        }
+
+        ints.clear();
+        ints.reserve(vals.len());
+        ints.push(iv0);
         let mut all_exact = true;
-        for &v in vals {
+        for &v in &vals[1..] {
             if !v.is_finite() {
                 all_exact = false;
                 break;
@@ -544,12 +644,21 @@ fn decode_f64_stream(buf: &[u8], pos: &mut usize, count: usize) -> Result<Vec<f6
         }
         1 => {
             let pow = read_u8(buf, pos)?;
+            if pow > 18 {
+                return Err(Error::Corruption(format!(
+                    "Invalid ScaledDecimal exponent: {}",
+                    pow
+                )));
+            }
             let scale = 10f64.powi(pow as i32);
             let ints = decode_i64_stream(buf, pos, count)?;
             Ok(ints.into_iter().map(|iv| (iv as f64) / scale).collect())
         }
         2 => {
-            let raw = read_slice(buf, pos, count * 8)?;
+            let total_bytes = count
+                .checked_mul(8)
+                .ok_or_else(|| Error::Corruption("ByteShuffle byte count overflow".into()))?;
+            let raw = read_slice(buf, pos, total_bytes)?;
             let mut out = Vec::with_capacity(count);
             for i in 0..count {
                 let mut b = [0u8; 8];
@@ -603,44 +712,43 @@ fn encode_bytes_stream<'a>(vals: &[&'a [u8]], out: &mut Vec<u8>) {
         return;
     }
 
-    // Build RawSplit candidate (separate length stream + concatenated payload)
-    let mut raw_cand = Vec::new();
-    let lengths: Vec<i64> = vals.iter().map(|v| v.len() as i64).collect();
-    encode_i64_stream(&lengths, &mut raw_cand);
-    for &v in vals {
-        raw_cand.extend_from_slice(v);
-    }
-
-    // 2. Try sorted front-coded Dictionary + bitpacked (or int-encoded) indices
-    // Works great when there are duplicates (low/medium cardinality columns like status,
-    // country, category, service, domain, user-agent, repeated tags).
+    // 2. Try sorted front-coded Dictionary + int-encoded indices before materializing RawSplit.
+    // Record raw insertion IDs in a single pass so we never hash every string twice.
+    let total_payload_bytes: usize = vals.iter().map(|v| v.len()).sum();
     if vals.len() >= 4 {
         let max_dict = (vals.len() * 3 / 4).min(4096);
-        let mut uniq_map: HashMap<&'a [u8], usize> = HashMap::new();
+        let mut uniq_map: HashMap<&'a [u8], u32> = HashMap::new();
+        let mut uniq_vals: Vec<&'a [u8]> = Vec::new();
+        let mut raw_ids: Vec<u32> = Vec::with_capacity(vals.len());
         let mut ok = true;
         for &v in vals {
-            if !uniq_map.contains_key(v) {
-                if uniq_map.len() >= max_dict {
+            if let Some(&id) = uniq_map.get(v) {
+                raw_ids.push(id);
+            } else {
+                if uniq_vals.len() >= max_dict {
                     ok = false;
                     break;
                 }
-                let idx = uniq_map.len();
-                uniq_map.insert(v, idx);
+                let id = uniq_vals.len() as u32;
+                uniq_map.insert(v, id);
+                uniq_vals.push(v);
+                raw_ids.push(id);
             }
         }
-        if ok && uniq_map.len() < vals.len() {
-            // Sort dictionary lexicographically so front-coding maximizes shared prefixes!
-            let mut sorted_dict: Vec<&'a [u8]> = uniq_map.keys().copied().collect();
-            sorted_dict.sort_unstable();
-            let mut sorted_map: HashMap<&'a [u8], i64> = HashMap::with_capacity(sorted_dict.len());
-            for (i, &s) in sorted_dict.iter().enumerate() {
-                sorted_map.insert(s, i as i64);
+        if ok && uniq_vals.len() < vals.len() {
+            // Sort dictionary indices lexicographically so front-coding maximizes shared prefixes.
+            let mut order: Vec<u32> = (0..uniq_vals.len() as u32).collect();
+            order.sort_unstable_by(|&a, &b| uniq_vals[a as usize].cmp(uniq_vals[b as usize]));
+            let mut remap: Vec<i64> = vec![0; uniq_vals.len()];
+            for (sorted_idx, &orig_id) in order.iter().enumerate() {
+                remap[orig_id as usize] = sorted_idx as i64;
             }
 
             let mut dict_cand = Vec::new();
-            write_uvarint(sorted_dict.len() as u64, &mut dict_cand);
+            write_uvarint(order.len() as u64, &mut dict_cand);
             let mut prev: &[u8] = &[];
-            for &entry in &sorted_dict {
+            for &orig_id in &order {
+                let entry = uniq_vals[orig_id as usize];
                 let pfx = common_prefix_len(prev, entry);
                 let suffix = &entry[pfx..];
                 write_uvarint(pfx as u64, &mut dict_cand);
@@ -649,20 +757,42 @@ fn encode_bytes_stream<'a>(vals: &[&'a [u8]], out: &mut Vec<u8>) {
                 prev = entry;
             }
 
-            let indices: Vec<i64> = vals.iter().map(|&v| sorted_map[v]).collect();
-            // Encode dictionary indices with our smart int encoder (RLE/FOR/Bitpack!)
+            let indices: Vec<i64> = raw_ids.into_iter().map(|id| remap[id as usize]).collect();
             encode_i64_stream(&indices, &mut dict_cand);
 
-            if dict_cand.len() < raw_cand.len() {
+            // Fast win check: if dict_cand is already smaller than payload bytes alone, skip building RawSplit!
+            if dict_cand.len() < total_payload_bytes {
                 out.push(BytesCodec::DictionaryFrontCoded as u8);
                 out.extend_from_slice(&dict_cand);
                 return;
             }
+
+            // Close call: compare against exact RawSplit size.
+            let mut len_buf = Vec::new();
+            let lengths: Vec<i64> = vals.iter().map(|v| v.len() as i64).collect();
+            encode_i64_stream(&lengths, &mut len_buf);
+            if dict_cand.len() < len_buf.len() + total_payload_bytes {
+                out.push(BytesCodec::DictionaryFrontCoded as u8);
+                out.extend_from_slice(&dict_cand);
+                return;
+            }
+            out.push(BytesCodec::RawSplit as u8);
+            out.extend_from_slice(&len_buf);
+            out.reserve(total_payload_bytes);
+            for &v in vals {
+                out.extend_from_slice(v);
+            }
+            return;
         }
     }
 
     out.push(BytesCodec::RawSplit as u8);
-    out.extend_from_slice(&raw_cand);
+    let lengths: Vec<i64> = vals.iter().map(|v| v.len() as i64).collect();
+    encode_i64_stream(&lengths, out);
+    out.reserve(total_payload_bytes);
+    for &v in vals {
+        out.extend_from_slice(v);
+    }
 }
 
 fn decode_bytes_stream(buf: &[u8], pos: &mut usize, count: usize) -> Result<Vec<Vec<u8>>> {
@@ -672,31 +802,46 @@ fn decode_bytes_stream(buf: &[u8], pos: &mut usize, count: usize) -> Result<Vec<
     }
     match tag {
         0 => {
-            let len = read_uvarint(buf, pos)? as usize;
+            let len = usize::try_from(read_uvarint(buf, pos)?)
+                .map_err(|_| Error::Corruption("Constant bytes length overflow".into()))?;
             let bytes = read_slice(buf, pos, len)?;
             Ok(vec![bytes.to_vec(); count])
         }
         1 => {
-            let dict_len = read_uvarint(buf, pos)? as usize;
+            let dict_len = usize::try_from(read_uvarint(buf, pos)?)
+                .map_err(|_| Error::Corruption("Bytes dict length overflow".into()))?;
+            let rem = buf.len().saturating_sub(*pos);
+            if dict_len > rem {
+                return Err(Error::Corruption(
+                    "Bytes dictionary length exceeds remaining bytes".into(),
+                ));
+            }
             let mut dict: Vec<Vec<u8>> = Vec::with_capacity(dict_len);
-            let mut prev: Vec<u8> = Vec::new();
             for _ in 0..dict_len {
-                let pfx = read_uvarint(buf, pos)? as usize;
-                let sfx_len = read_uvarint(buf, pos)? as usize;
+                let pfx = usize::try_from(read_uvarint(buf, pos)?)
+                    .map_err(|_| Error::Corruption("Front-coded prefix overflow".into()))?;
+                let sfx_len = usize::try_from(read_uvarint(buf, pos)?)
+                    .map_err(|_| Error::Corruption("Front-coded suffix overflow".into()))?;
                 let sfx = read_slice(buf, pos, sfx_len)?;
+                let prev: &[u8] = dict.last().map(|v| v.as_slice()).unwrap_or(&[]);
                 if pfx > prev.len() {
                     return Err(Error::Corruption("Front-coded prefix exceeds prev len".into()));
                 }
-                let mut entry = Vec::with_capacity(pfx + sfx_len);
+                let total_len = pfx
+                    .checked_add(sfx_len)
+                    .ok_or_else(|| Error::Corruption("Front-coded entry length overflow".into()))?;
+                let mut entry = Vec::with_capacity(total_len);
                 entry.extend_from_slice(&prev[..pfx]);
                 entry.extend_from_slice(sfx);
-                prev = entry.clone();
                 dict.push(entry);
             }
             let indices = decode_i64_stream(buf, pos, count)?;
             let mut out = Vec::with_capacity(count);
             for idx in indices {
-                let item = dict.get(idx as usize).ok_or_else(|| {
+                let u = usize::try_from(idx).map_err(|_| {
+                    Error::Corruption(format!("Bytes dict index out of bounds: {}", idx))
+                })?;
+                let item = dict.get(u).ok_or_else(|| {
                     Error::Corruption(format!("Bytes dict index out of bounds: {}", idx))
                 })?;
                 out.push(item.clone());
@@ -707,7 +852,8 @@ fn decode_bytes_stream(buf: &[u8], pos: &mut usize, count: usize) -> Result<Vec<
             let lengths = decode_i64_stream(buf, pos, count)?;
             let mut out = Vec::with_capacity(count);
             for l in lengths {
-                let len = l as usize;
+                let len = usize::try_from(l)
+                    .map_err(|_| Error::Corruption(format!("Negative bytes length: {}", l)))?;
                 let bytes = read_slice(buf, pos, len)?;
                 out.push(bytes.to_vec());
             }
@@ -723,6 +869,82 @@ fn decode_bytes_stream(buf: &[u8], pos: &mut usize, count: usize) -> Result<Vec<
 // ============================================================================
 // Unified Column Encoder / Decoder
 // ============================================================================
+
+pub fn encode_column_refs(col_type: ColumnType, values: &[&Value], out: &mut Vec<u8>) -> Result<()> {
+    let (_nulls, all_null) = encode_validity_refs(values, out);
+    if all_null || values.is_empty() {
+        return Ok(());
+    }
+
+    match col_type {
+        ColumnType::Integer => {
+            let mut ints = Vec::with_capacity(values.len());
+            for v in values {
+                match v {
+                    Value::Null => {}
+                    Value::Integer(i) => ints.push(*i),
+                    other => {
+                        return Err(Error::InvalidData(format!(
+                            "Expected Integer, found {:?}",
+                            other
+                        )))
+                    }
+                }
+            }
+            encode_i64_stream(&ints, out);
+        }
+        ColumnType::Real => {
+            let mut reals = Vec::with_capacity(values.len());
+            for v in values {
+                match v {
+                    Value::Null => {}
+                    Value::Real(r) => reals.push(*r),
+                    Value::Integer(i) => reals.push(*i as f64),
+                    other => {
+                        return Err(Error::InvalidData(format!(
+                            "Expected Real, found {:?}",
+                            other
+                        )))
+                    }
+                }
+            }
+            encode_f64_stream(&reals, out);
+        }
+        ColumnType::Text => {
+            let mut slices: Vec<&[u8]> = Vec::with_capacity(values.len());
+            for v in values {
+                match v {
+                    Value::Null => {}
+                    Value::Text(s) => slices.push(s.as_bytes()),
+                    other => {
+                        return Err(Error::InvalidData(format!(
+                            "Expected Text, found {:?}",
+                            other
+                        )))
+                    }
+                }
+            }
+            encode_bytes_stream(&slices, out);
+        }
+        ColumnType::Blob => {
+            let mut slices: Vec<&[u8]> = Vec::with_capacity(values.len());
+            for v in values {
+                match v {
+                    Value::Null => {}
+                    Value::Blob(b) => slices.push(b.as_slice()),
+                    other => {
+                        return Err(Error::InvalidData(format!(
+                            "Expected Blob, found {:?}",
+                            other
+                        )))
+                    }
+                }
+            }
+            encode_bytes_stream(&slices, out);
+        }
+    }
+    Ok(())
+}
 
 pub fn encode_column(col_type: ColumnType, values: &[Value], out: &mut Vec<u8>) -> Result<()> {
     let (_nulls, all_null) = encode_validity(values, out);
@@ -978,22 +1200,33 @@ pub fn decode_column_vector(
                 }
                 1 => {
                     // DictionaryFrontCoded -> native DictText (ZERO per-row String cloning!)
-                    let dict_len = read_uvarint(buf, pos)? as usize;
-                    let mut dict = Vec::with_capacity(dict_len);
-                    let mut prev: Vec<u8> = Vec::new();
+                    let dict_len = usize::try_from(read_uvarint(buf, pos)?)
+                        .map_err(|_| Error::Corruption("Text dict length overflow".into()))?;
+                    let rem = buf.len().saturating_sub(*pos);
+                    if dict_len > rem {
+                        return Err(Error::Corruption(
+                            "Text dictionary length exceeds remaining bytes".into(),
+                        ));
+                    }
+                    let mut dict: Vec<String> = Vec::with_capacity(dict_len);
                     for _ in 0..dict_len {
-                        let pfx = read_uvarint(buf, pos)? as usize;
-                        let sfx_len = read_uvarint(buf, pos)? as usize;
+                        let pfx = usize::try_from(read_uvarint(buf, pos)?)
+                            .map_err(|_| Error::Corruption("Front-coded prefix overflow".into()))?;
+                        let sfx_len = usize::try_from(read_uvarint(buf, pos)?)
+                            .map_err(|_| Error::Corruption("Front-coded suffix overflow".into()))?;
                         let sfx = read_slice(buf, pos, sfx_len)?;
+                        let prev = dict.last().map(|s| s.as_bytes()).unwrap_or(&[]);
                         if pfx > prev.len() {
                             return Err(Error::Corruption(
                                 "Front-coded prefix exceeds prev len".into(),
                             ));
                         }
-                        let mut entry = Vec::with_capacity(pfx + sfx_len);
+                        let total_len = pfx.checked_add(sfx_len).ok_or_else(|| {
+                            Error::Corruption("Front-coded entry length overflow".into())
+                        })?;
+                        let mut entry = Vec::with_capacity(total_len);
                         entry.extend_from_slice(&prev[..pfx]);
                         entry.extend_from_slice(sfx);
-                        prev = entry.clone();
                         let s = String::from_utf8(entry)
                             .map_err(|e| Error::Corruption(format!("Invalid UTF-8: {}", e)))?;
                         dict.push(s);
@@ -1002,9 +1235,11 @@ pub fn decode_column_vector(
                     let mut codes = vec![0u32; row_count];
                     if let Some(ref bm) = valid_opt {
                         let mut it = indices.into_iter();
-                        for i in 0..row_count {
-                            if bm[i] {
-                                let idx = it.next().unwrap() as usize;
+                        for (i, &is_valid) in bm.iter().enumerate() {
+                            if is_valid {
+                                let raw_idx = it.next().unwrap();
+                                let idx = usize::try_from(raw_idx)
+                                    .map_err(|_| Error::Corruption("Dict idx out of bounds".into()))?;
                                 if idx >= dict.len() {
                                     return Err(Error::Corruption("Dict idx out of bounds".into()));
                                 }
@@ -1012,8 +1247,9 @@ pub fn decode_column_vector(
                             }
                         }
                     } else {
-                        for (i, idx) in indices.into_iter().enumerate() {
-                            let u = idx as usize;
+                        for (i, raw_idx) in indices.into_iter().enumerate() {
+                            let u = usize::try_from(raw_idx)
+                                .map_err(|_| Error::Corruption("Dict idx out of bounds".into()))?;
                             if u >= dict.len() {
                                 return Err(Error::Corruption("Dict idx out of bounds".into()));
                             }
@@ -1032,9 +1268,12 @@ pub fn decode_column_vector(
                     let mut data = Vec::with_capacity(row_count);
                     if let Some(ref bm) = valid_opt {
                         let mut it = lengths.into_iter();
-                        for i in 0..row_count {
-                            if bm[i] {
-                                let len = it.next().unwrap() as usize;
+                        for &is_valid in bm {
+                            if is_valid {
+                                let raw_len = it.next().unwrap();
+                                let len = usize::try_from(raw_len).map_err(|_| {
+                                    Error::Corruption(format!("Negative text length: {}", raw_len))
+                                })?;
                                 let bytes = read_slice(buf, pos, len)?;
                                 let s = String::from_utf8(bytes.to_vec()).map_err(|e| {
                                     Error::Corruption(format!("Invalid UTF-8: {}", e))
@@ -1045,8 +1284,11 @@ pub fn decode_column_vector(
                             }
                         }
                     } else {
-                        for l in lengths {
-                            let bytes = read_slice(buf, pos, l as usize)?;
+                        for raw_len in lengths {
+                            let len = usize::try_from(raw_len).map_err(|_| {
+                                Error::Corruption(format!("Negative text length: {}", raw_len))
+                            })?;
+                            let bytes = read_slice(buf, pos, len)?;
                             let s = String::from_utf8(bytes.to_vec())
                                 .map_err(|e| Error::Corruption(format!("Invalid UTF-8: {}", e)))?;
                             data.push(s);

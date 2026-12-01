@@ -393,7 +393,7 @@ pub fn read_uvarint(buf: &[u8], pos: &mut usize) -> Result<u64> {
         }
         let b = buf[*pos];
         *pos += 1;
-        if shift >= 64 {
+        if shift >= 64 || (shift == 63 && (b & 0x7F) > 1) {
             return Err(Error::Corruption("Varint overflow".into()));
         }
         res |= ((b & 0x7F) as u64) << shift;

@@ -1,8 +1,20 @@
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
+using Microsoft.Win32.SafeHandles;
 
 namespace SquishDb;
+
+internal sealed class SafeSquishDbHandle : SafeHandleZeroOrMinusOneIsInvalid
+{
+    public SafeSquishDbHandle() : base(ownsHandle: true) { }
+
+    protected override bool ReleaseHandle()
+    {
+        NativeMethods.squishdb_close(handle);
+        return true;
+    }
+}
 
 public enum CompressionProfile
 {
@@ -112,13 +124,13 @@ internal static class NativeMethods
     internal static extern void squishdb_string_free(IntPtr ptr);
 
     [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
-    internal static extern IntPtr squishdb_open([MarshalAs(UnmanagedType.LPUTF8Str)] string path);
+    internal static extern SafeSquishDbHandle squishdb_open([MarshalAs(UnmanagedType.LPUTF8Str)] string path);
 
     [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
-    internal static extern IntPtr squishdb_open_readonly([MarshalAs(UnmanagedType.LPUTF8Str)] string path);
+    internal static extern SafeSquishDbHandle squishdb_open_readonly([MarshalAs(UnmanagedType.LPUTF8Str)] string path);
 
     [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
-    internal static extern IntPtr squishdb_open_with_options(
+    internal static extern SafeSquishDbHandle squishdb_open_with_options(
         [MarshalAs(UnmanagedType.LPUTF8Str)] string path,
         int compressionProfile,
         int syncWal,
@@ -152,11 +164,11 @@ internal static class NativeMethods
     internal static extern int squishdb_params_push_blob(IntPtr p, byte[]? data, nuint len);
 
     [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
-    internal static extern IntPtr squishdb_execute(IntPtr db, [MarshalAs(UnmanagedType.LPUTF8Str)] string sql);
+    internal static extern IntPtr squishdb_execute(SafeSquishDbHandle db, [MarshalAs(UnmanagedType.LPUTF8Str)] string sql);
 
     [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
     internal static extern IntPtr squishdb_execute_params(
-        IntPtr db,
+        SafeSquishDbHandle db,
         [MarshalAs(UnmanagedType.LPUTF8Str)] string sql,
         IntPtr p);
 
@@ -224,39 +236,39 @@ internal static class NativeMethods
 
     [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
     internal static extern long squishdb_insert_batch(
-        IntPtr db, [MarshalAs(UnmanagedType.LPUTF8Str)] string table, IntPtr batch);
+        SafeSquishDbHandle db, [MarshalAs(UnmanagedType.LPUTF8Str)] string table, IntPtr batch);
 
     [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
     internal static extern long squishdb_bulk_insert(
-        IntPtr db, [MarshalAs(UnmanagedType.LPUTF8Str)] string table, IntPtr batch);
+        SafeSquishDbHandle db, [MarshalAs(UnmanagedType.LPUTF8Str)] string table, IntPtr batch);
 
     [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
-    internal static extern int squishdb_begin(IntPtr db);
+    internal static extern int squishdb_begin(SafeSquishDbHandle db);
 
     [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
-    internal static extern int squishdb_commit(IntPtr db);
+    internal static extern int squishdb_commit(SafeSquishDbHandle db);
 
     [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
-    internal static extern int squishdb_rollback(IntPtr db);
+    internal static extern int squishdb_rollback(SafeSquishDbHandle db);
 
     [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
-    internal static extern int squishdb_checkpoint(IntPtr db);
+    internal static extern int squishdb_checkpoint(SafeSquishDbHandle db);
 
     [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
-    internal static extern int squishdb_vacuum(IntPtr db);
+    internal static extern int squishdb_vacuum(SafeSquishDbHandle db);
 
     [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
-    internal static extern int squishdb_backup_to(IntPtr db, [MarshalAs(UnmanagedType.LPUTF8Str)] string dest);
+    internal static extern int squishdb_backup_to(SafeSquishDbHandle db, [MarshalAs(UnmanagedType.LPUTF8Str)] string dest);
 
     [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
-    internal static extern IntPtr squishdb_stats_json(IntPtr db);
+    internal static extern IntPtr squishdb_stats_json(SafeSquishDbHandle db);
 }
 
 public sealed class SquishDatabase : IDisposable
 {
-    private IntPtr _handle;
+    private readonly SafeSquishDbHandle _handle;
 
-    private SquishDatabase(IntPtr handle) => _handle = handle;
+    private SquishDatabase(SafeSquishDbHandle handle) => _handle = handle;
 
     public static string Version =>
         Marshal.PtrToStringUTF8(NativeMethods.squishdb_version()) ?? "";
@@ -266,15 +278,23 @@ public sealed class SquishDatabase : IDisposable
 
     public static SquishDatabase Open(string path)
     {
-        IntPtr h = NativeMethods.squishdb_open(path);
-        if (h == IntPtr.Zero) throw new SquishException(LastError);
+        var h = NativeMethods.squishdb_open(path);
+        if (h.IsInvalid)
+        {
+            h.Dispose();
+            throw new SquishException(LastError);
+        }
         return new SquishDatabase(h);
     }
 
     public static SquishDatabase OpenReadOnly(string path)
     {
-        IntPtr h = NativeMethods.squishdb_open_readonly(path);
-        if (h == IntPtr.Zero) throw new SquishException(LastError);
+        var h = NativeMethods.squishdb_open_readonly(path);
+        if (h.IsInvalid)
+        {
+            h.Dispose();
+            throw new SquishException(LastError);
+        }
         return new SquishDatabase(h);
     }
 
@@ -283,23 +303,27 @@ public sealed class SquishDatabase : IDisposable
         CompressionProfile profile = CompressionProfile.Balanced,
         bool syncWal = false)
     {
-        IntPtr h = NativeMethods.squishdb_open_with_options(
+        var h = NativeMethods.squishdb_open_with_options(
             path, (int)profile, syncWal ? 1 : 0, 0, 0, 0, 0);
-        if (h == IntPtr.Zero) throw new SquishException(LastError);
+        if (h.IsInvalid)
+        {
+            h.Dispose();
+            throw new SquishException(LastError);
+        }
         return new SquishDatabase(h);
     }
 
     private void EnsureOpen()
     {
-        if (_handle == IntPtr.Zero)
+        if (_handle.IsClosed || _handle.IsInvalid)
             throw new ObjectDisposedException(nameof(SquishDatabase));
     }
 
-    public List<StatementResult> Execute(string sql, params object?[] parameters)
+    public List<StatementResult> Execute(string sql, params object?[]? parameters)
     {
         EnsureOpen();
         IntPtr resPtr;
-        if (parameters.Length == 0)
+        if (parameters is null || parameters.Length == 0)
         {
             resPtr = NativeMethods.squishdb_execute(_handle, sql);
         }
@@ -326,7 +350,7 @@ public sealed class SquishDatabase : IDisposable
         return ExtractResults(resPtr);
     }
 
-    public List<Dictionary<string, object?>> Query(string sql, params object?[] parameters)
+    public List<Dictionary<string, object?>> Query(string sql, params object?[]? parameters)
     {
         var results = Execute(sql, parameters);
         for (int i = results.Count - 1; i >= 0; i--)
@@ -348,7 +372,11 @@ public sealed class SquishDatabase : IDisposable
         EnsureOpen();
         if (rows.Count == 0) return 0;
         int ncols = rows[0].Count;
+        if (ncols == 0)
+            throw new ArgumentException("Batch rows must contain at least one column");
         IntPtr batch = NativeMethods.squishdb_batch_new((nuint)ncols);
+        if (batch == IntPtr.Zero)
+            throw new SquishException(LastError);
         try
         {
             foreach (var row in rows)
@@ -396,19 +424,11 @@ public sealed class SquishDatabase : IDisposable
 
     public void Dispose()
     {
-        if (_handle != IntPtr.Zero)
-        {
-            NativeMethods.squishdb_close(_handle);
-            _handle = IntPtr.Zero;
-        }
-        GC.SuppressFinalize(this);
+        _handle.Dispose();
     }
-
-    ~SquishDatabase() => Dispose();
 
     private void Check(int rc)
     {
-        EnsureOpen();
         if (rc != NativeMethods.Ok) throw new SquishException(LastError, rc);
     }
 
@@ -424,6 +444,11 @@ public sealed class SquishDatabase : IDisposable
                 break;
             case sbyte or byte or short or ushort or int or uint or long:
                 NativeMethods.squishdb_params_push_int(p, Convert.ToInt64(val));
+                break;
+            case ulong ul:
+                if (ul > long.MaxValue)
+                    throw new OverflowException($"Unsigned 64-bit value {ul} exceeds SQLite/SquishDB signed 64-bit integer range");
+                NativeMethods.squishdb_params_push_int(p, (long)ul);
                 break;
             case float or double or decimal:
                 NativeMethods.squishdb_params_push_real(p, Convert.ToDouble(val));
@@ -454,6 +479,11 @@ public sealed class SquishDatabase : IDisposable
                 break;
             case sbyte or byte or short or ushort or int or uint or long:
                 NativeMethods.squishdb_batch_push_int(b, Convert.ToInt64(val));
+                break;
+            case ulong ul:
+                if (ul > long.MaxValue)
+                    throw new OverflowException($"Unsigned 64-bit value {ul} exceeds SQLite/SquishDB signed 64-bit integer range");
+                NativeMethods.squishdb_batch_push_int(b, (long)ul);
                 break;
             case float or double or decimal:
                 NativeMethods.squishdb_batch_push_real(b, Convert.ToDouble(val));
@@ -542,9 +572,7 @@ public sealed class SquishDatabase : IDisposable
     {
         IntPtr ptr = NativeMethods.squishdb_result_value_text(resPtr, s, r, c, out nuint len);
         if (len == 0) return "";
-        byte[] buf = new byte[(int)len];
-        Marshal.Copy(ptr, buf, 0, (int)len);
-        return Encoding.UTF8.GetString(buf);
+        return Marshal.PtrToStringUTF8(ptr, checked((int)len)) ?? "";
     }
 
     private static byte[] ReadBlob(IntPtr resPtr, nuint s, nuint r, nuint c)

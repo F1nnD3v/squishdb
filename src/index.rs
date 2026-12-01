@@ -1,7 +1,8 @@
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 
-use crate::pax::{compress_bytes, decompress_bytes, CompressionAlgo, CompressionProfile};
+use crate::cache::LruMap;
+use crate::pax::{compress_bytes, decompress_bytes_cow, CompressionAlgo, CompressionProfile};
 use crate::types::{
     read_exact, read_slice, read_str, read_u8, read_uvarint, read_zigzag_varint, write_str,
     write_uvarint, write_zigzag_varint, Error, Result, Value,
@@ -14,7 +15,7 @@ pub const INDEX_BLOCK_ENTRIES: usize = 4096;
 // ============================================================================
 
 #[inline]
-fn splitmix64(mut x: u64) -> u64 {
+pub fn splitmix64(mut x: u64) -> u64 {
     x = x.wrapping_add(0x9e3779b97f4a7c15);
     x = (x ^ (x >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
     x = (x ^ (x >> 27)).wrapping_mul(0x94d049bb133111eb);
@@ -31,31 +32,49 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
     splitmix64(h)
 }
 
+#[inline]
+pub fn hash_i64(i: i64) -> u64 {
+    splitmix64((i as u64) ^ 0x1111_2222_3333_4444)
+}
+
+#[inline]
+pub fn hash_f64(f: f64) -> u64 {
+    if f.is_nan() {
+        return splitmix64(f64::NAN.to_bits() ^ 0x5555_6666_7777_8888);
+    }
+    if f.is_finite()
+        && f.fract() == 0.0
+        && f >= -9223372036854775808.0
+        && f < 9223372036854775808.0
+    {
+        let iv = f as i64;
+        if Value::Integer(iv).sql_cmp(&Value::Real(f)).is_eq() {
+            return hash_i64(iv);
+        }
+    }
+    let bits = if f == 0.0 { 0u64 } else { f.to_bits() };
+    splitmix64(bits ^ 0x5555_6666_7777_8888)
+}
+
+#[inline]
+pub fn hash_str(s: &str) -> u64 {
+    fnv1a_64(s.as_bytes()) ^ 0xAAAA_BBBB_CCCC_DDDD
+}
+
+#[inline]
+pub fn hash_blob(b: &[u8]) -> u64 {
+    fnv1a_64(b) ^ 0xDDDD_EEEE_FFFF_1111
+}
+
 /// Deterministic 64-bit hash for any non-NULL SQL Value.
 /// Numeric values that compare equal in SQL (e.g. Integer(5) and Real(5.0)) hash identically.
 pub fn hash_value(val: &Value) -> Option<u64> {
     match val {
         Value::Null => None,
-        Value::Integer(i) => Some(splitmix64((*i as u64) ^ 0x1111_2222_3333_4444)),
-        Value::Real(f) => {
-            if f.is_nan() {
-                return Some(splitmix64(f64::NAN.to_bits() ^ 0x5555_6666_7777_8888));
-            }
-            if f.is_finite()
-                && f.fract() == 0.0
-                && *f >= -9223372036854775808.0
-                && *f < 9223372036854775808.0
-            {
-                let iv = *f as i64;
-                if Value::Integer(iv).sql_cmp(&Value::Real(*f)).is_eq() {
-                    return Some(splitmix64((iv as u64) ^ 0x1111_2222_3333_4444));
-                }
-            }
-            let bits = if *f == 0.0 { 0u64 } else { f.to_bits() };
-            Some(splitmix64(bits ^ 0x5555_6666_7777_8888))
-        }
-        Value::Text(s) => Some(fnv1a_64(s.as_bytes()) ^ 0xAAAA_BBBB_CCCC_DDDD),
-        Value::Blob(b) => Some(fnv1a_64(b) ^ 0xDDDD_EEEE_FFFF_1111),
+        Value::Integer(i) => Some(hash_i64(*i)),
+        Value::Real(f) => Some(hash_f64(*f)),
+        Value::Text(s) => Some(hash_str(s)),
+        Value::Blob(b) => Some(hash_blob(b)),
     }
 }
 
@@ -126,11 +145,20 @@ pub fn cmp_key_tuple(a: &[Value], b: &[Value], desc: &[bool]) -> Ordering {
     a.len().cmp(&b.len())
 }
 
+fn spec_has_null_bound(spec: &BTreeScanSpec) -> bool {
+    if spec.prefix_eq.iter().any(|v| v.is_null()) {
+        return true;
+    }
+    matches!(&spec.range_lo, RangeBound::Included(v) | RangeBound::Excluded(v) if v.is_null())
+        || matches!(&spec.range_hi, RangeBound::Included(v) | RangeBound::Excluded(v) if v.is_null())
+}
+
 /// Compares a stored key against the lower bound of a `BTreeScanSpec`.
 /// Returns `Less` if `key` is strictly before the scan range, `Equal` or `Greater` if at/past start.
 pub fn cmp_key_vs_spec_lo(key: &[Value], spec: &BTreeScanSpec, desc: &[bool]) -> Ordering {
     let plen = spec.prefix_eq.len();
-    for i in 0..plen {
+    let cmp_len = plen.min(key.len());
+    for i in 0..cmp_len {
         let mut o = key[i].sql_cmp(&spec.prefix_eq[i]);
         if desc.get(i).copied().unwrap_or(false) {
             o = o.reverse();
@@ -138,6 +166,9 @@ pub fn cmp_key_vs_spec_lo(key: &[Value], spec: &BTreeScanSpec, desc: &[bool]) ->
         if o != Ordering::Equal {
             return o;
         }
+    }
+    if key.len() < plen {
+        return Ordering::Less;
     }
     if plen >= key.len() {
         return Ordering::Equal;
@@ -180,7 +211,8 @@ pub fn cmp_key_vs_spec_lo(key: &[Value], spec: &BTreeScanSpec, desc: &[bool]) ->
 /// Returns `Greater` if `key` is strictly past the scan range.
 pub fn cmp_key_vs_spec_hi(key: &[Value], spec: &BTreeScanSpec, desc: &[bool]) -> Ordering {
     let plen = spec.prefix_eq.len();
-    for i in 0..plen {
+    let cmp_len = plen.min(key.len());
+    for i in 0..cmp_len {
         let mut o = key[i].sql_cmp(&spec.prefix_eq[i]);
         if desc.get(i).copied().unwrap_or(false) {
             o = o.reverse();
@@ -188,6 +220,9 @@ pub fn cmp_key_vs_spec_hi(key: &[Value], spec: &BTreeScanSpec, desc: &[bool]) ->
         if o != Ordering::Equal {
             return o;
         }
+    }
+    if key.len() < plen {
+        return Ordering::Less;
     }
     if plen >= key.len() {
         return Ordering::Equal;
@@ -225,19 +260,30 @@ pub fn cmp_key_vs_spec_hi(key: &[Value], spec: &BTreeScanSpec, desc: &[bool]) ->
     }
 }
 
-pub fn key_matches_spec(key: &[Value], spec: &BTreeScanSpec, desc: &[bool]) -> bool {
-    // SQL NULLs never match equality or range predicates (=, <, <=, >, >=, BETWEEN)
-    for (i, pv) in spec.prefix_eq.iter().enumerate() {
-        if key[i].is_null() || pv.is_null() {
+#[inline]
+fn key_passes_null_checks(key: &[Value], spec: &BTreeScanSpec) -> bool {
+    let plen = spec.prefix_eq.len();
+    if key.len() < plen || spec_has_null_bound(spec) {
+        return false;
+    }
+    for v in &key[..plen] {
+        if v.is_null() {
             return false;
         }
     }
-    let plen = spec.prefix_eq.len();
     if plen < key.len()
         && (!matches!(spec.range_lo, RangeBound::Unbounded)
             || !matches!(spec.range_hi, RangeBound::Unbounded))
         && key[plen].is_null()
     {
+        return false;
+    }
+    true
+}
+
+pub fn key_matches_spec(key: &[Value], spec: &BTreeScanSpec, desc: &[bool]) -> bool {
+    // SQL NULLs never match equality or range predicates (=, <, <=, >, >=, BETWEEN)
+    if !key_passes_null_checks(key, spec) {
         return false;
     }
     cmp_key_vs_spec_lo(key, spec, desc) != Ordering::Less
@@ -256,9 +302,13 @@ pub struct BloomFilter {
 
 impl BloomFilter {
     pub fn build_for_column(values: &[Value]) -> Option<Self> {
-        let mut hashes: Vec<u64> = Vec::with_capacity(values.len());
+        let refs: Vec<&Value> = values.iter().collect();
+        Self::build_for_column_refs(&refs)
+    }
+
+    pub fn build_for_column_refs(values: &[&Value]) -> Option<Self> {
         let mut uniq: HashSet<u64> = HashSet::new();
-        for v in values {
+        for &v in values {
             if let Value::Blob(b) = v {
                 if b.len() > 256 {
                     return None;
@@ -270,22 +320,20 @@ impl BloomFilter {
                 }
             }
             if let Some(h) = hash_value(v) {
-                if uniq.insert(h) {
-                    hashes.push(h);
-                }
+                uniq.insert(h);
             }
         }
-        if hashes.len() < 16 {
+        if uniq.len() < 16 {
             return None;
         }
 
-        let num_bits = (hashes.len() * 6).max(64);
-        let num_bytes = (num_bits + 7) / 8;
+        let num_bits = (uniq.len() * 6).max(64);
+        let num_bytes = num_bits.div_ceil(8);
         let total_bits = (num_bytes * 8) as u64;
         let num_hashes: u8 = 4;
         let mut bits = vec![0u8; num_bytes];
 
-        for h in hashes {
+        for h in uniq {
             let h1 = h;
             let h2 = splitmix64(h.rotate_left(17));
             for i in 0..(num_hashes as u64) {
@@ -398,7 +446,8 @@ pub fn encode_index_block(
         write_uvarint(slot as u64, &mut raw);
         prev_h = h;
     }
-    let raw_len = raw.len() as u32;
+    let raw_len = u32::try_from(raw.len())
+        .map_err(|_| Error::InvalidData("Hash index block raw size exceeds 4 GiB".into()))?;
     let (algo, stored) = compress_bytes(&raw, profile)?;
     let crc = crc32fast::hash(&stored);
     Ok((stored, raw_len, algo, crc))
@@ -417,9 +466,13 @@ pub fn decode_index_block(
             expected_crc32, actual_crc
         )));
     }
-    let raw = decompress_bytes(stored, algo, raw_len as usize)?;
+    let raw = decompress_bytes_cow(stored, algo, raw_len as usize)?;
     let mut pos = 0usize;
-    let len = read_uvarint(&raw, &mut pos)? as usize;
+    let len = usize::try_from(read_uvarint(&raw, &mut pos)?)
+        .map_err(|_| Error::Corruption("Index block entry count overflow".into()))?;
+    if len > raw.len().saturating_sub(pos) / 3 {
+        return Err(Error::Corruption("Index block entry count exceeds buffer".into()));
+    }
     let mut entries = Vec::with_capacity(len);
     let mut prev_h = 0u64;
     for _ in 0..len {
@@ -469,12 +522,20 @@ impl BTreeBlockMeta {
     }
 
     pub fn read_binary(buf: &[u8], pos: &mut usize) -> Result<Self> {
-        let min_len = read_uvarint(buf, pos)? as usize;
+        let min_len = usize::try_from(read_uvarint(buf, pos)?)
+            .map_err(|_| Error::Corruption("B-tree min_key length overflow".into()))?;
+        if min_len > buf.len().saturating_sub(*pos) {
+            return Err(Error::Corruption("B-tree min_key count exceeds buffer".into()));
+        }
         let mut min_key = Vec::with_capacity(min_len);
         for _ in 0..min_len {
             min_key.push(Value::read_binary(buf, pos)?);
         }
-        let max_len = read_uvarint(buf, pos)? as usize;
+        let max_len = usize::try_from(read_uvarint(buf, pos)?)
+            .map_err(|_| Error::Corruption("B-tree max_key length overflow".into()))?;
+        if max_len > buf.len().saturating_sub(*pos) {
+            return Err(Error::Corruption("B-tree max_key count exceeds buffer".into()));
+        }
         let mut max_key = Vec::with_capacity(max_len);
         for _ in 0..max_len {
             max_key.push(Value::read_binary(buf, pos)?);
@@ -508,12 +569,12 @@ pub fn encode_btree_block(
     write_uvarint(entries.len() as u64, &mut raw);
     write_uvarint(key_cols as u64, &mut raw);
 
-    let mut prev_vals: Vec<Option<Value>> = vec![None; key_cols];
+    let mut prev_vals: Vec<Option<&Value>> = vec![None; key_cols];
 
     for (key, pid, slot) in entries {
         for c in 0..key_cols {
             let v = &key[c];
-            match (&prev_vals[c], v) {
+            match (prev_vals[c], v) {
                 (Some(Value::Integer(prev_i)), Value::Integer(cur_i)) => {
                     // Tag 10 = delta from previous integer
                     raw.push(10);
@@ -538,13 +599,14 @@ pub fn encode_btree_block(
                     v.write_binary(&mut raw);
                 }
             }
-            prev_vals[c] = Some(v.clone());
+            prev_vals[c] = Some(v);
         }
         write_uvarint(*pid, &mut raw);
         write_uvarint(*slot as u64, &mut raw);
     }
 
-    let raw_len = raw.len() as u32;
+    let raw_len = u32::try_from(raw.len())
+        .map_err(|_| Error::InvalidData("B-tree index block raw size exceeds 4 GiB".into()))?;
     let (algo, stored) = compress_bytes(&raw, profile)?;
     let crc = crc32fast::hash(&stored);
     Ok((stored, raw_len, algo, crc))
@@ -563,12 +625,17 @@ pub fn decode_btree_block(
             expected_crc32, actual_crc
         )));
     }
-    let raw = decompress_bytes(stored, algo, raw_len as usize)?;
+    let raw = decompress_bytes_cow(stored, algo, raw_len as usize)?;
     let mut pos = 0usize;
-    let len = read_uvarint(&raw, &mut pos)? as usize;
-    let key_cols = read_uvarint(&raw, &mut pos)? as usize;
-    let mut entries = Vec::with_capacity(len);
-    let mut prev_vals: Vec<Option<Value>> = vec![None; key_cols];
+    let len = usize::try_from(read_uvarint(&raw, &mut pos)?)
+        .map_err(|_| Error::Corruption("B-tree block entry count overflow".into()))?;
+    let key_cols = usize::try_from(read_uvarint(&raw, &mut pos)?)
+        .map_err(|_| Error::Corruption("B-tree block key_cols overflow".into()))?;
+    let min_entry_bytes = key_cols.saturating_add(2);
+    if len > 0 && (key_cols > 1024 || len > raw.len().saturating_sub(pos) / min_entry_bytes.max(1)) {
+        return Err(Error::Corruption("B-tree block counts exceed buffer".into()));
+    }
+    let mut entries: Vec<BTreeLeafEntry> = Vec::with_capacity(len);
 
     for _ in 0..len {
         let mut key = Vec::with_capacity(key_cols);
@@ -576,12 +643,13 @@ pub fn decode_btree_block(
             if pos >= raw.len() {
                 return Err(Error::Corruption("Unexpected EOF in B-tree block".into()));
             }
+            let prev_v = entries.last().map(|e| &e.0[c]);
             let tag = raw[pos];
             let val = match tag {
                 10 => {
                     pos += 1;
                     let delta = read_zigzag_varint(&raw, &mut pos)?;
-                    match prev_vals[c] {
+                    match prev_v {
                         Some(Value::Integer(prev_i)) => Value::Integer(prev_i.wrapping_add(delta)),
                         _ => {
                             return Err(Error::Corruption(
@@ -592,12 +660,17 @@ pub fn decode_btree_block(
                 }
                 11 => {
                     pos += 1;
-                    let shared = read_uvarint(&raw, &mut pos)? as usize;
-                    let suff_len = read_uvarint(&raw, &mut pos)? as usize;
+                    let shared = usize::try_from(read_uvarint(&raw, &mut pos)?)
+                        .map_err(|_| Error::Corruption("B-tree prefix length overflow".into()))?;
+                    let suff_len = usize::try_from(read_uvarint(&raw, &mut pos)?)
+                        .map_err(|_| Error::Corruption("B-tree suffix length overflow".into()))?;
                     let suff = read_slice(&raw, &mut pos, suff_len)?;
-                    match &prev_vals[c] {
+                    match prev_v {
                         Some(Value::Text(prev_s)) if shared <= prev_s.len() => {
-                            let mut bytes = Vec::with_capacity(shared + suff_len);
+                            let total_len = shared.checked_add(suff_len).ok_or_else(|| {
+                                Error::Corruption("B-tree string length overflow".into())
+                            })?;
+                            let mut bytes = Vec::with_capacity(total_len);
                             bytes.extend_from_slice(&prev_s.as_bytes()[..shared]);
                             bytes.extend_from_slice(suff);
                             let s = String::from_utf8(bytes).map_err(|e| {
@@ -614,7 +687,6 @@ pub fn decode_btree_block(
                 }
                 _ => Value::read_binary(&raw, &mut pos)?,
             };
-            prev_vals[c] = Some(val.clone());
             key.push(val);
         }
         let pid = read_uvarint(&raw, &mut pos)?;
@@ -624,89 +696,56 @@ pub fn decode_btree_block(
     Ok(entries)
 }
 
-/// Bounded LRU cache for demand-paged on-disk index leaf blocks (both Hash and B-Tree).
+/// Bounded O(1) LRU cache for demand-paged on-disk index leaf blocks (both Hash and B-Tree).
 pub struct IndexBlockCache {
-    max_blocks: usize,
-    entries: HashMap<u64, Vec<(u64, u64, u32)>>,
-    order: VecDeque<u64>,
-    btree_entries: HashMap<u64, Vec<BTreeLeafEntry>>,
-    btree_order: VecDeque<u64>,
+    entries: LruMap<u64, Vec<(u64, u64, u32)>>,
+    btree_entries: LruMap<u64, Vec<BTreeLeafEntry>>,
     pub hits: u64,
     pub misses: u64,
 }
 
 impl IndexBlockCache {
     pub fn new(max_blocks: usize) -> Self {
+        let cap = max_blocks.max(1);
         IndexBlockCache {
-            max_blocks: max_blocks.max(1),
-            entries: HashMap::new(),
-            order: VecDeque::new(),
-            btree_entries: HashMap::new(),
-            btree_order: VecDeque::new(),
+            entries: LruMap::new(cap),
+            btree_entries: LruMap::new(cap),
             hits: 0,
             misses: 0,
         }
     }
 
     pub fn get(&mut self, offset: u64) -> Option<&[(u64, u64, u32)]> {
-        if self.entries.contains_key(&offset) {
+        if let Some(block) = self.entries.get(&offset) {
             self.hits += 1;
-            if let Some(pos) = self.order.iter().position(|&id| id == offset) {
-                self.order.remove(pos);
-            }
-            self.order.push_back(offset);
-            return self.entries.get(&offset).map(|v| v.as_slice());
+            Some(block.as_slice())
+        } else {
+            self.misses += 1;
+            None
         }
-        self.misses += 1;
-        None
     }
 
     pub fn insert(&mut self, offset: u64, block: Vec<(u64, u64, u32)>) {
-        if self.entries.contains_key(&offset) {
-            if let Some(pos) = self.order.iter().position(|&id| id == offset) {
-                self.order.remove(pos);
-            }
-        } else if self.entries.len() >= self.max_blocks {
-            if let Some(evicted) = self.order.pop_front() {
-                self.entries.remove(&evicted);
-            }
-        }
         self.entries.insert(offset, block);
-        self.order.push_back(offset);
     }
 
     pub fn get_btree(&mut self, offset: u64) -> Option<&[BTreeLeafEntry]> {
-        if self.btree_entries.contains_key(&offset) {
+        if let Some(block) = self.btree_entries.get(&offset) {
             self.hits += 1;
-            if let Some(pos) = self.btree_order.iter().position(|&id| id == offset) {
-                self.btree_order.remove(pos);
-            }
-            self.btree_order.push_back(offset);
-            return self.btree_entries.get(&offset).map(|v| v.as_slice());
+            Some(block.as_slice())
+        } else {
+            self.misses += 1;
+            None
         }
-        self.misses += 1;
-        None
     }
 
     pub fn insert_btree(&mut self, offset: u64, block: Vec<BTreeLeafEntry>) {
-        if self.btree_entries.contains_key(&offset) {
-            if let Some(pos) = self.btree_order.iter().position(|&id| id == offset) {
-                self.btree_order.remove(pos);
-            }
-        } else if self.btree_entries.len() >= self.max_blocks {
-            if let Some(evicted) = self.btree_order.pop_front() {
-                self.btree_entries.remove(&evicted);
-            }
-        }
         self.btree_entries.insert(offset, block);
-        self.btree_order.push_back(offset);
     }
 
     pub fn clear(&mut self) {
         self.entries.clear();
-        self.order.clear();
         self.btree_entries.clear();
-        self.btree_order.clear();
     }
 }
 
@@ -782,7 +821,8 @@ impl IndexEntry {
             || !self.removed_pages.is_empty()
     }
 
-    pub fn index_page_tuples(&mut self, page_id: u64, key_tuples: Vec<Vec<Value>>) {
+    /// Appends page entries without re-sorting; call `sort_pending()` once after a multi-page batch.
+    pub fn index_page_tuples_unsorted(&mut self, page_id: u64, key_tuples: Vec<Vec<Value>>) {
         match self.kind {
             IndexKind::Hash => {
                 for (slot, vals) in key_tuples.iter().enumerate() {
@@ -790,21 +830,42 @@ impl IndexEntry {
                         self.pending_entries.push((h, page_id, slot as u32));
                     }
                 }
-                self.pending_entries.sort_unstable();
-                self.pending_entries.dedup();
             }
             IndexKind::BTree => {
                 for (slot, vals) in key_tuples.into_iter().enumerate() {
                     self.pending_btree.push((vals, page_id, slot as u32));
                 }
-                let desc = self.desc.clone();
-                self.pending_btree.sort_by(|a, b| {
-                    cmp_key_tuple(&a.0, &b.0, &desc)
-                        .then_with(|| a.1.cmp(&b.1))
-                        .then_with(|| a.2.cmp(&b.2))
-                });
             }
         }
+    }
+
+    pub fn sort_pending(&mut self) {
+        match self.kind {
+            IndexKind::Hash => {
+                if !self.pending_entries.is_empty() {
+                    self.pending_entries.sort_unstable();
+                    self.pending_entries.dedup();
+                }
+            }
+            IndexKind::BTree => {
+                if !self.pending_btree.is_empty() {
+                    let desc = &self.desc;
+                    self.pending_btree.sort_by(|a, b| {
+                        cmp_key_tuple(&a.0, &b.0, desc)
+                            .then_with(|| a.1.cmp(&b.1))
+                            .then_with(|| a.2.cmp(&b.2))
+                    });
+                    self.pending_btree.dedup_by(|a, b| {
+                        a.1 == b.1 && a.2 == b.2 && cmp_key_tuple(&a.0, &b.0, desc) == Ordering::Equal
+                    });
+                }
+            }
+        }
+    }
+
+    pub fn index_page_tuples(&mut self, page_id: u64, key_tuples: Vec<Vec<Value>>) {
+        self.index_page_tuples_unsorted(page_id, key_tuples);
+        self.sort_pending();
     }
 
     pub fn index_page_values(&mut self, page_id: u64, values: &[Value]) {
@@ -849,7 +910,7 @@ impl IndexEntry {
 
     /// Finds which on-disk B-tree leaf blocks overlap `spec` via O(log B) binary search.
     pub fn candidate_btree_blocks(&self, spec: &BTreeScanSpec) -> Vec<usize> {
-        if self.btree_blocks.is_empty() {
+        if self.btree_blocks.is_empty() || spec_has_null_bound(spec) {
             return Vec::new();
         }
         // First block whose max_key is not strictly less than spec lower bound
@@ -894,6 +955,9 @@ impl IndexEntry {
         removed: &HashSet<u64>,
         by_page: &mut HashMap<u64, Vec<u32>>,
     ) {
+        if slice.is_empty() || spec_has_null_bound(spec) {
+            return;
+        }
         let start =
             slice.partition_point(|(k, _, _)| cmp_key_vs_spec_lo(k, spec, desc) == Ordering::Less);
         let mut i = start;
@@ -902,7 +966,8 @@ impl IndexEntry {
             if cmp_key_vs_spec_hi(k, spec, desc) == Ordering::Greater {
                 break;
             }
-            if !removed.contains(&pid) && key_matches_spec(k, spec, desc) {
+            // Lower bound was satisfied by `partition_point` and upper bound was checked above.
+            if !removed.contains(&pid) && key_passes_null_checks(k, spec) {
                 by_page.entry(pid).or_default().push(slot);
             }
             i += 1;
@@ -925,7 +990,11 @@ impl IndexEntry {
         let name = read_str(buf, pos)?;
         let table_name = read_str(buf, pos)?;
         let column_name = read_str(buf, pos)?;
-        let blen = read_uvarint(buf, pos)? as usize;
+        let blen = usize::try_from(read_uvarint(buf, pos)?)
+            .map_err(|_| Error::Corruption("Index v4 blocks length overflow".into()))?;
+        if blen > buf.len().saturating_sub(*pos) {
+            return Err(Error::Corruption("Index v4 blocks count exceeds buffer".into()));
+        }
         let mut blocks = Vec::with_capacity(blen);
         for _ in 0..blen {
             blocks.push(IndexBlockMeta::read_binary(buf, pos)?);
@@ -972,22 +1041,45 @@ impl IndexEntry {
         let table_name = read_str(buf, pos)?;
         let kind = IndexKind::from_u8(read_u8(buf, pos)?)?;
         let unique = read_u8(buf, pos)? != 0;
-        let clen = read_uvarint(buf, pos)? as usize;
+        let clen = usize::try_from(read_uvarint(buf, pos)?)
+            .map_err(|_| Error::Corruption("Index column count overflow".into()))?;
+        if clen > buf.len().saturating_sub(*pos) {
+            return Err(Error::Corruption("Index column count exceeds buffer".into()));
+        }
         let mut columns = Vec::with_capacity(clen);
         let mut desc = Vec::with_capacity(clen);
         for _ in 0..clen {
             columns.push(read_str(buf, pos)?);
             desc.push(read_u8(buf, pos)? != 0);
         }
-        let blen = read_uvarint(buf, pos)? as usize;
+        let blen = usize::try_from(read_uvarint(buf, pos)?)
+            .map_err(|_| Error::Corruption("Index hash block count overflow".into()))?;
+        if blen > buf.len().saturating_sub(*pos) {
+            return Err(Error::Corruption("Index hash block count exceeds buffer".into()));
+        }
         let mut blocks = Vec::with_capacity(blen);
         for _ in 0..blen {
             blocks.push(IndexBlockMeta::read_binary(buf, pos)?);
         }
-        let btlen = read_uvarint(buf, pos)? as usize;
+        let btlen = usize::try_from(read_uvarint(buf, pos)?)
+            .map_err(|_| Error::Corruption("Index B-tree block count overflow".into()))?;
+        if btlen > buf.len().saturating_sub(*pos) {
+            return Err(Error::Corruption("Index B-tree block count exceeds buffer".into()));
+        }
         let mut btree_blocks = Vec::with_capacity(btlen);
         for _ in 0..btlen {
-            btree_blocks.push(BTreeBlockMeta::read_binary(buf, pos)?);
+            let meta = BTreeBlockMeta::read_binary(buf, pos)?;
+            if !meta.min_key.is_empty() && meta.min_key.len() != clen {
+                return Err(Error::Corruption(
+                    "B-tree block min_key arity does not match index columns".into(),
+                ));
+            }
+            if !meta.max_key.is_empty() && meta.max_key.len() != clen {
+                return Err(Error::Corruption(
+                    "B-tree block max_key arity does not match index columns".into(),
+                ));
+            }
+            btree_blocks.push(meta);
         }
         let column_name = columns.first().cloned().unwrap_or_default();
         Ok(IndexEntry {

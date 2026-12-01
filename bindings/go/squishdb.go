@@ -21,6 +21,9 @@ import "C"
 import (
 	"errors"
 	"fmt"
+	"math"
+	"runtime"
+	"sync"
 	"unsafe"
 )
 
@@ -61,6 +64,7 @@ type StatementResult struct {
 
 // DB represents an open SquishDB connection.
 type DB struct {
+	mu  sync.Mutex
 	ptr *C.SquishDb
 }
 
@@ -79,6 +83,8 @@ func lastErr(fallback string) error {
 
 // Open opens or creates a SquishDB database with default options.
 func Open(path string) (*DB, error) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	cpath := C.CString(path)
 	defer C.free(unsafe.Pointer(cpath))
 	ptr := C.squishdb_open(cpath)
@@ -90,6 +96,8 @@ func Open(path string) (*DB, error) {
 
 // OpenReadOnly opens a SquishDB database in shared read-only mode.
 func OpenReadOnly(path string) (*DB, error) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	cpath := C.CString(path)
 	defer C.free(unsafe.Pointer(cpath))
 	ptr := C.squishdb_open_readonly(cpath)
@@ -101,6 +109,11 @@ func OpenReadOnly(path string) (*DB, error) {
 
 // OpenWithOptions opens or creates a SquishDB database with explicit options.
 func OpenWithOptions(path string, opts Options) (*DB, error) {
+	if opts.PageRows < 0 || opts.AutoCheckpointRows < 0 || opts.CachePages < 0 || opts.IndexCacheBlocks < 0 {
+		return nil, errors.New("squishdb: numeric options must be non-negative")
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	cpath := C.CString(path)
 	defer C.free(unsafe.Pointer(cpath))
 	syncWal := C.int(0)
@@ -124,14 +137,17 @@ func OpenWithOptions(path string, opts Options) (*DB, error) {
 
 // Close closes the database handle.
 func (db *DB) Close() error {
-	if db.ptr != nil {
-		C.squishdb_close(db.ptr)
-		db.ptr = nil
+	db.mu.Lock()
+	ptr := db.ptr
+	db.ptr = nil
+	db.mu.Unlock()
+	if ptr != nil {
+		C.squishdb_close(ptr)
 	}
 	return nil
 }
 
-func (db *DB) ensureOpen() error {
+func (db *DB) ensureOpenLocked() error {
 	if db.ptr == nil {
 		return errors.New("squishdb: database is closed")
 	}
@@ -150,9 +166,29 @@ func pushParam(p *C.SquishParams, v any) error {
 		}
 	case int:
 		C.squishdb_params_push_int(p, C.int64_t(val))
+	case int8:
+		C.squishdb_params_push_int(p, C.int64_t(val))
+	case int16:
+		C.squishdb_params_push_int(p, C.int64_t(val))
 	case int32:
 		C.squishdb_params_push_int(p, C.int64_t(val))
 	case int64:
+		C.squishdb_params_push_int(p, C.int64_t(val))
+	case uint8:
+		C.squishdb_params_push_int(p, C.int64_t(val))
+	case uint16:
+		C.squishdb_params_push_int(p, C.int64_t(val))
+	case uint32:
+		C.squishdb_params_push_int(p, C.int64_t(val))
+	case uint:
+		if uint64(val) > math.MaxInt64 {
+			return fmt.Errorf("squishdb: unsigned integer %d overflows int64", val)
+		}
+		C.squishdb_params_push_int(p, C.int64_t(val))
+	case uint64:
+		if val > math.MaxInt64 {
+			return fmt.Errorf("squishdb: unsigned integer %d overflows int64", val)
+		}
 		C.squishdb_params_push_int(p, C.int64_t(val))
 	case float32:
 		C.squishdb_params_push_real(p, C.double(val))
@@ -193,9 +229,29 @@ func pushBatchVal(b *C.SquishBatch, v any) error {
 		}
 	case int:
 		C.squishdb_batch_push_int(b, C.int64_t(val))
+	case int8:
+		C.squishdb_batch_push_int(b, C.int64_t(val))
+	case int16:
+		C.squishdb_batch_push_int(b, C.int64_t(val))
 	case int32:
 		C.squishdb_batch_push_int(b, C.int64_t(val))
 	case int64:
+		C.squishdb_batch_push_int(b, C.int64_t(val))
+	case uint8:
+		C.squishdb_batch_push_int(b, C.int64_t(val))
+	case uint16:
+		C.squishdb_batch_push_int(b, C.int64_t(val))
+	case uint32:
+		C.squishdb_batch_push_int(b, C.int64_t(val))
+	case uint:
+		if uint64(val) > math.MaxInt64 {
+			return fmt.Errorf("squishdb: unsigned integer %d overflows int64", val)
+		}
+		C.squishdb_batch_push_int(b, C.int64_t(val))
+	case uint64:
+		if val > math.MaxInt64 {
+			return fmt.Errorf("squishdb: unsigned integer %d overflows int64", val)
+		}
 		C.squishdb_batch_push_int(b, C.int64_t(val))
 	case float32:
 		C.squishdb_batch_push_real(b, C.double(val))
@@ -226,9 +282,13 @@ func pushBatchVal(b *C.SquishBatch, v any) error {
 
 // Execute runs one or more SQL statements with optional positional (?) or numbered ($1) parameters.
 func (db *DB) Execute(sql string, params ...any) ([]StatementResult, error) {
-	if err := db.ensureOpen(); err != nil {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	if err := db.ensureOpenLocked(); err != nil {
 		return nil, err
 	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	csql := C.CString(sql)
 	defer C.free(unsafe.Pointer(csql))
 
@@ -279,10 +339,16 @@ func (db *DB) Execute(sql string, params ...any) ([]StatementResult, error) {
 					case C.SQUISHDB_TYPE_TEXT:
 						var n C.size_t
 						tp := C.squishdb_result_value_text(res, cs, cr, cc, &n)
+						if uint64(n) > math.MaxInt32 {
+							return nil, errors.New("squishdb: text value exceeds cgo int32 length limit")
+						}
 						row[c] = C.GoStringN(tp, C.int(n))
 					case C.SQUISHDB_TYPE_BLOB:
 						var n C.size_t
 						bp := C.squishdb_result_value_blob(res, cs, cr, cc, &n)
+						if uint64(n) > math.MaxInt32 {
+							return nil, errors.New("squishdb: blob value exceeds cgo int32 length limit")
+						}
 						row[c] = C.GoBytes(unsafe.Pointer(bp), C.int(n))
 					}
 				}
@@ -328,14 +394,24 @@ func (db *DB) Query(sql string, params ...any) ([]map[string]any, error) {
 }
 
 func (db *DB) runBatch(table string, rows [][]any, bulk bool) (int64, error) {
-	if err := db.ensureOpen(); err != nil {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	if err := db.ensureOpenLocked(); err != nil {
 		return 0, err
 	}
 	if len(rows) == 0 {
 		return 0, nil
 	}
 	ncols := len(rows[0])
+	if ncols == 0 {
+		return 0, errors.New("squishdb: batch rows must contain at least one column")
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	batch := C.squishdb_batch_new(C.size_t(ncols))
+	if batch == nil {
+		return 0, lastErr("failed to allocate batch")
+	}
 	defer C.squishdb_batch_free(batch)
 	for _, row := range rows {
 		if len(row) != ncols {
@@ -372,9 +448,13 @@ func (db *DB) BulkInsert(table string, rows [][]any) (int64, error) {
 }
 
 func (db *DB) Begin() error {
-	if err := db.ensureOpen(); err != nil {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	if err := db.ensureOpenLocked(); err != nil {
 		return err
 	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	if C.squishdb_begin(db.ptr) != C.SQUISHDB_OK {
 		return lastErr("begin failed")
 	}
@@ -382,9 +462,13 @@ func (db *DB) Begin() error {
 }
 
 func (db *DB) Commit() error {
-	if err := db.ensureOpen(); err != nil {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	if err := db.ensureOpenLocked(); err != nil {
 		return err
 	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	if C.squishdb_commit(db.ptr) != C.SQUISHDB_OK {
 		return lastErr("commit failed")
 	}
@@ -392,9 +476,13 @@ func (db *DB) Commit() error {
 }
 
 func (db *DB) Rollback() error {
-	if err := db.ensureOpen(); err != nil {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	if err := db.ensureOpenLocked(); err != nil {
 		return err
 	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	if C.squishdb_rollback(db.ptr) != C.SQUISHDB_OK {
 		return lastErr("rollback failed")
 	}
@@ -402,9 +490,13 @@ func (db *DB) Rollback() error {
 }
 
 func (db *DB) Checkpoint() error {
-	if err := db.ensureOpen(); err != nil {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	if err := db.ensureOpenLocked(); err != nil {
 		return err
 	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	if C.squishdb_checkpoint(db.ptr) != C.SQUISHDB_OK {
 		return lastErr("checkpoint failed")
 	}
@@ -412,9 +504,13 @@ func (db *DB) Checkpoint() error {
 }
 
 func (db *DB) Vacuum() error {
-	if err := db.ensureOpen(); err != nil {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	if err := db.ensureOpenLocked(); err != nil {
 		return err
 	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	if C.squishdb_vacuum(db.ptr) != C.SQUISHDB_OK {
 		return lastErr("vacuum failed")
 	}
@@ -422,9 +518,13 @@ func (db *DB) Vacuum() error {
 }
 
 func (db *DB) BackupTo(destPath string) error {
-	if err := db.ensureOpen(); err != nil {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	if err := db.ensureOpenLocked(); err != nil {
 		return err
 	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	cdest := C.CString(destPath)
 	defer C.free(unsafe.Pointer(cdest))
 	if C.squishdb_backup_to(db.ptr, cdest) != C.SQUISHDB_OK {
@@ -434,9 +534,13 @@ func (db *DB) BackupTo(destPath string) error {
 }
 
 func (db *DB) StatsJSON() (string, error) {
-	if err := db.ensureOpen(); err != nil {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	if err := db.ensureOpenLocked(); err != nil {
 		return "", err
 	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	ptr := C.squishdb_stats_json(db.ptr)
 	if ptr == nil {
 		return "", lastErr("stats failed")

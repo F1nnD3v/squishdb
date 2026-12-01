@@ -11,10 +11,13 @@ use std::os::raw::{c_char, c_double, c_int};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
 use std::slice;
+use std::sync::{Mutex, MutexGuard};
 
 use crate::pax::CompressionProfile;
 use crate::types::{Error, Value};
 use crate::{Database, DbOptions, QueryResult};
+
+const MAX_FFI_BATCH_COLS: usize = 65_536;
 
 // ============================================================================
 // Status / Error Codes
@@ -58,47 +61,67 @@ static EMPTY_CSTR: &[u8] = b"\0";
 static EMPTY_BYTE: u8 = 0;
 
 thread_local! {
-    static LAST_ERROR: RefCell<CString> = RefCell::new(CString::new("").unwrap());
+    static LAST_ERROR: RefCell<(c_int, Option<CString>)> = const { RefCell::new((SQUISHDB_OK, None)) };
 }
 
 fn clear_last_error() {
-    LAST_ERROR.with(|slot| {
-        *slot.borrow_mut() = CString::new("").unwrap();
+    let _ = LAST_ERROR.try_with(|slot| {
+        let mut s = slot.borrow_mut();
+        s.0 = SQUISHDB_OK;
+        s.1 = None;
     });
 }
 
-fn set_last_error(msg: &str) {
+fn make_cstring(msg: &str) -> CString {
+    if !msg.as_bytes().contains(&0) {
+        if let Ok(cs) = CString::new(msg) {
+            return cs;
+        }
+    }
     let clean = msg.replace('\0', " ");
-    let cs = CString::new(clean).unwrap_or_else(|_| CString::new("Unknown error").unwrap());
-    LAST_ERROR.with(|slot| {
-        *slot.borrow_mut() = cs;
+    CString::new(clean).unwrap_or_else(|_| CString::new("Unknown error").unwrap())
+}
+
+fn set_last_error_code(code: c_int, msg: &str) {
+    let cs = make_cstring(msg);
+    let _ = LAST_ERROR.try_with(|slot| {
+        let mut s = slot.borrow_mut();
+        s.0 = code;
+        s.1 = Some(cs);
     });
 }
 
 fn error_to_code(err: &Error) -> c_int {
-    set_last_error(&err.to_string());
-    match err {
+    let code = match err {
         Error::Io(_) => SQUISHDB_ERR_IO,
         Error::Corruption(_) => SQUISHDB_ERR_CORRUPTION,
         Error::Sql(_) => SQUISHDB_ERR_SQL,
         Error::Schema(_) => SQUISHDB_ERR_SCHEMA,
         Error::InvalidData(_) => SQUISHDB_ERR_INVALID,
         Error::Busy(_) => SQUISHDB_ERR_BUSY,
-    }
+    };
+    set_last_error_code(code, &err.to_string());
+    code
 }
 
 unsafe fn cstr_to_str<'a>(ptr: *const c_char, name: &str) -> Result<&'a str, c_int> {
     if ptr.is_null() {
-        set_last_error(&format!("Null pointer passed for {}", name));
+        set_last_error_code(SQUISHDB_ERR_NULL, &format!("Null pointer passed for {}", name));
         return Err(SQUISHDB_ERR_NULL);
     }
     CStr::from_ptr(ptr).to_str().map_err(|e| {
-        set_last_error(&format!("Invalid UTF-8 in {}: {}", name, e));
+        set_last_error_code(SQUISHDB_ERR_INVALID, &format!("Invalid UTF-8 in {}: {}", name, e));
         SQUISHDB_ERR_INVALID
     })
 }
 
 fn string_to_c_alloc(s: String) -> *mut c_char {
+    if !s.as_bytes().contains(&0) {
+        if let Ok(cs) = CString::new(s) {
+            return cs.into_raw();
+        }
+        return ptr::null_mut();
+    }
     let clean = s.replace('\0', " ");
     match CString::new(clean) {
         Ok(cs) => cs.into_raw(),
@@ -113,7 +136,10 @@ fn profile_from_int(v: c_int) -> Result<CompressionProfile, c_int> {
         SQUISHDB_PROFILE_MAX => Ok(CompressionProfile::Max),
         SQUISHDB_PROFILE_NONE => Ok(CompressionProfile::None),
         _ => {
-            set_last_error(&format!("Invalid compression profile: {}", v));
+            set_last_error_code(
+                SQUISHDB_ERR_INVALID,
+                &format!("Invalid compression profile: {}", v),
+            );
             Err(SQUISHDB_ERR_INVALID)
         }
     }
@@ -124,7 +150,19 @@ fn profile_from_int(v: c_int) -> Result<CompressionProfile, c_int> {
 // ============================================================================
 
 pub struct SquishDb {
-    inner: Database,
+    inner: Mutex<Database>,
+}
+
+impl SquishDb {
+    fn new(db: Database) -> Self {
+        SquishDb {
+            inner: Mutex::new(db),
+        }
+    }
+
+    fn lock_db(&self) -> MutexGuard<'_, Database> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
 }
 
 pub struct SquishParams {
@@ -214,7 +252,19 @@ pub extern "C" fn squishdb_version() -> *const c_char {
 
 #[no_mangle]
 pub extern "C" fn squishdb_last_error() -> *const c_char {
-    LAST_ERROR.with(|slot| slot.borrow().as_ptr())
+    LAST_ERROR
+        .try_with(|slot| match &slot.borrow().1 {
+            Some(cs) => cs.as_ptr(),
+            None => EMPTY_CSTR.as_ptr() as *const c_char,
+        })
+        .unwrap_or(EMPTY_CSTR.as_ptr() as *const c_char)
+}
+
+#[no_mangle]
+pub extern "C" fn squishdb_last_error_code() -> c_int {
+    LAST_ERROR
+        .try_with(|slot| slot.borrow().0)
+        .unwrap_or(SQUISHDB_OK)
 }
 
 #[no_mangle]
@@ -239,7 +289,7 @@ pub unsafe extern "C" fn squishdb_open(path: *const c_char) -> *mut SquishDb {
             Err(_) => return ptr::null_mut(),
         };
         match Database::open(p) {
-            Ok(db) => Box::into_raw(Box::new(SquishDb { inner: db })),
+            Ok(db) => Box::into_raw(Box::new(SquishDb::new(db))),
             Err(e) => {
                 error_to_code(&e);
                 ptr::null_mut()
@@ -249,7 +299,7 @@ pub unsafe extern "C" fn squishdb_open(path: *const c_char) -> *mut SquishDb {
     match res {
         Ok(ptr) => ptr,
         Err(_) => {
-            set_last_error("Internal panic in squishdb_open");
+            set_last_error_code(SQUISHDB_ERR_PANIC, "Internal panic in squishdb_open");
             ptr::null_mut()
         }
     }
@@ -264,7 +314,7 @@ pub unsafe extern "C" fn squishdb_open_readonly(path: *const c_char) -> *mut Squ
             Err(_) => return ptr::null_mut(),
         };
         match Database::open_readonly(p) {
-            Ok(db) => Box::into_raw(Box::new(SquishDb { inner: db })),
+            Ok(db) => Box::into_raw(Box::new(SquishDb::new(db))),
             Err(e) => {
                 error_to_code(&e);
                 ptr::null_mut()
@@ -274,7 +324,7 @@ pub unsafe extern "C" fn squishdb_open_readonly(path: *const c_char) -> *mut Squ
     match res {
         Ok(ptr) => ptr,
         Err(_) => {
-            set_last_error("Internal panic in squishdb_open_readonly");
+            set_last_error_code(SQUISHDB_ERR_PANIC, "Internal panic in squishdb_open_readonly");
             ptr::null_mut()
         }
     }
@@ -316,7 +366,7 @@ pub unsafe extern "C" fn squishdb_open_with_options(
             opts.index_cache_blocks = index_cache_blocks;
         }
         match Database::open_with_options(p, opts) {
-            Ok(db) => Box::into_raw(Box::new(SquishDb { inner: db })),
+            Ok(db) => Box::into_raw(Box::new(SquishDb::new(db))),
             Err(e) => {
                 error_to_code(&e);
                 ptr::null_mut()
@@ -326,7 +376,10 @@ pub unsafe extern "C" fn squishdb_open_with_options(
     match res {
         Ok(ptr) => ptr,
         Err(_) => {
-            set_last_error("Internal panic in squishdb_open_with_options");
+            set_last_error_code(
+                SQUISHDB_ERR_PANIC,
+                "Internal panic in squishdb_open_with_options",
+            );
             ptr::null_mut()
         }
     }
@@ -392,13 +445,17 @@ pub unsafe extern "C" fn squishdb_params_push_text(
     len: usize,
 ) -> c_int {
     if params.is_null() {
-        set_last_error("Null SquishParams pointer");
+        set_last_error_code(SQUISHDB_ERR_NULL, "Null SquishParams pointer");
         return SQUISHDB_ERR_NULL;
+    }
+    if len > isize::MAX as usize {
+        set_last_error_code(SQUISHDB_ERR_INVALID, "Text length exceeds maximum slice size");
+        return SQUISHDB_ERR_INVALID;
     }
     let bytes = if len == 0 {
         &[]
     } else if ptr.is_null() {
-        set_last_error("Null text pointer with non-zero length");
+        set_last_error_code(SQUISHDB_ERR_NULL, "Null text pointer with non-zero length");
         return SQUISHDB_ERR_NULL;
     } else {
         slice::from_raw_parts(ptr as *const u8, len)
@@ -409,7 +466,10 @@ pub unsafe extern "C" fn squishdb_params_push_text(
             SQUISHDB_OK
         }
         Err(e) => {
-            set_last_error(&format!("Invalid UTF-8 in text parameter: {}", e));
+            set_last_error_code(
+                SQUISHDB_ERR_INVALID,
+                &format!("Invalid UTF-8 in text parameter: {}", e),
+            );
             SQUISHDB_ERR_INVALID
         }
     }
@@ -421,7 +481,7 @@ pub unsafe extern "C" fn squishdb_params_push_cstr(
     s: *const c_char,
 ) -> c_int {
     if params.is_null() {
-        set_last_error("Null SquishParams pointer");
+        set_last_error_code(SQUISHDB_ERR_NULL, "Null SquishParams pointer");
         return SQUISHDB_ERR_NULL;
     }
     match cstr_to_str(s, "text") {
@@ -440,13 +500,17 @@ pub unsafe extern "C" fn squishdb_params_push_blob(
     len: usize,
 ) -> c_int {
     if params.is_null() {
-        set_last_error("Null SquishParams pointer");
+        set_last_error_code(SQUISHDB_ERR_NULL, "Null SquishParams pointer");
         return SQUISHDB_ERR_NULL;
+    }
+    if len > isize::MAX as usize {
+        set_last_error_code(SQUISHDB_ERR_INVALID, "Blob length exceeds maximum slice size");
+        return SQUISHDB_ERR_INVALID;
     }
     let bytes = if len == 0 {
         Vec::new()
     } else if data.is_null() {
-        set_last_error("Null blob pointer with non-zero length");
+        set_last_error_code(SQUISHDB_ERR_NULL, "Null blob pointer with non-zero length");
         return SQUISHDB_ERR_NULL;
     } else {
         slice::from_raw_parts(data, len).to_vec()
@@ -476,7 +540,7 @@ pub unsafe extern "C" fn squishdb_execute_params(
     clear_last_error();
     let res = catch_unwind(AssertUnwindSafe(|| {
         if db.is_null() {
-            set_last_error("Null SquishDb pointer");
+            set_last_error_code(SQUISHDB_ERR_NULL, "Null SquishDb pointer");
             return ptr::null_mut();
         }
         let sql_str = match cstr_to_str(sql, "sql") {
@@ -488,10 +552,11 @@ pub unsafe extern "C" fn squishdb_execute_params(
         } else {
             &(*params).values
         };
+        let mut guard = (*db).lock_db();
         let out = if bound.is_empty() {
-            (*db).inner.execute(sql_str)
+            guard.execute(sql_str)
         } else {
-            (*db).inner.execute_params(sql_str, bound)
+            guard.execute_params(sql_str, bound)
         };
         match out {
             Ok(r) => Box::into_raw(Box::new(convert_results(r))),
@@ -504,7 +569,10 @@ pub unsafe extern "C" fn squishdb_execute_params(
     match res {
         Ok(ptr) => ptr,
         Err(_) => {
-            set_last_error("Internal panic in squishdb_execute_params");
+            set_last_error_code(
+                SQUISHDB_ERR_PANIC,
+                "Internal panic in squishdb_execute_params",
+            );
             ptr::null_mut()
         }
     }
@@ -739,17 +807,39 @@ pub unsafe extern "C" fn squishdb_result_value_blob(
 
 #[no_mangle]
 pub extern "C" fn squishdb_batch_new(num_cols: usize) -> *mut SquishBatch {
-    Box::into_raw(Box::new(SquishBatch {
-        num_cols: num_cols.max(1),
-        rows: Vec::new(),
-        current: Vec::with_capacity(num_cols.max(1)),
-    }))
+    clear_last_error();
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        if num_cols == 0 || num_cols > MAX_FFI_BATCH_COLS {
+            set_last_error_code(
+                SQUISHDB_ERR_INVALID,
+                &format!(
+                    "Invalid batch column count {} (expected 1..={})",
+                    num_cols, MAX_FFI_BATCH_COLS
+                ),
+            );
+            return ptr::null_mut();
+        }
+        Box::into_raw(Box::new(SquishBatch {
+            num_cols,
+            rows: Vec::new(),
+            current: Vec::with_capacity(num_cols),
+        }))
+    }));
+    match res {
+        Ok(p) => p,
+        Err(_) => {
+            set_last_error_code(SQUISHDB_ERR_PANIC, "Internal panic in squishdb_batch_new");
+            ptr::null_mut()
+        }
+    }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn squishdb_batch_free(batch: *mut SquishBatch) {
     if !batch.is_null() {
-        drop(Box::from_raw(batch));
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            drop(Box::from_raw(batch));
+        }));
     }
 }
 
@@ -792,13 +882,17 @@ pub unsafe extern "C" fn squishdb_batch_push_text(
     len: usize,
 ) -> c_int {
     if batch.is_null() {
-        set_last_error("Null SquishBatch pointer");
+        set_last_error_code(SQUISHDB_ERR_NULL, "Null SquishBatch pointer");
         return SQUISHDB_ERR_NULL;
+    }
+    if len > isize::MAX as usize {
+        set_last_error_code(SQUISHDB_ERR_INVALID, "Text length exceeds maximum slice size");
+        return SQUISHDB_ERR_INVALID;
     }
     let bytes = if len == 0 {
         &[]
     } else if ptr.is_null() {
-        set_last_error("Null text pointer with non-zero length");
+        set_last_error_code(SQUISHDB_ERR_NULL, "Null text pointer with non-zero length");
         return SQUISHDB_ERR_NULL;
     } else {
         slice::from_raw_parts(ptr as *const u8, len)
@@ -809,7 +903,10 @@ pub unsafe extern "C" fn squishdb_batch_push_text(
             SQUISHDB_OK
         }
         Err(e) => {
-            set_last_error(&format!("Invalid UTF-8 in batch text: {}", e));
+            set_last_error_code(
+                SQUISHDB_ERR_INVALID,
+                &format!("Invalid UTF-8 in batch text: {}", e),
+            );
             SQUISHDB_ERR_INVALID
         }
     }
@@ -821,7 +918,7 @@ pub unsafe extern "C" fn squishdb_batch_push_cstr(
     s: *const c_char,
 ) -> c_int {
     if batch.is_null() {
-        set_last_error("Null SquishBatch pointer");
+        set_last_error_code(SQUISHDB_ERR_NULL, "Null SquishBatch pointer");
         return SQUISHDB_ERR_NULL;
     }
     match cstr_to_str(s, "text") {
@@ -840,13 +937,17 @@ pub unsafe extern "C" fn squishdb_batch_push_blob(
     len: usize,
 ) -> c_int {
     if batch.is_null() {
-        set_last_error("Null SquishBatch pointer");
+        set_last_error_code(SQUISHDB_ERR_NULL, "Null SquishBatch pointer");
         return SQUISHDB_ERR_NULL;
+    }
+    if len > isize::MAX as usize {
+        set_last_error_code(SQUISHDB_ERR_INVALID, "Blob length exceeds maximum slice size");
+        return SQUISHDB_ERR_INVALID;
     }
     let bytes = if len == 0 {
         Vec::new()
     } else if data.is_null() {
-        set_last_error("Null blob pointer with non-zero length");
+        set_last_error_code(SQUISHDB_ERR_NULL, "Null blob pointer with non-zero length");
         return SQUISHDB_ERR_NULL;
     } else {
         slice::from_raw_parts(data, len).to_vec()
@@ -864,7 +965,7 @@ unsafe fn run_batch_insert(
     clear_last_error();
     let res = catch_unwind(AssertUnwindSafe(|| {
         if db.is_null() || batch.is_null() {
-            set_last_error("Null pointer passed to batch insert");
+            set_last_error_code(SQUISHDB_ERR_NULL, "Null pointer passed to batch insert");
             return -1;
         }
         let tbl = match cstr_to_str(table, "table") {
@@ -873,14 +974,18 @@ unsafe fn run_batch_insert(
         };
         let b = &mut *batch;
         if !b.current.is_empty() {
-            set_last_error("Incomplete row in SquishBatch (column count mismatch)");
+            set_last_error_code(
+                SQUISHDB_ERR_INVALID,
+                "Incomplete row in SquishBatch (column count mismatch)",
+            );
             return -1;
         }
         let rows = std::mem::take(&mut b.rows);
+        let mut guard = (*db).lock_db();
         let r = if bulk {
-            (*db).inner.bulk_insert(tbl, rows)
+            guard.bulk_insert(tbl, rows)
         } else {
-            (*db).inner.insert_batch(tbl, rows)
+            guard.insert_batch(tbl, rows)
         };
         match r {
             Ok(n) => n as i64,
@@ -893,7 +998,7 @@ unsafe fn run_batch_insert(
     match res {
         Ok(n) => n,
         Err(_) => {
-            set_last_error("Internal panic in batch insert");
+            set_last_error_code(SQUISHDB_ERR_PANIC, "Internal panic in batch insert");
             -1
         }
     }
@@ -928,10 +1033,11 @@ where
     clear_last_error();
     let res = catch_unwind(AssertUnwindSafe(|| {
         if db.is_null() {
-            set_last_error("Null SquishDb pointer");
+            set_last_error_code(SQUISHDB_ERR_NULL, "Null SquishDb pointer");
             return SQUISHDB_ERR_NULL;
         }
-        match f(&mut (*db).inner) {
+        let mut guard = (*db).lock_db();
+        match f(&mut guard) {
             Ok(()) => SQUISHDB_OK,
             Err(e) => error_to_code(&e),
         }
@@ -939,7 +1045,7 @@ where
     match res {
         Ok(code) => code,
         Err(_) => {
-            set_last_error(&format!("Internal panic in {}", op_name));
+            set_last_error_code(SQUISHDB_ERR_PANIC, &format!("Internal panic in {}", op_name));
             SQUISHDB_ERR_PANIC
         }
     }
@@ -965,11 +1071,15 @@ pub unsafe extern "C" fn squishdb_in_transaction(db: *const SquishDb) -> c_int {
     if db.is_null() {
         return 0;
     }
-    if (*db).inner.in_transaction() {
-        1
-    } else {
-        0
-    }
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        let guard = (*db).lock_db();
+        if guard.in_transaction() {
+            1
+        } else {
+            0
+        }
+    }));
+    res.unwrap_or(0)
 }
 
 #[no_mangle]
@@ -990,14 +1100,15 @@ pub unsafe extern "C" fn squishdb_backup_to(
     clear_last_error();
     let res = catch_unwind(AssertUnwindSafe(|| {
         if db.is_null() {
-            set_last_error("Null SquishDb pointer");
+            set_last_error_code(SQUISHDB_ERR_NULL, "Null SquishDb pointer");
             return SQUISHDB_ERR_NULL;
         }
         let dest = match cstr_to_str(dest_path, "dest_path") {
             Ok(s) => s,
             Err(code) => return code,
         };
-        match (*db).inner.backup_to(dest) {
+        let mut guard = (*db).lock_db();
+        match guard.backup_to(dest) {
             Ok(()) => SQUISHDB_OK,
             Err(e) => error_to_code(&e),
         }
@@ -1005,7 +1116,7 @@ pub unsafe extern "C" fn squishdb_backup_to(
     match res {
         Ok(code) => code,
         Err(_) => {
-            set_last_error("Internal panic in squishdb_backup_to");
+            set_last_error_code(SQUISHDB_ERR_PANIC, "Internal panic in squishdb_backup_to");
             SQUISHDB_ERR_PANIC
         }
     }
@@ -1016,10 +1127,11 @@ pub unsafe extern "C" fn squishdb_stats_report(db: *const SquishDb) -> *mut c_ch
     clear_last_error();
     let res = catch_unwind(AssertUnwindSafe(|| {
         if db.is_null() {
-            set_last_error("Null SquishDb pointer");
+            set_last_error_code(SQUISHDB_ERR_NULL, "Null SquishDb pointer");
             return ptr::null_mut();
         }
-        match (*db).inner.stats() {
+        let guard = (*db).lock_db();
+        match guard.stats() {
             Ok(s) => string_to_c_alloc(s.format_report()),
             Err(e) => {
                 error_to_code(&e);
@@ -1030,7 +1142,7 @@ pub unsafe extern "C" fn squishdb_stats_report(db: *const SquishDb) -> *mut c_ch
     match res {
         Ok(p) => p,
         Err(_) => {
-            set_last_error("Internal panic in squishdb_stats_report");
+            set_last_error_code(SQUISHDB_ERR_PANIC, "Internal panic in squishdb_stats_report");
             ptr::null_mut()
         }
     }
@@ -1041,10 +1153,11 @@ pub unsafe extern "C" fn squishdb_stats_json(db: *const SquishDb) -> *mut c_char
     clear_last_error();
     let res = catch_unwind(AssertUnwindSafe(|| {
         if db.is_null() {
-            set_last_error("Null SquishDb pointer");
+            set_last_error_code(SQUISHDB_ERR_NULL, "Null SquishDb pointer");
             return ptr::null_mut();
         }
-        match (*db).inner.stats() {
+        let guard = (*db).lock_db();
+        match guard.stats() {
             Ok(s) => string_to_c_alloc(s.to_json()),
             Err(e) => {
                 error_to_code(&e);
@@ -1055,7 +1168,7 @@ pub unsafe extern "C" fn squishdb_stats_json(db: *const SquishDb) -> *mut c_char
     match res {
         Ok(p) => p,
         Err(_) => {
-            set_last_error("Internal panic in squishdb_stats_json");
+            set_last_error_code(SQUISHDB_ERR_PANIC, "Internal panic in squishdb_stats_json");
             ptr::null_mut()
         }
     }
@@ -1066,10 +1179,10 @@ pub unsafe extern "C" fn squishdb_table_names_json(db: *const SquishDb) -> *mut 
     clear_last_error();
     let res = catch_unwind(AssertUnwindSafe(|| {
         if db.is_null() {
-            set_last_error("Null SquishDb pointer");
+            set_last_error_code(SQUISHDB_ERR_NULL, "Null SquishDb pointer");
             return ptr::null_mut();
         }
-        let names = (*db).inner.table_names();
+        let names = (*db).lock_db().table_names();
         let mut out = String::from("[");
         for (i, n) in names.iter().enumerate() {
             if i > 0 {
@@ -1095,7 +1208,10 @@ pub unsafe extern "C" fn squishdb_table_names_json(db: *const SquishDb) -> *mut 
     match res {
         Ok(p) => p,
         Err(_) => {
-            set_last_error("Internal panic in squishdb_table_names_json");
+            set_last_error_code(
+                SQUISHDB_ERR_PANIC,
+                "Internal panic in squishdb_table_names_json",
+            );
             ptr::null_mut()
         }
     }

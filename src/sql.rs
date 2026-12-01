@@ -1737,15 +1737,22 @@ impl<'a> Parser<'a> {
             Token::Question => Ok(Expr::Literal(self.bind_next_param()?)),
             Token::DollarParam(idx) => Ok(Expr::Literal(self.bind_numbered_param(idx)?)),
             Token::Minus => {
-                if let Token::UInt(v) = self.peek().clone() {
-                    self.next();
-                    if v == (i64::MAX as u64) + 1 {
-                        return Ok(Expr::Literal(Value::Integer(i64::MIN)));
+                match self.peek().clone() {
+                    Token::UInt(v) => {
+                        self.next();
+                        if v == (i64::MAX as u64) + 1 {
+                            return Ok(Expr::Literal(Value::Integer(i64::MIN)));
+                        }
+                        let iv = i64::try_from(v).map_err(|_| {
+                            Error::Sql(format!("Integer literal out of range: -{}", v))
+                        })?;
+                        return Ok(Expr::Literal(Value::Integer(-iv)));
                     }
-                    let iv = i64::try_from(v).map_err(|_| {
-                        Error::Sql(format!("Integer literal out of range: -{}", v))
-                    })?;
-                    return Ok(Expr::Literal(Value::Integer(-iv)));
+                    Token::Float(v) => {
+                        self.next();
+                        return Ok(Expr::Literal(Value::Real(-v)));
+                    }
+                    _ => {}
                 }
                 Ok(Expr::UnaryNeg(Box::new(self.parse_primary()?)))
             }
@@ -1936,7 +1943,7 @@ pub fn format_expr(expr: &Expr) -> Result<String> {
             name,
         } => Ok(format!("{}.{}", quote_ident(t), quote_ident(name))),
         Expr::UnaryNot(e) => Ok(format!("(NOT {})", format_expr(e)?)),
-        Expr::UnaryNeg(e) => Ok(format!("(-{})", format_expr(e)?)),
+        Expr::UnaryNeg(e) => Ok(format!("(- {})", format_expr(e)?)),
         Expr::Binary { left, op, right } => {
             let op_s = match op {
                 BinOp::Eq => "=",
@@ -2633,10 +2640,15 @@ impl EvalSchema {
     }
 }
 
-fn substitute_select_aliases(expr: &Expr, items: &[SelectItem], schema: &EvalSchema) -> Expr {
+fn substitute_select_aliases(
+    expr: &Expr,
+    items: &[SelectItem],
+    schema: &EvalSchema,
+    prefer_alias: bool,
+) -> Expr {
     match expr {
         Expr::Column { table: None, name } => {
-            if schema.resolve(None, name).is_err() {
+            if prefer_alias || schema.resolve(None, name).is_err() {
                 for item in items {
                     if let SelectItem::Expr {
                         expr: item_expr,
@@ -2651,14 +2663,20 @@ fn substitute_select_aliases(expr: &Expr, items: &[SelectItem], schema: &EvalSch
             }
             expr.clone()
         }
-        Expr::UnaryNot(e) => {
-            Expr::UnaryNot(Box::new(substitute_select_aliases(e, items, schema)))
-        }
-        Expr::UnaryNeg(e) => {
-            Expr::UnaryNeg(Box::new(substitute_select_aliases(e, items, schema)))
-        }
+        Expr::UnaryNot(e) => Expr::UnaryNot(Box::new(substitute_select_aliases(
+            e,
+            items,
+            schema,
+            prefer_alias,
+        ))),
+        Expr::UnaryNeg(e) => Expr::UnaryNeg(Box::new(substitute_select_aliases(
+            e,
+            items,
+            schema,
+            prefer_alias,
+        ))),
         Expr::IsNull { expr: e, negated } => Expr::IsNull {
-            expr: Box::new(substitute_select_aliases(e, items, schema)),
+            expr: Box::new(substitute_select_aliases(e, items, schema, prefer_alias)),
             negated: *negated,
         },
         Expr::Between {
@@ -2667,25 +2685,25 @@ fn substitute_select_aliases(expr: &Expr, items: &[SelectItem], schema: &EvalSch
             high,
             negated,
         } => Expr::Between {
-            expr: Box::new(substitute_select_aliases(e, items, schema)),
-            low: Box::new(substitute_select_aliases(low, items, schema)),
-            high: Box::new(substitute_select_aliases(high, items, schema)),
+            expr: Box::new(substitute_select_aliases(e, items, schema, prefer_alias)),
+            low: Box::new(substitute_select_aliases(low, items, schema, prefer_alias)),
+            high: Box::new(substitute_select_aliases(high, items, schema, prefer_alias)),
             negated: *negated,
         },
         Expr::Binary { left, op, right } => Expr::Binary {
-            left: Box::new(substitute_select_aliases(left, items, schema)),
+            left: Box::new(substitute_select_aliases(left, items, schema, prefer_alias)),
             op: *op,
-            right: Box::new(substitute_select_aliases(right, items, schema)),
+            right: Box::new(substitute_select_aliases(right, items, schema, prefer_alias)),
         },
         Expr::InList {
             expr: e,
             list,
             negated,
         } => Expr::InList {
-            expr: Box::new(substitute_select_aliases(e, items, schema)),
+            expr: Box::new(substitute_select_aliases(e, items, schema, prefer_alias)),
             list: list
                 .iter()
-                .map(|x| substitute_select_aliases(x, items, schema))
+                .map(|x| substitute_select_aliases(x, items, schema, prefer_alias))
                 .collect(),
             negated: *negated,
         },
@@ -2694,15 +2712,37 @@ fn substitute_select_aliases(expr: &Expr, items: &[SelectItem], schema: &EvalSch
                 .iter()
                 .map(|(c, v)| {
                     (
-                        substitute_select_aliases(c, items, schema),
-                        substitute_select_aliases(v, items, schema),
+                        substitute_select_aliases(c, items, schema, prefer_alias),
+                        substitute_select_aliases(v, items, schema, prefer_alias),
                     )
                 })
                 .collect(),
             else_expr: else_expr
                 .as_deref()
-                .map(|e| Box::new(substitute_select_aliases(e, items, schema))),
+                .map(|e| Box::new(substitute_select_aliases(e, items, schema, prefer_alias))),
         },
+        Expr::Aggregate(agg) => {
+            let mapped = match agg {
+                AggFunc::CountStar => AggFunc::CountStar,
+                AggFunc::Count(expr, distinct) => AggFunc::Count(
+                    Box::new(substitute_select_aliases(expr, items, schema, false)),
+                    *distinct,
+                ),
+                AggFunc::Sum(e) => {
+                    AggFunc::Sum(Box::new(substitute_select_aliases(e, items, schema, false)))
+                }
+                AggFunc::Avg(e) => {
+                    AggFunc::Avg(Box::new(substitute_select_aliases(e, items, schema, false)))
+                }
+                AggFunc::Min(e) => {
+                    AggFunc::Min(Box::new(substitute_select_aliases(e, items, schema, false)))
+                }
+                AggFunc::Max(e) => {
+                    AggFunc::Max(Box::new(substitute_select_aliases(e, items, schema, false)))
+                }
+            };
+            Expr::Aggregate(mapped)
+        }
         other => other.clone(),
     }
 }
@@ -2748,6 +2788,14 @@ fn validate_where_columns(expr: &Expr, schema: &EvalSchema) -> Result<()> {
             }
             Ok(())
         }
+        Expr::Aggregate(agg) => match agg {
+            AggFunc::CountStar => Ok(()),
+            AggFunc::Count(e, _)
+            | AggFunc::Sum(e)
+            | AggFunc::Avg(e)
+            | AggFunc::Min(e)
+            | AggFunc::Max(e) => validate_where_columns(e, schema),
+        },
         _ => Ok(()),
     }
 }
@@ -2788,16 +2836,27 @@ fn eval_expr_ctx(
     match expr {
         Expr::Literal(v) => Ok(v.clone()),
         Expr::Column { table, name } => {
+            // Check real schema columns first so a user column named `rowid` is not shadowed.
+            if let Ok(idx) = schema.resolve(table.as_deref(), name) {
+                let r = row.ok_or_else(|| {
+                    Error::Sql(format!("Column '{}' not allowed in constant context", name))
+                })?;
+                return Ok(r[idx].clone());
+            }
             if table.is_none() && name.eq_ignore_ascii_case("rowid") {
                 if let Some(id) = rowid {
                     return Ok(Value::Integer(id));
                 }
             }
-            let r = row.ok_or_else(|| {
-                Error::Sql(format!("Column '{}' not allowed in constant context", name))
-            })?;
-            let idx = schema.resolve(table.as_deref(), name)?;
-            Ok(r[idx].clone())
+            if row.is_none() {
+                return Err(Error::Sql(format!(
+                    "Column '{}' not allowed in constant context",
+                    name
+                )));
+            }
+            // Re-run resolve to produce the exact Unknown/Ambiguous column error.
+            let _ = schema.resolve(table.as_deref(), name)?;
+            unreachable!()
         }
         Expr::Aggregate(agg) => {
             let rows = group_rows
@@ -2876,12 +2935,21 @@ fn eval_expr_ctx(
             let mut found = false;
             let mut saw_null = false;
             for item in list {
-                let v = eval_expr_ctx(item, schema, row, rowid, group_rows)?;
-                if v.is_null() {
-                    saw_null = true;
-                } else if target.sql_cmp(&v) == Ordering::Equal {
-                    found = true;
-                    break;
+                if let Expr::Literal(v) = item {
+                    if v.is_null() {
+                        saw_null = true;
+                    } else if target.sql_cmp(v) == Ordering::Equal {
+                        found = true;
+                        break;
+                    }
+                } else {
+                    let v = eval_expr_ctx(item, schema, row, rowid, group_rows)?;
+                    if v.is_null() {
+                        saw_null = true;
+                    } else if target.sql_cmp(&v) == Ordering::Equal {
+                        found = true;
+                        break;
+                    }
                 }
             }
             if found {
@@ -3323,13 +3391,17 @@ fn compile_vec_filter(expr: &Expr, schema: &TableSchema, base_alias: &str) -> Op
                 (ColumnType::Real, BinOp::Gt, Value::Real(v)) if !v.is_nan() => {
                     Some(VecFilter::GtReal(ci, *v))
                 }
-                (ColumnType::Real, BinOp::Gt, Value::Integer(v)) if (*v as f64) as i64 == *v => {
+                (ColumnType::Real, BinOp::Gt, Value::Integer(v))
+                    if Value::Integer(*v).sql_cmp(&Value::Real(*v as f64)).is_eq() =>
+                {
                     Some(VecFilter::GtReal(ci, *v as f64))
                 }
                 (ColumnType::Real, BinOp::Lt, Value::Real(v)) if !v.is_nan() => {
                     Some(VecFilter::LtReal(ci, *v))
                 }
-                (ColumnType::Real, BinOp::Lt, Value::Integer(v)) if (*v as f64) as i64 == *v => {
+                (ColumnType::Real, BinOp::Lt, Value::Integer(v))
+                    if Value::Integer(*v).sql_cmp(&Value::Real(*v as f64)).is_eq() =>
+                {
                     Some(VecFilter::LtReal(ci, *v as f64))
                 }
                 _ => None,
@@ -3645,7 +3717,7 @@ fn try_vectorized_group_by(
 
     let start = sel.offset.unwrap_or(0).min(out_rows.len());
     let end = match sel.limit {
-        Some(l) => (start + l).min(out_rows.len()),
+        Some(l) => start.saturating_add(l).min(out_rows.len()),
         None => out_rows.len(),
     };
     let final_rows: Vec<Vec<Value>> = out_rows
@@ -3702,7 +3774,13 @@ fn resolve_subqueries_in_expr(
             negated,
         } => {
             let resolved_inner = resolve_subqueries_in_expr(db, inner, ctes)?;
-            let (_, sub_rows, _) = execute_select_with_ctes(db, subquery, ctes)?;
+            let (sub_cols, sub_rows, _) = execute_select_with_ctes(db, subquery, ctes)?;
+            if sub_cols.len() != 1 {
+                return Err(Error::Sql(format!(
+                    "Subquery in IN (...) must return exactly 1 column, got {}",
+                    sub_cols.len()
+                )));
+            }
             let list = sub_rows
                 .into_iter()
                 .map(|r| Expr::Literal(r.into_iter().next().unwrap_or(Value::Null)))
@@ -4356,13 +4434,18 @@ fn execute_select_with_ctes(
     sel: &SelectStmt,
     outer_ctes: &VirtualTables,
 ) -> Result<(Vec<String>, Vec<Vec<Value>>, String)> {
-    // 1. Materialize any CTEs (`WITH ...`) in order
+    // 1. Materialize any CTEs (`WITH ...`) in order (reject duplicate CTE names)
     let mut ctes = outer_ctes.clone();
+    let mut local_cte_names: HashSet<String> = HashSet::new();
     let mut plan_notes = Vec::new();
     for cte in &sel.ctes {
+        let lower = cte.name.to_ascii_lowercase();
+        if !local_cte_names.insert(lower.clone()) {
+            return Err(Error::Sql(format!("Duplicate CTE name '{}'", cte.name)));
+        }
         let (cols, rows, _) = execute_select_with_ctes(db, &cte.query, &ctes)?;
         plan_notes.push(format!("CTE '{}' ({} rows)", cte.name, rows.len()));
-        ctes.insert(cte.name.to_ascii_lowercase(), (cols, rows));
+        ctes.insert(lower, (cols, rows));
     }
 
     // Resolve any `IN (SELECT ...)` subqueries across WHERE, HAVING, JOIN ON, GROUP BY, ORDER BY, and SELECT items
@@ -4416,8 +4499,14 @@ fn execute_select_with_ctes(
                 alias,
             } = &sel_eff.items[0]
             {
-                let count = db.count_rows(&base_schema.name)?;
                 let col = alias.clone().unwrap_or_else(|| "COUNT(*)".into());
+                // Validate ORDER BY expressions upfront so `SELECT COUNT(*) FROM t ORDER BY bogus` errors.
+                let es = EvalSchema::from_single(base_alias, base_schema);
+                for (oexpr, _) in &sel_eff.order_by {
+                    let sub = substitute_select_aliases(oexpr, &sel_eff.items, &es, true);
+                    validate_where_columns(&sub, &es)?;
+                }
+                let count = db.count_rows(&base_schema.name)?;
                 let plan = format!(
                     "FAST METADATA COUNT(*) on '{}' -> 0 pages scanned ({} rows)",
                     base_schema.name, count
@@ -4556,6 +4645,7 @@ fn execute_select_with_ctes(
     let mut syntactic_alias_order: Vec<String> = Vec::new();
     let (mut eval_schema, mut rows): (EvalSchema, Vec<(Option<i64>, Vec<Value>)>);
 
+    let mut cached_trailing_virtual: HashMap<usize, (Vec<String>, Vec<Vec<Value>>)> = HashMap::new();
     if inner_prefix_len >= 1 {
         // Gather metadata for all relations (leading INNER JOIN block + trailing joins) so
         // unqualified column ambiguity checks match full query scope.
@@ -4631,6 +4721,12 @@ fn execute_select_with_ctes(
             syntactic_alias_order.push(meta.alias.clone());
             all_metas.push(meta);
             cached_virtual[ri] = vrows;
+        }
+
+        for ri in inner_count..all_refs.len() {
+            if let Some(vrows) = cached_virtual[ri].take() {
+                cached_trailing_virtual.insert(ri - 1, (all_metas[ri].col_names.clone(), vrows));
+            }
         }
 
         // Partition ON clauses of the leading INNER JOIN block + top-level WHERE conjuncts into:
@@ -5053,8 +5149,88 @@ fn execute_select_with_ctes(
                         ));
                         sc
                     } else {
-                        let (sc, m) =
-                            db.scan_filtered_with_metrics(&base_schema.name, None, None)?;
+                        // Leading LEFT JOIN: safely push single-table WHERE conjuncts that ONLY
+                        // reference the preserved left table so indexes, Bloom filters, and zone maps work!
+                        fn collect_col_refs<'a>(
+                            e: &'a Expr,
+                            out: &mut Vec<(Option<&'a str>, &'a str)>,
+                        ) {
+                            match e {
+                                Expr::Column { table, name } => {
+                                    out.push((table.as_deref(), name.as_str()));
+                                }
+                                Expr::UnaryNot(x)
+                                | Expr::UnaryNeg(x)
+                                | Expr::IsNull { expr: x, .. } => collect_col_refs(x, out),
+                                Expr::Binary { left, right, .. } => {
+                                    collect_col_refs(left, out);
+                                    collect_col_refs(right, out);
+                                }
+                                Expr::Between {
+                                    expr, low, high, ..
+                                } => {
+                                    collect_col_refs(expr, out);
+                                    collect_col_refs(low, out);
+                                    collect_col_refs(high, out);
+                                }
+                                Expr::InList { expr, list, .. } => {
+                                    collect_col_refs(expr, out);
+                                    for it in list {
+                                        collect_col_refs(it, out);
+                                    }
+                                }
+                                Expr::Case { whens, else_expr } => {
+                                    for (c, v) in whens {
+                                        collect_col_refs(c, out);
+                                        collect_col_refs(v, out);
+                                    }
+                                    if let Some(el) = else_expr {
+                                        collect_col_refs(el, out);
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        let mut push_parts: Vec<Expr> = Vec::new();
+                        let mut rem_parts: Vec<Expr> = Vec::new();
+                        if let Some(ref w) = sel_eff.where_clause {
+                            let mut parts = Vec::new();
+                            split_and_conjuncts(w, &mut parts);
+                            for p in parts {
+                                let mut cols_ref = Vec::new();
+                                collect_col_refs(p, &mut cols_ref);
+                                let only_left = !cols_ref.is_empty()
+                                    && cols_ref.iter().all(|(t, c)| {
+                                        if let Some(tbl) = t {
+                                            tbl.eq_ignore_ascii_case(alias)
+                                                && base_schema.col_index(c).is_some()
+                                        } else {
+                                            base_schema.col_index(c).is_some()
+                                                && !sel_eff.joins.iter().any(|j| match &j.table.factor {
+                                                    TableFactor::Table(tn) => db
+                                                        .table_schema(tn)
+                                                        .is_some_and(|rs| rs.col_index(c).is_some()),
+                                                    _ => true,
+                                                })
+                                        }
+                                    });
+                                if only_left {
+                                    push_parts.push(p.clone());
+                                } else {
+                                    rem_parts.push(p.clone());
+                                }
+                            }
+                        }
+                        let pushed_expr = combine_and_exprs(push_parts);
+                        if pushed_expr.is_some() {
+                            remaining_where_override = Some(combine_and_exprs(rem_parts));
+                        }
+                        let (sc, m) = db.scan_filtered_with_alias(
+                            &base_schema.name,
+                            Some(alias),
+                            pushed_expr.as_ref(),
+                            None,
+                        )?;
                         plan_notes.push(format!(
                             "SCAN '{}' | total_pages={} | scanned={} (cache_hits={})",
                             base_schema.name, m.total_pages, m.pages_scanned, m.cache_hits
@@ -5076,13 +5252,18 @@ fn execute_select_with_ctes(
     }
 
     // 4. Execute any remaining JOINs starting at the first LEFT JOIN (preserves LEFT JOIN semantics)
-    for join in &sel_eff.joins[inner_prefix_len..] {
+    for (j_off, join) in sel_eff.joins[inner_prefix_len..].iter().enumerate() {
+        let j_idx = inner_prefix_len + j_off;
         let (right_alias, right_col_names, right_rows): (String, Vec<String>, Vec<Vec<Value>>) =
             match &join.table.factor {
                 TableFactor::Subquery(sub) => {
-                    let (scols, srows, _) = execute_select_with_ctes(db, sub, &ctes)?;
                     let a = join.table.alias.clone().unwrap_or_else(|| "_sub".into());
-                    (a, scols, srows)
+                    if let Some((scols, cached_rows)) = cached_trailing_virtual.remove(&j_idx) {
+                        (a, scols, cached_rows)
+                    } else {
+                        let (scols, srows, _) = execute_select_with_ctes(db, sub, &ctes)?;
+                        (a, scols, srows)
+                    }
                 }
                 TableFactor::Table(tname) => {
                     let lower = tname.to_ascii_lowercase();
@@ -5115,67 +5296,113 @@ fn execute_select_with_ctes(
             )));
         }
         eval_schema.extend(&right_alias, &right_col_names);
+        // Validate JOIN ON columns upfront even if left or right side has 0 rows!
+        validate_where_columns(&join.on, &eval_schema)?;
 
-        let equi_cols: Option<(usize, usize)> = if let Expr::Binary {
-            left,
-            op: BinOp::Eq,
-            right,
-        } = &join.on
-        {
-            if let (
-                Expr::Column {
-                    table: lt,
-                    name: ln,
-                },
-                Expr::Column {
-                    table: rt,
-                    name: rn,
-                },
-            ) = (left.as_ref(), right.as_ref())
+        // Extract all AND-connected equi-join key pairs + residual ON predicates so multi-column
+        // LEFT/INNER joins and `ON a.id = b.id AND b.flag = 1` still use Hash Join!
+        let mut on_parts = Vec::new();
+        split_and_conjuncts(&join.on, &mut on_parts);
+        let mut equi_pairs: Vec<(usize, usize)> = Vec::new();
+        let mut residual_on: Vec<&Expr> = Vec::new();
+        for part in on_parts {
+            let mut matched_eq = None;
+            if let Expr::Binary {
+                left,
+                op: BinOp::Eq,
+                right,
+            } = part
             {
-                let li = eval_schema.resolve(lt.as_deref(), ln).ok();
-                let ri = eval_schema.resolve(rt.as_deref(), rn).ok();
-                match (li, ri) {
-                    (Some(a), Some(b)) if a < left_width && b >= left_width => {
-                        Some((a, b - left_width))
-                    }
-                    (Some(a), Some(b)) if b < left_width && a >= left_width => {
-                        Some((b, a - left_width))
-                    }
-                    _ => None,
+                if let (
+                    Expr::Column {
+                        table: lt,
+                        name: ln,
+                    },
+                    Expr::Column {
+                        table: rt,
+                        name: rn,
+                    },
+                ) = (left.as_ref(), right.as_ref())
+                {
+                    let li = eval_schema.resolve(lt.as_deref(), ln).ok();
+                    let ri = eval_schema.resolve(rt.as_deref(), rn).ok();
+                    matched_eq = match (li, ri) {
+                        (Some(a), Some(b)) if a < left_width && b >= left_width => {
+                            Some((a, b - left_width))
+                        }
+                        (Some(a), Some(b)) if b < left_width && a >= left_width => {
+                            Some((b, a - left_width))
+                        }
+                        _ => None,
+                    };
                 }
-            } else {
-                None
             }
-        } else {
-            None
-        };
+            if let Some(pair) = matched_eq {
+                equi_pairs.push(pair);
+            } else {
+                residual_on.push(part);
+            }
+        }
 
         let mut joined: Vec<(Option<i64>, Vec<Value>)> = Vec::new();
-        if let Some((l_idx, r_idx)) = equi_cols {
+        if !equi_pairs.is_empty() {
             plan_notes.push(format!(
-                "HASH {:?} JOIN '{}' ({} right rows)",
+                "HASH {:?} JOIN '{}' ({} right rows, {} key(s))",
                 join.kind,
                 right_alias,
-                right_rows.len()
+                right_rows.len(),
+                equi_pairs.len()
             ));
+            let hash_row_keys = |row: &[Value], idxs: &[usize]| -> Option<u64> {
+                if idxs.len() == 1 {
+                    return hash_value(&row[idxs[0]]);
+                }
+                let mut acc = 0x517c_c1b7_2722_0a95u64;
+                for &ci in idxs {
+                    let h = hash_value(&row[ci])?;
+                    acc = crate::index::splitmix64(acc ^ h.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+                }
+                Some(acc)
+            };
+            let l_idxs: Vec<usize> = equi_pairs.iter().map(|&(l, _)| l).collect();
+            let r_idxs: Vec<usize> = equi_pairs.iter().map(|&(_, r)| r).collect();
             let mut ht: HashMap<u64, Vec<usize>> = HashMap::with_capacity(right_rows.len());
             for (ri, rrow) in right_rows.iter().enumerate() {
-                if let Some(h) = hash_value(&rrow[r_idx]) {
+                if let Some(h) = hash_row_keys(rrow, &r_idxs) {
                     ht.entry(h).or_default().push(ri);
                 }
             }
             for (_, lvals) in rows {
                 let mut matched_any = false;
-                if let Some(h) = hash_value(&lvals[l_idx]) {
+                if let Some(h) = hash_row_keys(&lvals, &l_idxs) {
                     if let Some(bucket) = ht.get(&h) {
                         for &ri in bucket {
-                            if lvals[l_idx].sql_cmp(&right_rows[ri][r_idx]) == Ordering::Equal {
+                            let rrow = &right_rows[ri];
+                            if equi_pairs
+                                .iter()
+                                .all(|&(li, r_i)| lvals[li].sql_cmp(&rrow[r_i]) == Ordering::Equal)
+                            {
                                 let mut combined = Vec::with_capacity(left_width + right_width);
                                 combined.extend_from_slice(&lvals);
-                                combined.extend_from_slice(&right_rows[ri]);
-                                joined.push((None, combined));
-                                matched_any = true;
+                                combined.extend_from_slice(rrow);
+                                let mut ok = true;
+                                for res_expr in &residual_on {
+                                    if value_to_bool(eval_expr_ctx(
+                                        res_expr,
+                                        &eval_schema,
+                                        Some(&combined),
+                                        None,
+                                        None,
+                                    )?)? != Some(true)
+                                    {
+                                        ok = false;
+                                        break;
+                                    }
+                                }
+                                if ok {
+                                    joined.push((None, combined));
+                                    matched_any = true;
+                                }
                             }
                         }
                     }
@@ -5332,7 +5559,27 @@ fn execute_select_with_ctes(
         let having_resolved = sel_eff
             .having
             .as_ref()
-            .map(|h| substitute_select_aliases(h, &sel_eff.items, &eval_schema));
+            .map(|h| substitute_select_aliases(h, &sel_eff.items, &eval_schema, true));
+        // Validate SELECT, GROUP BY, HAVING, and ORDER BY column references even when 0 rows match.
+        for item in &sel_eff.items {
+            if let SelectItem::Expr { expr, .. } = item {
+                validate_where_columns(expr, &eval_schema)?;
+            }
+        }
+        for gexpr in &sel_eff.group_by {
+            validate_where_columns(gexpr, &eval_schema)?;
+        }
+        if let Some(ref h) = having_resolved {
+            validate_where_columns(h, &eval_schema)?;
+        }
+        let order_resolved: Vec<Expr> = sel_eff
+            .order_by
+            .iter()
+            .map(|(o, _)| substitute_select_aliases(o, &sel_eff.items, &eval_schema, true))
+            .collect();
+        for oexpr in &order_resolved {
+            validate_where_columns(oexpr, &eval_schema)?;
+        }
 
         for gk in group_order {
             let g_rows = &groups[&gk];
@@ -5383,15 +5630,26 @@ fn execute_select_with_ctes(
                 }
             }
             let mut skeys = Vec::with_capacity(sel_eff.order_by.len());
-            for (oexpr, _) in &sel_eff.order_by {
-                if let Expr::Column { table: None, name } = oexpr {
-                    if let Some(ai) = out_cols.iter().position(|c| c.eq_ignore_ascii_case(name)) {
-                        skeys.push(proj[ai].clone());
+            for (raw_oexpr, sub_oexpr) in sel_eff.order_by.iter().zip(&order_resolved) {
+                if let Expr::Column { table: None, name } = &raw_oexpr.0 {
+                    let matches: Vec<usize> = out_cols
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, c)| c.eq_ignore_ascii_case(name))
+                        .map(|(i, _)| i)
+                        .collect();
+                    if matches.len() == 1 {
+                        skeys.push(proj[matches[0]].clone());
                         continue;
+                    } else if matches.len() > 1 {
+                        return Err(Error::Sql(format!(
+                            "Ambiguous column '{}' in ORDER BY",
+                            name
+                        )));
                     }
                 }
                 skeys.push(eval_expr_ctx(
-                    oexpr,
+                    sub_oexpr,
                     &eval_schema,
                     rep_row,
                     None,
@@ -5401,6 +5659,38 @@ fn execute_select_with_ctes(
             out_rows.push((proj, skeys));
         }
     } else {
+        // Validate SELECT and ORDER BY column references upfront even when 0 rows match.
+        for item in &sel_eff.items {
+            if let SelectItem::Expr { expr, .. } = item {
+                validate_where_columns(expr, &eval_schema)?;
+            }
+        }
+        let order_resolved: Vec<Expr> = sel_eff
+            .order_by
+            .iter()
+            .map(|(o, _)| substitute_select_aliases(o, &sel_eff.items, &eval_schema, false))
+            .collect();
+        for (raw_oexpr, sub_oexpr) in sel_eff.order_by.iter().zip(&order_resolved) {
+            if let Expr::Column { table: None, name } = &raw_oexpr.0 {
+                let matches: Vec<usize> = out_cols
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, c)| c.eq_ignore_ascii_case(name))
+                    .map(|(i, _)| i)
+                    .collect();
+                if matches.len() > 1 {
+                    return Err(Error::Sql(format!(
+                        "Ambiguous column '{}' in ORDER BY",
+                        name
+                    )));
+                }
+                if matches.len() == 1 {
+                    continue;
+                }
+            }
+            validate_where_columns(sub_oexpr, &eval_schema)?;
+        }
+
         // Pre-compute any Window Function columns across `rows`
         let mut win_cols: HashMap<usize, Vec<Value>> = HashMap::new();
         for (item_idx, item) in sel_eff.items.iter().enumerate() {
@@ -5443,14 +5733,20 @@ fn execute_select_with_ctes(
                 }
             }
             let mut skeys = Vec::with_capacity(sel_eff.order_by.len());
-            for (oexpr, _) in &sel_eff.order_by {
-                if let Expr::Column { table: None, name } = oexpr {
-                    if let Some(ai) = out_cols.iter().position(|c| c.eq_ignore_ascii_case(name)) {
-                        skeys.push(proj[ai].clone());
+            for (raw_oexpr, sub_oexpr) in sel_eff.order_by.iter().zip(&order_resolved) {
+                if let Expr::Column { table: None, name } = &raw_oexpr.0 {
+                    let matches: Vec<usize> = out_cols
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, c)| c.eq_ignore_ascii_case(name))
+                        .map(|(i, _)| i)
+                        .collect();
+                    if matches.len() == 1 {
+                        skeys.push(proj[matches[0]].clone());
                         continue;
                     }
                 }
-                skeys.push(eval_expr_ctx(oexpr, &eval_schema, Some(vals), *rid, None)?);
+                skeys.push(eval_expr_ctx(sub_oexpr, &eval_schema, Some(vals), *rid, None)?);
             }
             out_rows.push((proj, skeys));
         }
@@ -5476,7 +5772,7 @@ fn execute_select_with_ctes(
 
     let start = sel_eff.offset.unwrap_or(0).min(out_rows.len());
     let end = match sel_eff.limit {
-        Some(l) => (start + l).min(out_rows.len()),
+        Some(l) => start.saturating_add(l).min(out_rows.len()),
         None => out_rows.len(),
     };
     let final_rows: Vec<Vec<Value>> = out_rows
@@ -5601,10 +5897,17 @@ pub fn execute_statement(db: &mut Database, stmt: Statement) -> Result<QueryResu
 
             let col_indices: Vec<usize> = if let Some(cols) = columns {
                 let mut idxs = Vec::with_capacity(cols.len());
+                let mut seen: HashSet<usize> = HashSet::with_capacity(cols.len());
                 for c in cols {
                     let idx = schema
                         .col_index(&c)
                         .ok_or_else(|| Error::Schema(format!("Unknown column '{}'", c)))?;
+                    if !seen.insert(idx) {
+                        return Err(Error::Sql(format!(
+                            "Duplicate column '{}' in INSERT column list",
+                            c
+                        )));
+                    }
                     idxs.push(idx);
                 }
                 idxs
@@ -5612,6 +5915,8 @@ pub fn execute_statement(db: &mut Database, stmt: Statement) -> Result<QueryResu
                 (0..schema.columns.len()).collect()
             };
 
+            let empty_ctes = VirtualTables::new();
+            let eval_schema = EvalSchema::from_single(&schema.name, &schema);
             let mut batch = Vec::with_capacity(rows.len());
             for expr_row in rows {
                 if expr_row.len() != col_indices.len() {
@@ -5627,7 +5932,8 @@ pub fn execute_statement(db: &mut Database, stmt: Statement) -> Result<QueryResu
                     .map(|c| c.default_value.clone().unwrap_or(Value::Null))
                     .collect();
                 for (val_expr, &c_idx) in expr_row.iter().zip(&col_indices) {
-                    full_vals[c_idx] = eval_expr(val_expr, &schema, None)?;
+                    let resolved = resolve_subqueries_in_expr(db, val_expr, &empty_ctes)?;
+                    full_vals[c_idx] = eval_expr_ctx(&resolved, &eval_schema, None, None, None)?;
                 }
                 batch.push(full_vals);
             }
@@ -5647,14 +5953,32 @@ pub fn execute_statement(db: &mut Database, stmt: Statement) -> Result<QueryResu
             assignments,
             where_clause,
         } => {
+            let schema = db
+                .table_schema(&table)
+                .ok_or_else(|| Error::Schema(format!("No such table: '{}'", table)))?
+                .clone();
+            let es = EvalSchema::from_single(&schema.name, &schema);
             let empty_ctes = VirtualTables::new();
+            let mut seen_cols: HashSet<String> = HashSet::with_capacity(assignments.len());
             let mut resolved_assigns = Vec::with_capacity(assignments.len());
             for (col, expr) in assignments {
+                let lower = col.to_ascii_lowercase();
+                if !seen_cols.insert(lower) {
+                    return Err(Error::Sql(format!(
+                        "Duplicate column '{}' in UPDATE SET clause",
+                        col
+                    )));
+                }
                 let re = resolve_subqueries_in_expr(db, &expr, &empty_ctes)?;
+                validate_where_columns(&re, &es)?;
                 resolved_assigns.push((col, re));
             }
             let resolved_where = match where_clause {
-                Some(w) => Some(resolve_subqueries_in_expr(db, &w, &empty_ctes)?),
+                Some(w) => {
+                    let rw = resolve_subqueries_in_expr(db, &w, &empty_ctes)?;
+                    validate_where_columns(&rw, &es)?;
+                    Some(rw)
+                }
                 None => None,
             };
             let count = db.update_where(&table, &resolved_assigns, resolved_where.as_ref())?;
@@ -5664,9 +5988,18 @@ pub fn execute_statement(db: &mut Database, stmt: Statement) -> Result<QueryResu
             table,
             where_clause,
         } => {
+            let schema = db
+                .table_schema(&table)
+                .ok_or_else(|| Error::Schema(format!("No such table: '{}'", table)))?
+                .clone();
+            let es = EvalSchema::from_single(&schema.name, &schema);
             let empty_ctes = VirtualTables::new();
             let resolved_where = match where_clause {
-                Some(w) => Some(resolve_subqueries_in_expr(db, &w, &empty_ctes)?),
+                Some(w) => {
+                    let rw = resolve_subqueries_in_expr(db, &w, &empty_ctes)?;
+                    validate_where_columns(&rw, &es)?;
+                    Some(rw)
+                }
                 None => None,
             };
             let count = db.delete_where(&table, resolved_where.as_ref())?;

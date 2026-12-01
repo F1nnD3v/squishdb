@@ -104,12 +104,14 @@ impl Superblock {
     ) -> SuperblockSlot {
         match Self::inspect_slot(buf) {
             SuperblockSlot::Valid(sb) => {
-                let in_bounds = sb.catalog_stored_len == 0
-                    || sb
-                        .catalog_offset
-                        .checked_add(sb.catalog_stored_len as u64)
-                        .map_or(false, |end| end <= file_len);
-                if in_bounds {
+                let data_ok = sb.data_end_offset >= DATA_START_OFFSET;
+                let cat_ok = sb.catalog_stored_len == 0
+                    || (sb.catalog_offset >= DATA_START_OFFSET
+                        && sb
+                            .catalog_offset
+                            .checked_add(sb.catalog_stored_len as u64)
+                            .is_some_and(|end| end <= file_len));
+                if data_ok && cat_ok {
                     SuperblockSlot::Valid(sb)
                 } else {
                     SuperblockSlot::Invalid
@@ -287,7 +289,7 @@ impl PageMeta {
         let mut prev = 0u64;
         for &slot in &self.deleted_slots {
             let s = slot as u64;
-            write_uvarint(s - prev, out);
+            write_uvarint(s.saturating_sub(prev), out);
             prev = s;
         }
     }
@@ -295,21 +297,32 @@ impl PageMeta {
     fn read_binary(buf: &[u8], pos: &mut usize) -> Result<Self> {
         let page_id = read_uvarint(buf, pos)?;
         let offset = read_uvarint(buf, pos)?;
-        let stored_len = read_uvarint(buf, pos)? as u32;
-        let raw_pax_len = read_uvarint(buf, pos)? as u32;
+        let stored_len = u32::try_from(read_uvarint(buf, pos)?)
+            .map_err(|_| Error::Corruption("PageMeta stored_len overflow".into()))?;
+        let raw_pax_len = u32::try_from(read_uvarint(buf, pos)?)
+            .map_err(|_| Error::Corruption("PageMeta raw_pax_len overflow".into()))?;
         let compression = CompressionAlgo::from_u8(read_u8(buf, pos)?)?;
         let crc32 = u32::from_le_bytes(read_exact::<4>(buf, pos)?);
-        let row_count = read_uvarint(buf, pos)? as u32;
+        let row_count = u32::try_from(read_uvarint(buf, pos)?)
+            .map_err(|_| Error::Corruption("PageMeta row_count overflow".into()))?;
         let min_rowid = read_zigzag_varint(buf, pos)?;
         let max_rowid = read_zigzag_varint(buf, pos)?;
 
-        let zm_len = read_uvarint(buf, pos)? as usize;
+        let zm_len = usize::try_from(read_uvarint(buf, pos)?)
+            .map_err(|_| Error::Corruption("PageMeta zone_maps length overflow".into()))?;
+        if zm_len > buf.len().saturating_sub(*pos) {
+            return Err(Error::Corruption("PageMeta zone_maps count exceeds buffer".into()));
+        }
         let mut zone_maps = Vec::with_capacity(zm_len);
         for _ in 0..zm_len {
             zone_maps.push(ColumnZoneMap::read_binary(buf, pos)?);
         }
 
-        let bl_len = read_uvarint(buf, pos)? as usize;
+        let bl_len = usize::try_from(read_uvarint(buf, pos)?)
+            .map_err(|_| Error::Corruption("PageMeta blooms length overflow".into()))?;
+        if bl_len > buf.len().saturating_sub(*pos) {
+            return Err(Error::Corruption("PageMeta blooms count exceeds buffer".into()));
+        }
         let mut blooms = Vec::with_capacity(bl_len);
         for _ in 0..bl_len {
             let has = read_u8(buf, pos)?;
@@ -320,13 +333,24 @@ impl PageMeta {
             }
         }
 
-        let del_len = read_uvarint(buf, pos)? as usize;
+        let del_len = usize::try_from(read_uvarint(buf, pos)?)
+            .map_err(|_| Error::Corruption("PageMeta deleted_slots length overflow".into()))?;
+        if del_len > buf.len().saturating_sub(*pos) {
+            return Err(Error::Corruption("PageMeta deleted_slots count exceeds buffer".into()));
+        }
         let mut deleted_slots = Vec::with_capacity(del_len);
         let mut prev = 0u64;
-        for _ in 0..del_len {
+        for idx in 0..del_len {
             let delta = read_uvarint(buf, pos)?;
-            prev += delta;
-            deleted_slots.push(prev as u32);
+            if idx > 0 && delta == 0 {
+                return Err(Error::Corruption("Duplicate deleted_slot in PageMeta".into()));
+            }
+            prev = prev
+                .checked_add(delta)
+                .ok_or_else(|| Error::Corruption("PageMeta deleted_slot overflow".into()))?;
+            let slot = u32::try_from(prev)
+                .map_err(|_| Error::Corruption("PageMeta deleted_slot u32 overflow".into()))?;
+            deleted_slots.push(slot);
         }
         Ok(PageMeta {
             page_id,
@@ -439,13 +463,21 @@ pub fn read_foreign_key(buf: &[u8], pos: &mut usize) -> Result<ForeignKeyDef> {
     } else {
         None
     };
-    let clen = read_uvarint(buf, pos)? as usize;
+    let clen = usize::try_from(read_uvarint(buf, pos)?)
+        .map_err(|_| Error::Corruption("FK columns count overflow".into()))?;
+    if clen > buf.len().saturating_sub(*pos) {
+        return Err(Error::Corruption("FK columns count exceeds buffer".into()));
+    }
     let mut columns = Vec::with_capacity(clen);
     for _ in 0..clen {
         columns.push(read_str(buf, pos)?);
     }
     let ref_table = read_str(buf, pos)?;
-    let rlen = read_uvarint(buf, pos)? as usize;
+    let rlen = usize::try_from(read_uvarint(buf, pos)?)
+        .map_err(|_| Error::Corruption("FK ref_columns count overflow".into()))?;
+    if rlen > buf.len().saturating_sub(*pos) {
+        return Err(Error::Corruption("FK ref_columns count exceeds buffer".into()));
+    }
     let mut ref_columns = Vec::with_capacity(rlen);
     for _ in 0..rlen {
         ref_columns.push(read_str(buf, pos)?);
@@ -571,23 +603,40 @@ impl Catalog {
 
     pub fn deserialize_v4(buf: &[u8]) -> Result<Self> {
         let mut pos = 0usize;
-        let num_tables = read_uvarint(buf, &mut pos)? as usize;
+        let rem = |p: usize| buf.len().saturating_sub(p);
+        let num_tables = usize::try_from(read_uvarint(buf, &mut pos)?)
+            .map_err(|_| Error::Corruption("Catalog v4 table count overflow".into()))?;
+        if num_tables > rem(pos) {
+            return Err(Error::Corruption("Catalog v4 table count exceeds buffer".into()));
+        }
         let mut tables = Vec::with_capacity(num_tables);
         for _ in 0..num_tables {
             let id = read_uvarint(buf, &mut pos)? as u32;
             let name = read_str(buf, &mut pos)?;
             let next_rowid = read_zigzag_varint(buf, &mut pos)?;
-            let cb_len = read_uvarint(buf, &mut pos)? as usize;
+            let cb_len = usize::try_from(read_uvarint(buf, &mut pos)?)
+                .map_err(|_| Error::Corruption("Catalog cluster_by count overflow".into()))?;
+            if cb_len > rem(pos) {
+                return Err(Error::Corruption("Catalog cluster_by count exceeds buffer".into()));
+            }
             let mut cluster_by = Vec::with_capacity(cb_len);
             for _ in 0..cb_len {
                 cluster_by.push(read_str(buf, &mut pos)?);
             }
-            let num_cols = read_uvarint(buf, &mut pos)? as usize;
+            let num_cols = usize::try_from(read_uvarint(buf, &mut pos)?)
+                .map_err(|_| Error::Corruption("Catalog column count overflow".into()))?;
+            if num_cols > rem(pos) {
+                return Err(Error::Corruption("Catalog column count exceeds buffer".into()));
+            }
             let mut columns = Vec::with_capacity(num_cols);
             for _ in 0..num_cols {
                 columns.push(read_col_def(buf, &mut pos)?);
             }
-            let num_pages = read_uvarint(buf, &mut pos)? as usize;
+            let num_pages = usize::try_from(read_uvarint(buf, &mut pos)?)
+                .map_err(|_| Error::Corruption("Catalog page count overflow".into()))?;
+            if num_pages > rem(pos) {
+                return Err(Error::Corruption("Catalog page count exceeds buffer".into()));
+            }
             let mut pages = Vec::with_capacity(num_pages);
             for _ in 0..num_pages {
                 pages.push(PageMeta::read_binary(buf, &mut pos)?);
@@ -605,7 +654,11 @@ impl Catalog {
                 pages,
             });
         }
-        let num_indexes = read_uvarint(buf, &mut pos)? as usize;
+        let num_indexes = usize::try_from(read_uvarint(buf, &mut pos)?)
+            .map_err(|_| Error::Corruption("Catalog index count overflow".into()))?;
+        if num_indexes > rem(pos) {
+            return Err(Error::Corruption("Catalog index count exceeds buffer".into()));
+        }
         let mut indexes = Vec::with_capacity(num_indexes);
         for _ in 0..num_indexes {
             indexes.push(IndexEntry::read_binary_v4(buf, &mut pos)?);
@@ -615,6 +668,7 @@ impl Catalog {
 
     pub fn deserialize_v5(buf: &[u8]) -> Result<Self> {
         let mut pos = 0usize;
+        let rem = |p: usize| buf.len().saturating_sub(p);
         let cat_ver = read_uvarint(buf, &mut pos)? as u32;
         if cat_ver != FORMAT_VERSION_V5 {
             return Err(Error::Corruption(format!(
@@ -622,33 +676,57 @@ impl Catalog {
                 cat_ver
             )));
         }
-        let num_tables = read_uvarint(buf, &mut pos)? as usize;
+        let num_tables = usize::try_from(read_uvarint(buf, &mut pos)?)
+            .map_err(|_| Error::Corruption("Catalog v5 table count overflow".into()))?;
+        if num_tables > rem(pos) {
+            return Err(Error::Corruption("Catalog v5 table count exceeds buffer".into()));
+        }
         let mut tables = Vec::with_capacity(num_tables);
         for _ in 0..num_tables {
             let id = read_uvarint(buf, &mut pos)? as u32;
             let name = read_str(buf, &mut pos)?;
             let next_rowid = read_zigzag_varint(buf, &mut pos)?;
-            let cb_len = read_uvarint(buf, &mut pos)? as usize;
+            let cb_len = usize::try_from(read_uvarint(buf, &mut pos)?)
+                .map_err(|_| Error::Corruption("Catalog cluster_by count overflow".into()))?;
+            if cb_len > rem(pos) {
+                return Err(Error::Corruption("Catalog cluster_by count exceeds buffer".into()));
+            }
             let mut cluster_by = Vec::with_capacity(cb_len);
             for _ in 0..cb_len {
                 cluster_by.push(read_str(buf, &mut pos)?);
             }
-            let num_cols = read_uvarint(buf, &mut pos)? as usize;
+            let num_cols = usize::try_from(read_uvarint(buf, &mut pos)?)
+                .map_err(|_| Error::Corruption("Catalog column count overflow".into()))?;
+            if num_cols > rem(pos) {
+                return Err(Error::Corruption("Catalog column count exceeds buffer".into()));
+            }
             let mut columns = Vec::with_capacity(num_cols);
             for _ in 0..num_cols {
                 columns.push(read_col_def(buf, &mut pos)?);
             }
-            let num_checks = read_uvarint(buf, &mut pos)? as usize;
+            let num_checks = usize::try_from(read_uvarint(buf, &mut pos)?)
+                .map_err(|_| Error::Corruption("Catalog check count overflow".into()))?;
+            if num_checks > rem(pos) {
+                return Err(Error::Corruption("Catalog check count exceeds buffer".into()));
+            }
             let mut check_constraints = Vec::with_capacity(num_checks);
             for _ in 0..num_checks {
                 check_constraints.push(read_check_constraint(buf, &mut pos)?);
             }
-            let num_fks = read_uvarint(buf, &mut pos)? as usize;
+            let num_fks = usize::try_from(read_uvarint(buf, &mut pos)?)
+                .map_err(|_| Error::Corruption("Catalog FK count overflow".into()))?;
+            if num_fks > rem(pos) {
+                return Err(Error::Corruption("Catalog FK count exceeds buffer".into()));
+            }
             let mut foreign_keys = Vec::with_capacity(num_fks);
             for _ in 0..num_fks {
                 foreign_keys.push(read_foreign_key(buf, &mut pos)?);
             }
-            let num_pages = read_uvarint(buf, &mut pos)? as usize;
+            let num_pages = usize::try_from(read_uvarint(buf, &mut pos)?)
+                .map_err(|_| Error::Corruption("Catalog page count overflow".into()))?;
+            if num_pages > rem(pos) {
+                return Err(Error::Corruption("Catalog page count exceeds buffer".into()));
+            }
             let mut pages = Vec::with_capacity(num_pages);
             for _ in 0..num_pages {
                 pages.push(PageMeta::read_binary(buf, &mut pos)?);
@@ -666,7 +744,11 @@ impl Catalog {
                 pages,
             });
         }
-        let num_indexes = read_uvarint(buf, &mut pos)? as usize;
+        let num_indexes = usize::try_from(read_uvarint(buf, &mut pos)?)
+            .map_err(|_| Error::Corruption("Catalog index count overflow".into()))?;
+        if num_indexes > rem(pos) {
+            return Err(Error::Corruption("Catalog index count exceeds buffer".into()));
+        }
         let mut indexes = Vec::with_capacity(num_indexes);
         for _ in 0..num_indexes {
             indexes.push(IndexEntry::read_binary(buf, &mut pos)?);
@@ -717,7 +799,10 @@ pub fn read_pax_header_from_file(file: &mut File, meta: &PageMeta) -> Result<(u6
     file.read_exact(&mut prefix)?;
     let hlen = u32::from_le_bytes(prefix[0..4].try_into().unwrap()) as usize;
     let hcrc = u32::from_le_bytes(prefix[4..8].try_into().unwrap());
-    if 8 + hlen > meta.stored_len as usize {
+    let header_total = 8usize
+        .checked_add(hlen)
+        .ok_or_else(|| Error::Corruption("PAX-v4 header length overflow".into()))?;
+    if header_total > meta.stored_len as usize {
         return Err(Error::Corruption(
             "PAX-v4 header length exceeds page bounds".into(),
         ));
@@ -728,7 +813,37 @@ pub fn read_pax_header_from_file(file: &mut File, meta: &PageMeta) -> Result<(u6
         return Err(Error::Corruption("PAX-v4 header CRC32 mismatch".into()));
     }
     let header = PaxHeader::parse_bytes(&hbytes)?;
-    Ok((meta.offset + 8 + hlen as u64, header))
+    if header.row_count != meta.row_count as usize {
+        return Err(Error::Corruption(format!(
+            "PAX-v4 header row_count ({}) does not match PageMeta ({})",
+            header.row_count, meta.row_count
+        )));
+    }
+    Ok((meta.offset + header_total as u64, header))
+}
+
+fn validate_chunk_in_page(
+    meta: &PageMeta,
+    data_base: u64,
+    rel_offset: u32,
+    stored_len: u32,
+) -> Result<u64> {
+    let page_end = meta
+        .offset
+        .checked_add(meta.stored_len as u64)
+        .ok_or_else(|| Error::Corruption("PAX page offset overflow".into()))?;
+    let start = data_base
+        .checked_add(rel_offset as u64)
+        .ok_or_else(|| Error::Corruption("PAX chunk offset overflow".into()))?;
+    let end = start
+        .checked_add(stored_len as u64)
+        .ok_or_else(|| Error::Corruption("PAX chunk end overflow".into()))?;
+    if end > page_end {
+        return Err(Error::Corruption(
+            "PAX-v4 column chunk exceeds page bounds".into(),
+        ));
+    }
+    Ok(start)
 }
 
 /// Reads and decodes a full or projected PAX page from any caller-owned `File` handle.
@@ -761,14 +876,15 @@ pub fn read_pax_batch_from_file(
 ) -> Result<ColumnBatch> {
     let (data_base, header) = read_pax_header_from_file(file, meta)?;
     let int_pk_col = schema.integer_pk_col();
-    let need_pk_rowids = need_rowids
-        || int_pk_col
-            .map(|i| needed_cols.get(i).copied().unwrap_or(false))
-            .unwrap_or(false);
+    let need_int_pk = int_pk_col
+        .map(|i| needed_cols.get(i).copied().unwrap_or(false))
+        .unwrap_or(false);
+    let need_pk_rowids = need_rowids || need_int_pk;
 
-    let rowids = if need_pk_rowids {
+    let mut rowids = if need_pk_rowids {
         let rc = &header.rowids_chunk;
-        file.seek(SeekFrom::Start(data_base + rc.rel_offset as u64))?;
+        let off = validate_chunk_in_page(meta, data_base, rc.rel_offset, rc.stored_len)?;
+        file.seek(SeekFrom::Start(off))?;
         let mut buf = vec![0u8; rc.stored_len as usize];
         file.read_exact(&mut buf)?;
         decode_rowids_chunk(&buf, rc, header.row_count)?
@@ -784,8 +900,13 @@ pub fn read_pax_batch_from_file(
             continue;
         }
         if Some(c_idx) == int_pk_col {
+            let pk_data = if need_rowids {
+                rowids.clone()
+            } else {
+                std::mem::take(&mut rowids)
+            };
             columns[c_idx] = Some(ColumnVector::Int64 {
-                data: rowids.clone(),
+                data: pk_data,
                 valid: None,
             });
             continue;
@@ -799,7 +920,8 @@ pub fn read_pax_batch_from_file(
             continue;
         }
         let cm = &header.col_chunks[c_idx];
-        file.seek(SeekFrom::Start(data_base + cm.rel_offset as u64))?;
+        let off = validate_chunk_in_page(meta, data_base, cm.rel_offset, cm.stored_len)?;
+        file.seek(SeekFrom::Start(off))?;
         let mut buf = vec![0u8; cm.stored_len as usize];
         file.read_exact(&mut buf)?;
         columns[c_idx] = Some(decode_column_chunk_vector(
@@ -818,16 +940,36 @@ pub fn read_pax_batch_from_file(
 }
 
 impl StorageFile {
-    fn file_mut(&mut self) -> &mut File {
-        self.file
-            .as_mut()
-            .expect("StorageFile handle must be open")
+    fn ensure_file_mut(&mut self) -> Result<&mut File> {
+        if self.file.is_none() {
+            let f = if self.read_only {
+                OpenOptions::new().read(true).open(&self.path)?
+            } else {
+                OpenOptions::new().read(true).write(true).open(&self.path)?
+            };
+            self.file = Some(f);
+        }
+        Ok(self.file.as_mut().unwrap())
     }
 
-    fn file_ref(&self) -> &File {
-        self.file
-            .as_ref()
-            .expect("StorageFile handle must be open")
+    /// Closes the underlying OS file handle while idle (reopened lazily on next I/O).
+    /// Used on Windows by `SharedDatabase` so peer cross-process `VACUUM` can replace `.sqdb` atomically.
+    pub fn close_idle_handle(&mut self) {
+        let _ = self.file.take();
+    }
+
+    /// Opens a lightweight read-only data handle using an already-known `Superblock`,
+    /// avoiding a redundant catalog read/decompression on MVCC snapshot open.
+    pub fn open_data_handle_readonly(path: &Path, superblock: Superblock) -> Result<Self> {
+        let file = OpenOptions::new().read(true).open(path)?;
+        Ok(StorageFile {
+            file: Some(file),
+            path: path.to_path_buf(),
+            superblock,
+            active_slot: 0,
+            read_only: true,
+            migrated_from_version: None,
+        })
     }
 
     pub fn open(path: &Path) -> Result<(Self, Catalog)> {
@@ -864,11 +1006,12 @@ impl StorageFile {
             return Err(Error::Sql("Database is opened read-only".into()));
         }
         let sb_bytes = self.superblock.serialize();
-        self.file_mut().seek(SeekFrom::Start(0))?;
-        self.file_mut().write_all(&sb_bytes)?;
-        self.file_mut().seek(SeekFrom::Start(SUPERBLOCK_SIZE))?;
-        self.file_mut().write_all(&sb_bytes)?;
-        self.file_mut().sync_all()?;
+        let f = self.ensure_file_mut()?;
+        f.seek(SeekFrom::Start(0))?;
+        f.write_all(&sb_bytes)?;
+        f.seek(SeekFrom::Start(SUPERBLOCK_SIZE))?;
+        f.write_all(&sb_bytes)?;
+        f.sync_all()?;
         self.active_slot = 0;
         Ok(())
     }
@@ -896,8 +1039,34 @@ impl StorageFile {
             (SuperblockSlot::Valid(a), SuperblockSlot::Valid(b)) => {
                 Ok(a.generation.max(b.generation))
             }
-            (SuperblockSlot::Valid(a), _) => Ok(a.generation),
-            (_, SuperblockSlot::Valid(b)) => Ok(b.generation),
+            (SuperblockSlot::Valid(a), SuperblockSlot::Invalid) => Ok(a.generation),
+            (SuperblockSlot::Invalid, SuperblockSlot::Valid(b)) => Ok(b.generation),
+            (
+                SuperblockSlot::Valid(a),
+                SuperblockSlot::Unsupported {
+                    version,
+                    generation,
+                    err,
+                },
+            ) => {
+                if version > FORMAT_VERSION && generation > a.generation {
+                    return Err(err);
+                }
+                Ok(a.generation)
+            }
+            (
+                SuperblockSlot::Unsupported {
+                    version,
+                    generation,
+                    err,
+                },
+                SuperblockSlot::Valid(b),
+            ) => {
+                if version > FORMAT_VERSION && generation > b.generation {
+                    return Err(err);
+                }
+                Ok(b.generation)
+            }
             (SuperblockSlot::Unsupported { err, .. }, _)
             | (_, SuperblockSlot::Unsupported { err, .. }) => Err(err),
             (SuperblockSlot::Invalid, SuperblockSlot::Invalid) => Err(Error::Corruption(
@@ -907,6 +1076,7 @@ impl StorageFile {
     }
 
     fn open_mode(path: &Path, read_only: bool) -> Result<(Self, Catalog)> {
+        let existed = path.exists();
         let file = if read_only {
             OpenOptions::new().read(true).open(path)?
         } else {
@@ -914,6 +1084,7 @@ impl StorageFile {
                 .read(true)
                 .write(true)
                 .create(true)
+                .truncate(false)
                 .open(path)?
         };
 
@@ -934,6 +1105,9 @@ impl StorageFile {
             };
             let cat = Catalog::default();
             sf.commit_catalog(&cat, CompressionProfile::Balanced)?;
+            if !existed {
+                crate::lock::sync_parent_dir(path);
+            }
             return Ok((sf, cat));
         }
         if file_len < DATA_START_OFFSET {
@@ -954,23 +1128,31 @@ impl StorageFile {
 
         let mut buf_a = [0u8; SUPERBLOCK_SIZE as usize];
         let mut buf_b = [0u8; SUPERBLOCK_SIZE as usize];
-        sf.file_mut().seek(SeekFrom::Start(0))?;
-        sf.file_mut().read_exact(&mut buf_a)?;
-        sf.file_mut().read_exact(&mut buf_b)?;
+        {
+            let f = sf.ensure_file_mut()?;
+            f.seek(SeekFrom::Start(0))?;
+            f.read_exact(&mut buf_a)?;
+            f.read_exact(&mut buf_b)?;
+        }
 
         let slot_a = Superblock::inspect_slot_in_bounds(&buf_a, file_len);
         let slot_b = Superblock::inspect_slot_in_bounds(&buf_b, file_len);
 
-        let (sb, slot) = match (slot_a, slot_b) {
+        // Build ordered candidate list (newest valid slot first, fallback to older valid slot if
+        // the newer slot's catalog payload is corrupted on disk).
+        let mut candidates: Vec<(Superblock, u8)> = Vec::with_capacity(2);
+        match (slot_a, slot_b) {
             (SuperblockSlot::Valid(a), SuperblockSlot::Valid(b)) => {
                 if b.generation > a.generation {
-                    (b, 1u8)
+                    candidates.push((b, 1u8));
+                    candidates.push((a, 0u8));
                 } else {
-                    (a, 0u8)
+                    candidates.push((a, 0u8));
+                    candidates.push((b, 1u8));
                 }
             }
-            (SuperblockSlot::Valid(a), SuperblockSlot::Invalid) => (a, 0u8),
-            (SuperblockSlot::Invalid, SuperblockSlot::Valid(b)) => (b, 1u8),
+            (SuperblockSlot::Valid(a), SuperblockSlot::Invalid) => candidates.push((a, 0u8)),
+            (SuperblockSlot::Invalid, SuperblockSlot::Valid(b)) => candidates.push((b, 1u8)),
             (
                 SuperblockSlot::Valid(a),
                 SuperblockSlot::Unsupported {
@@ -982,7 +1164,7 @@ impl StorageFile {
                 if version > FORMAT_VERSION && generation > a.generation {
                     return Err(err);
                 }
-                (a, 0u8)
+                candidates.push((a, 0u8));
             }
             (
                 SuperblockSlot::Unsupported {
@@ -995,7 +1177,7 @@ impl StorageFile {
                 if version > FORMAT_VERSION && generation > b.generation {
                     return Err(err);
                 }
-                (b, 1u8)
+                candidates.push((b, 1u8));
             }
             (SuperblockSlot::Unsupported { err, .. }, _)
             | (_, SuperblockSlot::Unsupported { err, .. }) => return Err(err),
@@ -1005,29 +1187,41 @@ impl StorageFile {
                         .into(),
                 ));
             }
-        };
-
-        let loaded_version = sb.version;
-        sf.superblock = sb;
-        sf.active_slot = slot;
-        if loaded_version < FORMAT_VERSION {
-            sf.migrated_from_version = Some(loaded_version);
         }
 
-        let catalog = if sf.superblock.catalog_stored_len == 0 {
-            Catalog::default()
-        } else {
-            sf.read_catalog_versioned(loaded_version)?
-        };
+        let mut last_err: Option<Error> = None;
+        for (sb, slot) in candidates {
+            let loaded_version = sb.version;
+            sf.superblock = sb;
+            sf.active_slot = slot;
+            sf.migrated_from_version = if loaded_version < FORMAT_VERSION {
+                Some(loaded_version)
+            } else {
+                None
+            };
 
-        Ok((sf, catalog))
+            let cat_res = if sf.superblock.catalog_stored_len == 0 {
+                Ok(Catalog::default())
+            } else {
+                sf.read_catalog_versioned(loaded_version)
+            };
+            match cat_res {
+                Ok(catalog) => return Ok((sf, catalog)),
+                Err(e) => last_err = Some(e),
+            }
+        }
+
+        Err(last_err.unwrap_or_else(|| {
+            Error::Corruption("Failed to load catalog from A/B superblocks".into())
+        }))
     }
 
     fn read_catalog_versioned(&mut self, format_version: u32) -> Result<Catalog> {
         let sb = self.superblock.clone();
-        self.file_mut().seek(SeekFrom::Start(sb.catalog_offset))?;
+        let f = self.ensure_file_mut()?;
+        f.seek(SeekFrom::Start(sb.catalog_offset))?;
         let mut stored = vec![0u8; sb.catalog_stored_len as usize];
-        self.file_mut().read_exact(&mut stored)?;
+        f.read_exact(&mut stored)?;
         let actual_crc = crc32fast::hash(&stored);
         if actual_crc != sb.catalog_crc32 {
             return Err(Error::Corruption(format!(
@@ -1043,13 +1237,15 @@ impl StorageFile {
         if self.read_only {
             return Err(Error::Sql("Database is opened read-only".into()));
         }
+        let stored_len = u32::try_from(encoded.stored_bytes.len())
+            .map_err(|_| Error::InvalidData("PAX page stored size exceeds 4 GiB".into()))?;
         let offset = self.superblock.data_end_offset.max(DATA_START_OFFSET);
-        self.file_mut().seek(SeekFrom::Start(offset))?;
-        self.file_mut().write_all(&encoded.stored_bytes)?;
+        let f = self.ensure_file_mut()?;
+        f.seek(SeekFrom::Start(offset))?;
+        f.write_all(&encoded.stored_bytes)?;
 
         let page_id = self.superblock.next_page_id;
         self.superblock.next_page_id += 1;
-        let stored_len = encoded.stored_bytes.len() as u32;
         self.superblock.data_end_offset = offset + stored_len as u64;
 
         Ok(PageMeta {
@@ -1087,11 +1283,13 @@ impl StorageFile {
         meta: &PageMeta,
         needed_cols: Option<&[bool]>,
     ) -> Result<Vec<Row>> {
-        read_pax_page_from_file(self.file_mut(), schema, meta, needed_cols)
+        let f = self.ensure_file_mut()?;
+        read_pax_page_from_file(f, schema, meta, needed_cols)
     }
 
     pub fn read_pax_header(&mut self, meta: &PageMeta) -> Result<(u64, PaxHeader)> {
-        read_pax_header_from_file(self.file_mut(), meta)
+        let f = self.ensure_file_mut()?;
+        read_pax_header_from_file(f, meta)
     }
 
     pub fn read_pax_column(
@@ -1105,10 +1303,11 @@ impl StorageFile {
 
         if col_idx.is_none() || col_idx == int_pk_col {
             let rc = &header.rowids_chunk;
-            self.file_mut()
-                .seek(SeekFrom::Start(data_base + rc.rel_offset as u64))?;
+            let off = validate_chunk_in_page(meta, data_base, rc.rel_offset, rc.stored_len)?;
+            let f = self.ensure_file_mut()?;
+            f.seek(SeekFrom::Start(off))?;
             let mut buf = vec![0u8; rc.stored_len as usize];
-            self.file_mut().read_exact(&mut buf)?;
+            f.read_exact(&mut buf)?;
             let rowids = decode_rowids_chunk(&buf, rc, header.row_count)?;
             return Ok(ColumnVector::Int64 {
                 data: rowids,
@@ -1117,7 +1316,9 @@ impl StorageFile {
         }
 
         let ci = col_idx.unwrap();
-        let col_def = &schema.columns[ci];
+        let col_def = schema.columns.get(ci).ok_or_else(|| {
+            Error::Corruption(format!("Column index {} out of bounds for table '{}'", ci, schema.name))
+        })?;
         if ci >= header.stored_col_count {
             return Ok(ColumnVector::filled(
                 col_def.col_type,
@@ -1126,10 +1327,11 @@ impl StorageFile {
             ));
         }
         let cm = &header.col_chunks[ci];
-        self.file_mut()
-            .seek(SeekFrom::Start(data_base + cm.rel_offset as u64))?;
+        let off = validate_chunk_in_page(meta, data_base, cm.rel_offset, cm.stored_len)?;
+        let f = self.ensure_file_mut()?;
+        f.seek(SeekFrom::Start(off))?;
         let mut buf = vec![0u8; cm.stored_len as usize];
-        self.file_mut().read_exact(&mut buf)?;
+        f.read_exact(&mut buf)?;
         decode_column_chunk_vector(col_def.col_type, &buf, cm, header.row_count)
     }
 
@@ -1140,7 +1342,8 @@ impl StorageFile {
         needed_cols: &[bool],
         need_rowids: bool,
     ) -> Result<ColumnBatch> {
-        read_pax_batch_from_file(self.file_mut(), schema, meta, needed_cols, need_rowids)
+        let f = self.ensure_file_mut()?;
+        read_pax_batch_from_file(f, schema, meta, needed_cols, need_rowids)
     }
 
     /// Appends a sorted, compressed on-disk hash index leaf block.
@@ -1155,10 +1358,12 @@ impl StorageFile {
         let min_hash = entries.first().map(|e| e.0).unwrap_or(0);
         let max_hash = entries.last().map(|e| e.0).unwrap_or(0);
         let (stored, raw_len, compression, crc32) = encode_index_block(entries, profile)?;
+        let stored_len = u32::try_from(stored.len())
+            .map_err(|_| Error::InvalidData("Hash index block exceeds 4 GiB".into()))?;
         let offset = self.superblock.data_end_offset.max(DATA_START_OFFSET);
-        self.file_mut().seek(SeekFrom::Start(offset))?;
-        self.file_mut().write_all(&stored)?;
-        let stored_len = stored.len() as u32;
+        let f = self.ensure_file_mut()?;
+        f.seek(SeekFrom::Start(offset))?;
+        f.write_all(&stored)?;
         self.superblock.data_end_offset = offset + stored_len as u64;
 
         Ok(IndexBlockMeta {
@@ -1174,9 +1379,10 @@ impl StorageFile {
     }
 
     pub fn read_index_block(&mut self, meta: &IndexBlockMeta) -> Result<Vec<(u64, u64, u32)>> {
-        self.file_mut().seek(SeekFrom::Start(meta.offset))?;
+        let f = self.ensure_file_mut()?;
+        f.seek(SeekFrom::Start(meta.offset))?;
         let mut stored = vec![0u8; meta.stored_len as usize];
-        self.file_mut().read_exact(&mut stored)?;
+        f.read_exact(&mut stored)?;
         decode_index_block(&stored, meta.compression, meta.raw_len, meta.crc32)
     }
 
@@ -1200,10 +1406,12 @@ impl StorageFile {
             .unwrap_or_default();
         let (stored, raw_len, compression, crc32) =
             encode_btree_block(entries, key_cols, profile)?;
+        let stored_len = u32::try_from(stored.len())
+            .map_err(|_| Error::InvalidData("B-tree index block exceeds 4 GiB".into()))?;
         let offset = self.superblock.data_end_offset.max(DATA_START_OFFSET);
-        self.file_mut().seek(SeekFrom::Start(offset))?;
-        self.file_mut().write_all(&stored)?;
-        let stored_len = stored.len() as u32;
+        let f = self.ensure_file_mut()?;
+        f.seek(SeekFrom::Start(offset))?;
+        f.write_all(&stored)?;
         self.superblock.data_end_offset = offset + stored_len as u64;
 
         Ok(BTreeBlockMeta {
@@ -1219,9 +1427,10 @@ impl StorageFile {
     }
 
     pub fn read_btree_index_block(&mut self, meta: &BTreeBlockMeta) -> Result<Vec<BTreeLeafEntry>> {
-        self.file_mut().seek(SeekFrom::Start(meta.offset))?;
+        let f = self.ensure_file_mut()?;
+        f.seek(SeekFrom::Start(meta.offset))?;
         let mut stored = vec![0u8; meta.stored_len as usize];
-        self.file_mut().read_exact(&mut stored)?;
+        f.read_exact(&mut stored)?;
         decode_btree_block(&stored, meta.compression, meta.raw_len, meta.crc32)
     }
 
@@ -1237,29 +1446,39 @@ impl StorageFile {
         let raw_cat = catalog.serialize_v4();
         let (algo, stored_cat) = compress_bytes(&raw_cat, profile)?;
         let crc = crc32fast::hash(&stored_cat);
+        let stored_len = u32::try_from(stored_cat.len())
+            .map_err(|_| Error::InvalidData("Catalog exceeds 4 GiB".into()))?;
+        let raw_len = u32::try_from(raw_cat.len())
+            .map_err(|_| Error::InvalidData("Raw catalog exceeds 4 GiB".into()))?;
 
         let cat_offset = self.superblock.data_end_offset.max(DATA_START_OFFSET);
-        self.file_mut().seek(SeekFrom::Start(cat_offset))?;
-        self.file_mut().write_all(&stored_cat)?;
-        let new_end = cat_offset + stored_cat.len() as u64;
-        self.file_mut().set_len(new_end)?;
-        self.file_mut().sync_data()?;
+        let new_end = cat_offset + stored_len as u64;
+        {
+            let f = self.ensure_file_mut()?;
+            f.seek(SeekFrom::Start(cat_offset))?;
+            f.write_all(&stored_cat)?;
+            f.set_len(new_end)?;
+            f.sync_data()?;
+        }
 
         self.superblock.version = FORMAT_VERSION_V4;
         self.superblock.generation += 1;
         self.superblock.catalog_offset = cat_offset;
-        self.superblock.catalog_stored_len = stored_cat.len() as u32;
-        self.superblock.catalog_raw_len = raw_cat.len() as u32;
+        self.superblock.catalog_stored_len = stored_len;
+        self.superblock.catalog_raw_len = raw_len;
         self.superblock.catalog_algo = algo;
         self.superblock.catalog_crc32 = crc;
         self.superblock.data_end_offset = new_end;
 
         let sb_bytes = self.superblock.serialize();
-        self.file_mut().seek(SeekFrom::Start(0))?;
-        self.file_mut().write_all(&sb_bytes)?;
-        self.file_mut().seek(SeekFrom::Start(SUPERBLOCK_SIZE))?;
-        self.file_mut().write_all(&sb_bytes)?;
-        self.file_mut().sync_data()?;
+        {
+            let f = self.ensure_file_mut()?;
+            f.seek(SeekFrom::Start(0))?;
+            f.write_all(&sb_bytes)?;
+            f.seek(SeekFrom::Start(SUPERBLOCK_SIZE))?;
+            f.write_all(&sb_bytes)?;
+            f.sync_data()?;
+        }
         self.active_slot = 0;
         Ok(())
     }
@@ -1275,19 +1494,26 @@ impl StorageFile {
         let raw_cat = catalog.serialize();
         let (algo, stored_cat) = compress_bytes(&raw_cat, profile)?;
         let crc = crc32fast::hash(&stored_cat);
+        let stored_len = u32::try_from(stored_cat.len())
+            .map_err(|_| Error::InvalidData("Catalog exceeds 4 GiB".into()))?;
+        let raw_len = u32::try_from(raw_cat.len())
+            .map_err(|_| Error::InvalidData("Raw catalog exceeds 4 GiB".into()))?;
 
         let cat_offset = self.superblock.data_end_offset.max(DATA_START_OFFSET);
-        self.file_mut().seek(SeekFrom::Start(cat_offset))?;
-        self.file_mut().write_all(&stored_cat)?;
-        let new_end = cat_offset + stored_cat.len() as u64;
-        self.file_mut().set_len(new_end)?;
-        self.file_mut().sync_data()?;
+        let new_end = cat_offset + stored_len as u64;
+        {
+            let f = self.ensure_file_mut()?;
+            f.seek(SeekFrom::Start(cat_offset))?;
+            f.write_all(&stored_cat)?;
+            f.set_len(new_end)?;
+            f.sync_data()?;
+        }
 
         self.superblock.version = FORMAT_VERSION;
         self.superblock.generation += 1;
         self.superblock.catalog_offset = cat_offset;
-        self.superblock.catalog_stored_len = stored_cat.len() as u32;
-        self.superblock.catalog_raw_len = raw_cat.len() as u32;
+        self.superblock.catalog_stored_len = stored_len;
+        self.superblock.catalog_raw_len = raw_len;
         self.superblock.catalog_algo = algo;
         self.superblock.catalog_crc32 = crc;
         // Advance data_end_offset past this catalog so the next checkpoint never overwrites
@@ -1296,17 +1522,19 @@ impl StorageFile {
 
         let next_slot = if self.active_slot == 0 { 1 } else { 0 };
         let sb_bytes = self.superblock.serialize();
-        self.file_mut()
-            .seek(SeekFrom::Start((next_slot as u64) * SUPERBLOCK_SIZE))?;
-        self.file_mut().write_all(&sb_bytes)?;
-        self.file_mut().sync_data()?;
+        {
+            let f = self.ensure_file_mut()?;
+            f.seek(SeekFrom::Start((next_slot as u64) * SUPERBLOCK_SIZE))?;
+            f.write_all(&sb_bytes)?;
+            f.sync_data()?;
+        }
         self.active_slot = next_slot;
         self.migrated_from_version = None;
         Ok(())
     }
 
-    pub fn sync_all(&self) -> Result<()> {
-        self.file_ref().sync_all()?;
+    pub fn sync_all(&mut self) -> Result<()> {
+        self.ensure_file_mut()?.sync_all()?;
         Ok(())
     }
 
@@ -1318,32 +1546,32 @@ impl StorageFile {
         }
         // Release the handle to `self.path` before atomic rename/MoveFileExW (required on Windows).
         let _ = self.file.take();
-        if let Err(e) = crate::lock::atomic_replace_file(tmp_path, &self.path) {
-            #[cfg(windows)]
-            let fallback_ok = if matches!(e.raw_os_error(), Some(5) | Some(32)) {
-                // shortcut: Windows MoveFileExW fails with ACCESS_DENIED/SHARING_VIOLATION when
-                // a peer cross-process SharedDatabase holds an idle handle to `self.path`;
-                // upgrade when SharedDatabase closes idle handles across processes.
-                std::fs::copy(tmp_path, &self.path)
-                    .and_then(|_| {
-                        let f = OpenOptions::new().read(true).write(true).open(&self.path)?;
-                        f.sync_all()?;
-                        let _ = std::fs::remove_file(tmp_path);
-                        Ok(())
-                    })
-                    .is_ok()
-            } else {
-                false
-            };
-            #[cfg(not(windows))]
-            let fallback_ok = false;
-
-            if !fallback_ok {
-                if let Ok(reopened) = OpenOptions::new().read(true).write(true).open(&self.path) {
-                    self.file = Some(reopened);
+        let mut last_err: Option<std::io::Error> = None;
+        for attempt in 0..8 {
+            match crate::lock::atomic_replace_file(tmp_path, &self.path) {
+                Ok(()) => {
+                    last_err = None;
+                    break;
                 }
-                return Err(Error::Io(e));
+                Err(e) => {
+                    #[cfg(windows)]
+                    let retryable = matches!(e.raw_os_error(), Some(5) | Some(32));
+                    #[cfg(not(windows))]
+                    let retryable = false;
+                    last_err = Some(e);
+                    if retryable && attempt < 7 {
+                        std::thread::sleep(std::time::Duration::from_millis(5 * (attempt + 1)));
+                        continue;
+                    }
+                    break;
+                }
             }
+        }
+        if let Some(e) = last_err {
+            if let Ok(reopened) = OpenOptions::new().read(true).write(true).open(&self.path) {
+                self.file = Some(reopened);
+            }
+            return Err(Error::Io(e));
         }
         let (reopened, catalog) = Self::open(&self.path)?;
         *self = reopened;
@@ -1351,6 +1579,10 @@ impl StorageFile {
     }
 
     pub fn file_len(&self) -> Result<u64> {
-        Ok(self.file_ref().metadata()?.len())
+        if let Some(f) = self.file.as_ref() {
+            Ok(f.metadata()?.len())
+        } else {
+            Ok(std::fs::metadata(&self.path)?.len())
+        }
     }
 }

@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::io::{Read, Write};
 
 use brotli::enc::BrotliEncoderParams;
@@ -6,7 +7,7 @@ use flate2::write::DeflateEncoder;
 use flate2::Compression as FlateLevel;
 
 use crate::encoding::{
-    decode_column, decode_column_vector, decode_i64_stream, encode_column, encode_i64_stream,
+    decode_column, decode_column_vector, decode_i64_stream, encode_column_refs, encode_i64_stream,
 };
 use crate::index::BloomFilter;
 use crate::types::{
@@ -40,22 +41,17 @@ impl CompressionAlgo {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CompressionProfile {
     /// Fastest writes/reads (Deflate level 4)
     Fast,
     /// Default: Brotli quality 4 — strong compression, fast decompression
+    #[default]
     Balanced,
     /// Maximum space savings: Brotli quality 6
     Max,
     /// Disable secondary block compression (column codecs only)
     None,
-}
-
-impl Default for CompressionProfile {
-    fn default() -> Self {
-        CompressionProfile::Balanced
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -67,16 +63,21 @@ pub struct ColumnZoneMap {
 
 impl ColumnZoneMap {
     pub fn from_values(col_type: ColumnType, values: &[Value]) -> Self {
+        let refs: Vec<&Value> = values.iter().collect();
+        Self::from_value_refs(col_type, &refs)
+    }
+
+    pub fn from_value_refs(col_type: ColumnType, values: &[&Value]) -> Self {
         let mut null_count = 0u32;
-        let mut min_v: Option<Value> = None;
-        let mut max_v: Option<Value> = None;
+        let mut min_v: Option<&Value> = None;
+        let mut max_v: Option<&Value> = None;
 
         let store_bounds = matches!(
             col_type,
             ColumnType::Integer | ColumnType::Real | ColumnType::Text
         );
 
-        for v in values {
+        for &v in values {
             if v.is_null() {
                 null_count += 1;
                 continue;
@@ -102,22 +103,22 @@ impl ColumnZoneMap {
                     };
                 }
             }
-            match &min_v {
-                None => min_v = Some(v.clone()),
-                Some(cur) if v.sql_cmp(cur).is_lt() => min_v = Some(v.clone()),
+            match min_v {
+                None => min_v = Some(v),
+                Some(cur) if v.sql_cmp(cur).is_lt() => min_v = Some(v),
                 _ => {}
             }
-            match &max_v {
-                None => max_v = Some(v.clone()),
-                Some(cur) if v.sql_cmp(cur).is_gt() => max_v = Some(v.clone()),
+            match max_v {
+                None => max_v = Some(v),
+                Some(cur) if v.sql_cmp(cur).is_gt() => max_v = Some(v),
                 _ => {}
             }
         }
 
         ColumnZoneMap {
             null_count,
-            min_val: min_v,
-            max_val: max_v,
+            min_val: min_v.cloned(),
+            max_val: max_v.cloned(),
         }
     }
 
@@ -183,10 +184,19 @@ impl PaxHeader {
 
     pub fn parse_bytes(buf: &[u8]) -> Result<Self> {
         let mut pos = 0usize;
-        let row_count = read_uvarint(buf, &mut pos)? as usize;
-        let stored_col_count = read_uvarint(buf, &mut pos)? as usize;
+        let row_count = usize::try_from(read_uvarint(buf, &mut pos)?)
+            .map_err(|_| Error::Corruption("PAX row_count overflow".into()))?;
+        let stored_col_count = usize::try_from(read_uvarint(buf, &mut pos)?)
+            .map_err(|_| Error::Corruption("PAX stored_col_count overflow".into()))?;
         let mut rel = 0u32;
         let rowids_chunk = read_chunk_meta(buf, &mut pos, &mut rel)?;
+        let rem = buf.len().saturating_sub(pos);
+        // Each chunk meta takes at least 7 bytes (1 algo + 1 raw + 1 stored + 4 crc).
+        if stored_col_count > rem / 7 {
+            return Err(Error::Corruption(
+                "PAX stored_col_count exceeds header size".into(),
+            ));
+        }
         let mut col_chunks = Vec::with_capacity(stored_col_count);
         for _ in 0..stored_col_count {
             col_chunks.push(read_chunk_meta(buf, &mut pos, &mut rel)?);
@@ -209,11 +219,15 @@ fn write_chunk_meta(cm: &ColumnChunkMeta, out: &mut Vec<u8>) {
 
 fn read_chunk_meta(buf: &[u8], pos: &mut usize, rel_acc: &mut u32) -> Result<ColumnChunkMeta> {
     let algo = CompressionAlgo::from_u8(read_u8(buf, pos)?)?;
-    let raw_len = read_uvarint(buf, pos)? as u32;
-    let stored_len = read_uvarint(buf, pos)? as u32;
+    let raw_len = u32::try_from(read_uvarint(buf, pos)?)
+        .map_err(|_| Error::Corruption("PAX chunk raw_len overflow".into()))?;
+    let stored_len = u32::try_from(read_uvarint(buf, pos)?)
+        .map_err(|_| Error::Corruption("PAX chunk stored_len overflow".into()))?;
     let crc32 = u32::from_le_bytes(read_exact::<4>(buf, pos)?);
     let rel_offset = *rel_acc;
-    *rel_acc = rel_acc.saturating_add(stored_len);
+    *rel_acc = rel_acc
+        .checked_add(stored_len)
+        .ok_or_else(|| Error::Corruption("PAX chunk relative offset overflow".into()))?;
     Ok(ColumnChunkMeta {
         algo,
         raw_len,
@@ -235,11 +249,11 @@ pub struct EncodedPaxPage {
     pub blooms: Vec<Option<BloomFilter>>,
 }
 
-fn is_monotonic(values: &[Value]) -> bool {
+fn is_monotonic_refs(values: &[&Value]) -> bool {
     let mut non_dec = true;
     let mut non_inc = true;
     let mut prev: Option<&Value> = None;
-    for v in values {
+    for &v in values {
         if v.is_null() {
             continue;
         }
@@ -260,6 +274,14 @@ fn is_monotonic(values: &[Value]) -> bool {
     true
 }
 
+fn brotli_lgwin_for_len(len: usize, max_lgwin: i32) -> i32 {
+    if len <= 1024 {
+        return 10;
+    }
+    let pow = len.next_power_of_two().trailing_zeros() as i32;
+    pow.clamp(10, max_lgwin)
+}
+
 pub fn compress_bytes(raw: &[u8], profile: CompressionProfile) -> Result<(CompressionAlgo, Vec<u8>)> {
     if raw.len() < 32 || matches!(profile, CompressionProfile::None) {
         return Ok((CompressionAlgo::None, raw.to_vec()));
@@ -274,17 +296,23 @@ pub fn compress_bytes(raw: &[u8], profile: CompressionProfile) -> Result<(Compre
         }
         CompressionProfile::Balanced => {
             let mut out = Vec::with_capacity(raw.len() / 2);
-            let mut params = BrotliEncoderParams::default();
-            params.quality = 4;
-            params.lgwin = 20;
+            let params = BrotliEncoderParams {
+                quality: 4,
+                lgwin: brotli_lgwin_for_len(raw.len(), 20),
+                size_hint: raw.len(),
+                ..Default::default()
+            };
             brotli::BrotliCompress(&mut std::io::Cursor::new(raw), &mut out, &params)?;
             (CompressionAlgo::Brotli, out)
         }
         CompressionProfile::Max => {
             let mut out = Vec::with_capacity(raw.len() / 2);
-            let mut params = BrotliEncoderParams::default();
-            params.quality = 6;
-            params.lgwin = 22;
+            let params = BrotliEncoderParams {
+                quality: 6,
+                lgwin: brotli_lgwin_for_len(raw.len(), 22),
+                size_hint: raw.len(),
+                ..Default::default()
+            };
             brotli::BrotliCompress(&mut std::io::Cursor::new(raw), &mut out, &params)?;
             (CompressionAlgo::Brotli, out)
         }
@@ -297,25 +325,60 @@ pub fn compress_bytes(raw: &[u8], profile: CompressionProfile) -> Result<(Compre
     }
 }
 
+pub fn decompress_bytes_cow<'a>(
+    data: &'a [u8],
+    algo: CompressionAlgo,
+    expected_len: usize,
+) -> Result<Cow<'a, [u8]>> {
+    match algo {
+        CompressionAlgo::None => {
+            if data.len() != expected_len {
+                return Err(Error::Corruption(format!(
+                    "Uncompressed chunk length mismatch: expected {}, got {}",
+                    expected_len,
+                    data.len()
+                )));
+            }
+            Ok(Cow::Borrowed(data))
+        }
+        CompressionAlgo::Deflate => {
+            let cap = expected_len.min(16 * 1024 * 1024);
+            let mut dec = DeflateDecoder::new(data).take((expected_len as u64).saturating_add(1));
+            let mut out = Vec::with_capacity(cap);
+            dec.read_to_end(&mut out)?;
+            if out.len() != expected_len {
+                return Err(Error::Corruption(format!(
+                    "Deflate decompressed length mismatch: expected {}, got {}",
+                    expected_len,
+                    out.len()
+                )));
+            }
+            Ok(Cow::Owned(out))
+        }
+        CompressionAlgo::Brotli => {
+            let cap = expected_len.min(16 * 1024 * 1024);
+            let mut dec = brotli::Decompressor::new(data, 4096)
+                .take((expected_len as u64).saturating_add(1));
+            let mut out = Vec::with_capacity(cap);
+            dec.read_to_end(&mut out)?;
+            if out.len() != expected_len {
+                return Err(Error::Corruption(format!(
+                    "Brotli decompressed length mismatch: expected {}, got {}",
+                    expected_len,
+                    out.len()
+                )));
+            }
+            Ok(Cow::Owned(out))
+        }
+    }
+}
+
 pub fn decompress_bytes(
     data: &[u8],
     algo: CompressionAlgo,
     expected_len: usize,
 ) -> Result<Vec<u8>> {
-    match algo {
-        CompressionAlgo::None => Ok(data.to_vec()),
-        CompressionAlgo::Deflate => {
-            let mut dec = DeflateDecoder::new(data);
-            let mut out = Vec::with_capacity(expected_len);
-            dec.read_to_end(&mut out)?;
-            Ok(out)
-        }
-        CompressionAlgo::Brotli => {
-            let mut out = Vec::with_capacity(expected_len);
-            brotli::BrotliDecompress(&mut std::io::Cursor::new(data), &mut out)?;
-            Ok(out)
-        }
-    }
+    Ok(decompress_bytes_cow(data, algo, expected_len)?.into_owned())
 }
 
 /// Encodes rows into a PAX-v4 page with **independently compressed column chunks**,
@@ -347,38 +410,42 @@ pub fn encode_pax_page(
     let mut raw_rowids = Vec::new();
     encode_i64_stream(&rowids, &mut raw_rowids);
     let (r_algo, stored_rowids) = compress_bytes(&raw_rowids, profile)?;
+    let raw_rowids_len = u32::try_from(raw_rowids.len())
+        .map_err(|_| Error::InvalidData("PAX rowids raw chunk exceeds 4 GiB".into()))?;
+    let stored_rowids_len = u32::try_from(stored_rowids.len())
+        .map_err(|_| Error::InvalidData("PAX rowids stored chunk exceeds 4 GiB".into()))?;
     let rowids_chunk = ColumnChunkMeta {
         algo: r_algo,
-        raw_len: raw_rowids.len() as u32,
-        stored_len: stored_rowids.len() as u32,
+        raw_len: raw_rowids_len,
+        stored_len: stored_rowids_len,
         crc32: crc32fast::hash(&stored_rowids),
         rel_offset: 0,
     };
 
-    let mut raw_pax_total: u32 = raw_rowids.len() as u32;
-    let mut rel_off = stored_rowids.len() as u32;
+    let mut raw_pax_total: u32 = raw_rowids_len;
+    let mut rel_off = stored_rowids_len;
     let mut payload_chunks: Vec<Vec<u8>> = Vec::with_capacity(num_cols + 1);
     payload_chunks.push(stored_rowids);
 
-    // 2. Encode & independently compress each column chunk
+    // 2. Encode & independently compress each column chunk (borrowing Values without cloning!)
     let mut zone_maps = Vec::with_capacity(num_cols);
     let mut blooms = Vec::with_capacity(num_cols);
     let mut col_chunks = Vec::with_capacity(num_cols);
-    let mut col_buf: Vec<Value> = Vec::with_capacity(row_count);
+    let mut col_refs: Vec<&Value> = Vec::with_capacity(row_count);
     let int_pk_col = schema.integer_pk_col();
 
     for (c_idx, col_def) in schema.columns.iter().enumerate() {
-        col_buf.clear();
+        col_refs.clear();
         for r in rows {
-            col_buf.push(r.values[c_idx].clone());
+            col_refs.push(&r.values[c_idx]);
         }
-        zone_maps.push(ColumnZoneMap::from_values(col_def.col_type, &col_buf));
+        zone_maps.push(ColumnZoneMap::from_value_refs(col_def.col_type, &col_refs));
 
         let bloom = if !col_def.primary_key
             && matches!(col_def.col_type, ColumnType::Integer | ColumnType::Text)
-            && !is_monotonic(&col_buf)
+            && !is_monotonic_refs(&col_refs)
         {
-            BloomFilter::build_for_column(&col_buf)
+            BloomFilter::build_for_column_refs(&col_refs)
         } else {
             None
         };
@@ -397,17 +464,24 @@ pub fn encode_pax_page(
         }
 
         let mut raw_col = Vec::new();
-        encode_column(col_def.col_type, &col_buf, &mut raw_col)?;
-        raw_pax_total = raw_pax_total.saturating_add(raw_col.len() as u32);
+        encode_column_refs(col_def.col_type, &col_refs, &mut raw_col)?;
+        let raw_col_len = u32::try_from(raw_col.len())
+            .map_err(|_| Error::InvalidData("PAX column raw chunk exceeds 4 GiB".into()))?;
+        raw_pax_total = raw_pax_total.saturating_add(raw_col_len);
         let (c_algo, stored_col) = compress_bytes(&raw_col, profile)?;
+        let stored_col_len = u32::try_from(stored_col.len())
+            .map_err(|_| Error::InvalidData("PAX column stored chunk exceeds 4 GiB".into()))?;
+        let next_rel_off = rel_off
+            .checked_add(stored_col_len)
+            .ok_or_else(|| Error::InvalidData("PAX page payload exceeds 4 GiB".into()))?;
         let cm = ColumnChunkMeta {
             algo: c_algo,
-            raw_len: raw_col.len() as u32,
-            stored_len: stored_col.len() as u32,
+            raw_len: raw_col_len,
+            stored_len: stored_col_len,
             crc32: crc32fast::hash(&stored_col),
             rel_offset: rel_off,
         };
-        rel_off = rel_off.saturating_add(cm.stored_len);
+        rel_off = next_rel_off;
         col_chunks.push(cm);
         payload_chunks.push(stored_col);
     }
@@ -421,11 +495,20 @@ pub fn encode_pax_page(
     };
     let mut header_bytes = Vec::new();
     header.write_bytes(&mut header_bytes);
+    let header_len_u32 = u32::try_from(header_bytes.len())
+        .map_err(|_| Error::InvalidData("PAX header exceeds 4 GiB".into()))?;
     let header_crc = crc32fast::hash(&header_bytes);
 
     let total_payload: usize = payload_chunks.iter().map(|c| c.len()).sum();
-    let mut stored_bytes = Vec::with_capacity(8 + header_bytes.len() + total_payload);
-    stored_bytes.extend_from_slice(&(header_bytes.len() as u32).to_le_bytes());
+    let total_frame = 8usize
+        .checked_add(header_bytes.len())
+        .and_then(|v| v.checked_add(total_payload))
+        .ok_or_else(|| Error::InvalidData("PAX frame size overflow".into()))?;
+    if u32::try_from(total_frame).is_err() {
+        return Err(Error::InvalidData("PAX page exceeds 4 GiB".into()));
+    }
+    let mut stored_bytes = Vec::with_capacity(total_frame);
+    stored_bytes.extend_from_slice(&header_len_u32.to_le_bytes());
     stored_bytes.extend_from_slice(&header_crc.to_le_bytes());
     stored_bytes.extend_from_slice(&header_bytes);
     for ch in payload_chunks {
@@ -456,7 +539,7 @@ pub fn decode_rowids_chunk(chunk_bytes: &[u8], meta: &ColumnChunkMeta, row_count
             meta.crc32, actual_crc
         )));
     }
-    let raw = decompress_bytes(chunk_bytes, meta.algo, meta.raw_len as usize)?;
+    let raw = decompress_bytes_cow(chunk_bytes, meta.algo, meta.raw_len as usize)?;
     let mut pos = 0usize;
     decode_i64_stream(&raw, &mut pos, row_count)
 }
@@ -475,7 +558,7 @@ pub fn decode_column_chunk_vector(
             meta.crc32, actual_crc
         )));
     }
-    let raw = decompress_bytes(chunk_bytes, meta.algo, meta.raw_len as usize)?;
+    let raw = decompress_bytes_cow(chunk_bytes, meta.algo, meta.raw_len as usize)?;
     let mut pos = 0usize;
     decode_column_vector(col_type, &raw, &mut pos, row_count)
 }
@@ -501,29 +584,40 @@ pub fn decode_pax_page(
     }
     let hlen = u32::from_le_bytes(stored_bytes[0..4].try_into().unwrap()) as usize;
     let hcrc = u32::from_le_bytes(stored_bytes[4..8].try_into().unwrap());
-    if 8 + hlen > stored_bytes.len() {
+    let header_end = 8usize
+        .checked_add(hlen)
+        .ok_or_else(|| Error::Corruption("PAX-v4 header length overflow".into()))?;
+    if header_end > stored_bytes.len() {
         return Err(Error::Corruption("PAX-v4 header length out of bounds".into()));
     }
-    let hbytes = &stored_bytes[8..8 + hlen];
+    let hbytes = &stored_bytes[8..header_end];
     if crc32fast::hash(hbytes) != hcrc {
         return Err(Error::Corruption("PAX-v4 header CRC32 mismatch".into()));
     }
     let header = PaxHeader::parse_bytes(hbytes)?;
-    let data = &stored_bytes[8 + hlen..];
+    let data = &stored_bytes[header_end..];
 
     let rc = &header.rowids_chunk;
-    let r_end = (rc.rel_offset + rc.stored_len) as usize;
+    let r_start = rc.rel_offset as usize;
+    let r_end = r_start
+        .checked_add(rc.stored_len as usize)
+        .ok_or_else(|| Error::Corruption("PAX-v4 rowids chunk bounds overflow".into()))?;
     if r_end > data.len() {
         return Err(Error::Corruption("PAX-v4 rowids chunk out of bounds".into()));
     }
-    let rowids = decode_rowids_chunk(&data[rc.rel_offset as usize..r_end], rc, header.row_count)?;
+    // Whole-page CRC32 already verified above; decode rowids directly with zero-copy Cow.
+    let raw_rowids = decompress_bytes_cow(&data[r_start..r_end], rc.algo, rc.raw_len as usize)?;
+    let mut rpos = 0usize;
+    let rowids = decode_i64_stream(&raw_rowids, &mut rpos, header.row_count)?;
 
     let num_cols = schema.columns.len();
     let int_pk_col = schema.integer_pk_col();
     let mut decoded_cols: Vec<Option<Vec<Value>>> = vec![None; num_cols];
 
     for (c_idx, col_def) in schema.columns.iter().enumerate() {
-        let want = needed_cols.map(|m| m[c_idx]).unwrap_or(true);
+        let want = needed_cols
+            .map(|m| m.get(c_idx).copied().unwrap_or(true))
+            .unwrap_or(true);
         if !want {
             continue;
         }
@@ -538,15 +632,14 @@ pub fn decode_pax_page(
             continue;
         }
         let start = cm.rel_offset as usize;
-        let end = start + cm.stored_len as usize;
+        let end = start
+            .checked_add(cm.stored_len as usize)
+            .ok_or_else(|| Error::Corruption("PAX-v4 column chunk bounds overflow".into()))?;
         if end > data.len() {
             return Err(Error::Corruption("PAX-v4 column chunk out of bounds".into()));
         }
         let chunk = &data[start..end];
-        if crc32fast::hash(chunk) != cm.crc32 {
-            return Err(Error::Corruption("PAX-v4 column chunk CRC32 mismatch".into()));
-        }
-        let raw = decompress_bytes(chunk, cm.algo, cm.raw_len as usize)?;
+        let raw = decompress_bytes_cow(chunk, cm.algo, cm.raw_len as usize)?;
         let mut cpos = 0usize;
         let vals = decode_column(col_def.col_type, &raw, &mut cpos, header.row_count)?;
         decoded_cols[c_idx] = Some(vals);

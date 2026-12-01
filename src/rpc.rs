@@ -6,12 +6,15 @@
 //! inserts at sub-millisecond per-query overhead.
 
 use std::collections::HashMap;
+use std::fmt::Write as FmtWrite;
 use std::io::{self, BufRead, BufWriter, Write};
 
 use crate::types::{Error, Result, Value};
 use crate::{Database, QueryResult};
 
 const JS_MAX_SAFE_INT: i64 = 9_007_199_254_740_991;
+const MAX_JSON_DEPTH: usize = 128;
+const MAX_RPC_LINE_BYTES: usize = 64 * 1024 * 1024; // 64 MiB per request line
 
 // ============================================================================
 // Minimal zero-dependency JSON parser & encoder + Base64
@@ -29,15 +32,19 @@ enum Json {
 }
 
 struct JsonParser<'a> {
+    src: &'a str,
     bytes: &'a [u8],
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> JsonParser<'a> {
     fn new(s: &'a str) -> Self {
         JsonParser {
+            src: s,
             bytes: s.as_bytes(),
             pos: 0,
+            depth: 0,
         }
     }
 
@@ -96,13 +103,17 @@ impl<'a> JsonParser<'a> {
         }
         self.pos += 1;
         let mut out = String::new();
+        let mut chunk_start = self.pos;
         while self.pos < self.bytes.len() {
             let b = self.bytes[self.pos];
-            self.pos += 1;
             if b == b'"' {
+                out.push_str(&self.src[chunk_start..self.pos]);
+                self.pos += 1;
                 return Ok(out);
             }
             if b == b'\\' {
+                out.push_str(&self.src[chunk_start..self.pos]);
+                self.pos += 1;
                 if self.pos >= self.bytes.len() {
                     return Err(Error::InvalidData("Unterminated escape in JSON string".into()));
                 }
@@ -132,6 +143,7 @@ impl<'a> JsonParser<'a> {
                                         + (((code as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
                                     if let Some(ch) = char::from_u32(cp) {
                                         out.push(ch);
+                                        chunk_start = self.pos;
                                         continue;
                                     }
                                 }
@@ -144,14 +156,15 @@ impl<'a> JsonParser<'a> {
                     }
                     _ => return Err(Error::InvalidData("Invalid JSON escape".into())),
                 }
+                chunk_start = self.pos;
+            } else if b < 0x20 {
+                return Err(Error::InvalidData(
+                    "Unescaped control character in JSON string".into(),
+                ));
             } else {
-                // Step back 1 to decode full UTF-8 char
-                self.pos -= 1;
-                let s = std::str::from_utf8(&self.bytes[self.pos..])
-                    .map_err(|_| Error::InvalidData("Invalid UTF-8 in JSON string".into()))?;
-                let ch = s.chars().next().unwrap();
-                out.push(ch);
-                self.pos += ch.len_utf8();
+                // `self.src` is already valid UTF-8, and `"`/`\`/control bytes are all ASCII (< 0x80),
+                // so any byte stops only at UTF-8 char boundaries.
+                self.pos += 1;
             }
         }
         Err(Error::InvalidData("Unterminated JSON string".into()))
@@ -173,15 +186,33 @@ impl<'a> JsonParser<'a> {
         if self.peek() == Some(b'-') {
             self.pos += 1;
         }
-        while let Some(b'0'..=b'9') = self.peek() {
-            self.pos += 1;
+        match self.peek() {
+            Some(b'0') => {
+                self.pos += 1;
+                if matches!(self.peek(), Some(b'0'..=b'9')) {
+                    return Err(Error::InvalidData(
+                        "Leading zeros are not allowed in JSON numbers".into(),
+                    ));
+                }
+            }
+            Some(b'1'..=b'9') => {
+                self.pos += 1;
+                while matches!(self.peek(), Some(b'0'..=b'9')) {
+                    self.pos += 1;
+                }
+            }
+            _ => return Err(Error::InvalidData("Invalid JSON number".into())),
         }
         let mut is_float = false;
         if self.peek() == Some(b'.') {
             is_float = true;
             self.pos += 1;
-            while let Some(b'0'..=b'9') = self.peek() {
+            let frac_start = self.pos;
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
                 self.pos += 1;
+            }
+            if self.pos == frac_start {
+                return Err(Error::InvalidData("Expected digit after decimal point".into()));
             }
         }
         if matches!(self.peek(), Some(b'e' | b'E')) {
@@ -190,33 +221,48 @@ impl<'a> JsonParser<'a> {
             if matches!(self.peek(), Some(b'+' | b'-')) {
                 self.pos += 1;
             }
-            while let Some(b'0'..=b'9') = self.peek() {
+            let exp_start = self.pos;
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
                 self.pos += 1;
             }
+            if self.pos == exp_start {
+                return Err(Error::InvalidData("Expected digit in exponent".into()));
+            }
         }
-        let raw = std::str::from_utf8(&self.bytes[start..self.pos])
-            .map_err(|_| Error::InvalidData("Invalid JSON number".into()))?;
+        let raw = &self.src[start..self.pos];
         if is_float {
             let f: f64 = raw
                 .parse()
                 .map_err(|_| Error::InvalidData(format!("Invalid JSON float: {}", raw)))?;
+            if !f.is_finite() {
+                return Err(Error::InvalidData(format!(
+                    "Non-finite JSON number overflow: {}",
+                    raw
+                )));
+            }
             Ok(Json::Float(f))
-        } else if let Ok(i) = raw.parse::<i64>() {
-            Ok(Json::Int(i))
         } else {
-            let f: f64 = raw
-                .parse()
-                .map_err(|_| Error::InvalidData(format!("Invalid JSON number: {}", raw)))?;
-            Ok(Json::Float(f))
+            let i = raw.parse::<i64>().map_err(|_| {
+                Error::InvalidData(format!(
+                    "JSON integer out of 64-bit signed range: {}",
+                    raw
+                ))
+            })?;
+            Ok(Json::Int(i))
         }
     }
 
     fn parse_array(&mut self) -> Result<Json> {
+        self.depth += 1;
+        if self.depth > MAX_JSON_DEPTH {
+            return Err(Error::InvalidData("JSON nesting depth limit exceeded".into()));
+        }
         self.pos += 1; // '['
         let mut arr = Vec::new();
         self.skip_ws();
         if self.peek() == Some(b']') {
             self.pos += 1;
+            self.depth -= 1;
             return Ok(Json::Arr(arr));
         }
         loop {
@@ -226,6 +272,7 @@ impl<'a> JsonParser<'a> {
                 Some(b',') => self.pos += 1,
                 Some(b']') => {
                     self.pos += 1;
+                    self.depth -= 1;
                     return Ok(Json::Arr(arr));
                 }
                 _ => return Err(Error::InvalidData("Expected ',' or ']' in JSON array".into())),
@@ -234,11 +281,16 @@ impl<'a> JsonParser<'a> {
     }
 
     fn parse_object(&mut self) -> Result<Json> {
+        self.depth += 1;
+        if self.depth > MAX_JSON_DEPTH {
+            return Err(Error::InvalidData("JSON nesting depth limit exceeded".into()));
+        }
         self.pos += 1; // '{'
         let mut map = HashMap::new();
         self.skip_ws();
         if self.peek() == Some(b'}') {
             self.pos += 1;
+            self.depth -= 1;
             return Ok(Json::Obj(map));
         }
         loop {
@@ -256,6 +308,7 @@ impl<'a> JsonParser<'a> {
                 Some(b',') => self.pos += 1,
                 Some(b'}') => {
                     self.pos += 1;
+                    self.depth -= 1;
                     return Ok(Json::Obj(map));
                 }
                 _ => return Err(Error::InvalidData("Expected ',' or '}' in JSON object".into())),
@@ -275,7 +328,9 @@ fn json_escape(s: &str, out: &mut String) {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
             c => out.push(c),
         }
     }
@@ -284,8 +339,8 @@ fn json_escape(s: &str, out: &mut String) {
 
 const B64_TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
-fn base64_encode(input: &[u8]) -> String {
-    let mut out = String::with_capacity(((input.len() + 2) / 3) * 4);
+fn base64_encode_into(input: &[u8], out: &mut String) {
+    out.reserve(((input.len() + 2) / 3) * 4);
     for chunk in input.chunks(3) {
         let b0 = chunk[0] as u32;
         let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
@@ -304,7 +359,6 @@ fn base64_encode(input: &[u8]) -> String {
             out.push('=');
         }
     }
-    out
 }
 
 fn b64_val(b: u8) -> Option<u32> {
@@ -402,11 +456,9 @@ fn write_value_json(v: &Value, out: &mut String) {
         Value::Null => out.push_str("null"),
         Value::Integer(i) => {
             if i.unsigned_abs() <= (JS_MAX_SAFE_INT as u64) {
-                out.push_str(&i.to_string());
+                let _ = write!(out, "{}", i);
             } else {
-                out.push_str("{\"$int\":\"");
-                out.push_str(&i.to_string());
-                out.push_str("\"}");
+                let _ = write!(out, "{{\"$int\":\"{}\"}}", i);
             }
         }
         Value::Real(f) => {
@@ -420,14 +472,13 @@ fn write_value_json(v: &Value, out: &mut String) {
                 }
             } else {
                 // Format cleanly so floats always preserve decimal/IEEE-754 representation
-                let s = format!("{:?}", f);
-                out.push_str(&s);
+                let _ = write!(out, "{:?}", f);
             }
         }
         Value::Text(s) => json_escape(s, out),
         Value::Blob(b) => {
             out.push_str("{\"$blob\":\"");
-            out.push_str(&base64_encode(b));
+            base64_encode_into(b, out);
             out.push_str("\"}");
         }
     }
@@ -465,7 +516,7 @@ fn write_results_json(results: &[QueryResult], out: &mut String) {
                 out.push_str("]}");
             }
             QueryResult::Affected(n) => {
-                out.push_str(&format!("{{\"kind\":\"affected\",\"affected\":{}}}", n));
+                let _ = write!(out, "{{\"kind\":\"affected\",\"affected\":{}}}", n);
             }
             QueryResult::Message(m) => {
                 out.push_str("{\"kind\":\"message\",\"message\":");
@@ -630,13 +681,92 @@ fn handle_request(db: &mut Database, map: &HashMap<String, Json>) -> (bool, Resu
     }
 }
 
+enum LineRead {
+    Eof,
+    Ok,
+    TooLarge,
+}
+
+fn read_capped_line<R: BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> io::Result<LineRead> {
+    buf.clear();
+    let mut exceeded = false;
+    loop {
+        let avail = reader.fill_buf()?;
+        if avail.is_empty() {
+            if exceeded {
+                return Ok(LineRead::TooLarge);
+            }
+            return Ok(if buf.is_empty() {
+                LineRead::Eof
+            } else {
+                LineRead::Ok
+            });
+        }
+        if let Some(nl) = avail.iter().position(|&b| b == b'\n') {
+            if !exceeded {
+                if buf.len() + nl <= max_bytes {
+                    buf.extend_from_slice(&avail[..nl]);
+                } else {
+                    exceeded = true;
+                }
+            }
+            reader.consume(nl + 1);
+            return Ok(if exceeded {
+                LineRead::TooLarge
+            } else {
+                LineRead::Ok
+            });
+        } else {
+            let len = avail.len();
+            if !exceeded {
+                if buf.len() + len <= max_bytes {
+                    buf.extend_from_slice(avail);
+                } else {
+                    exceeded = true;
+                    buf.clear();
+                }
+            }
+            reader.consume(len);
+        }
+    }
+}
+
 pub fn run_rpc_loop(mut db: Database) -> Result<()> {
     let stdin = io::stdin();
+    let mut reader = stdin.lock();
     let stdout = io::stdout();
     let mut writer = BufWriter::new(stdout.lock());
+    let mut line_buf: Vec<u8> = Vec::with_capacity(4096);
+    let mut resp_buf: String = String::with_capacity(4096);
 
-    for line_res in stdin.lock().lines() {
-        let line = line_res?;
+    loop {
+        match read_capped_line(&mut reader, &mut line_buf, MAX_RPC_LINE_BYTES)? {
+            LineRead::Eof => break,
+            LineRead::TooLarge => {
+                writeln!(
+                    writer,
+                    "{{\"id\":null,\"ok\":false,\"error\":{{\"code\":\"InvalidData\",\"message\":\"RPC request exceeds 64 MiB line limit\"}}}}"
+                )?;
+                writer.flush()?;
+                continue;
+            }
+            LineRead::Ok => {}
+        }
+        let line = match std::str::from_utf8(&line_buf) {
+            Ok(s) => s,
+            Err(_) => {
+                writeln!(
+                    writer,
+                    "{{\"id\":null,\"ok\":false,\"error\":{{\"code\":\"InvalidData\",\"message\":\"RPC request is not valid UTF-8\"}}}}"
+                )?;
+                writer.flush()?;
+                continue;
+            }
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -660,13 +790,11 @@ pub fn run_rpc_loop(mut db: Database) -> Result<()> {
                 continue;
             }
             Err(e) => {
-                let mut msg = String::new();
-                json_escape(&e.to_string(), &mut msg);
-                writeln!(
-                    writer,
-                    "{{\"id\":null,\"ok\":false,\"error\":{{\"code\":\"InvalidData\",\"message\":{}}}}}",
-                    msg
-                )?;
+                resp_buf.clear();
+                resp_buf.push_str("{\"id\":null,\"ok\":false,\"error\":{\"code\":\"InvalidData\",\"message\":");
+                json_escape(&e.to_string(), &mut resp_buf);
+                resp_buf.push_str("}}\n");
+                writer.write_all(resp_buf.as_bytes())?;
                 writer.flush()?;
                 continue;
             }
@@ -674,30 +802,59 @@ pub fn run_rpc_loop(mut db: Database) -> Result<()> {
 
         let id_str = format_id(req.get("id"));
         let (should_close, outcome) = handle_request(&mut db, &req);
+        resp_buf.clear();
         match outcome {
             Ok(result_json) => {
-                writeln!(
-                    writer,
-                    "{{\"id\":{},\"ok\":true,\"result\":{}}}",
+                let _ = write!(
+                    resp_buf,
+                    "{{\"id\":{},\"ok\":true,\"result\":{}}}\n",
                     id_str, result_json
-                )?;
+                );
             }
             Err(e) => {
-                let mut msg = String::new();
-                json_escape(&e.to_string(), &mut msg);
-                writeln!(
-                    writer,
-                    "{{\"id\":{},\"ok\":false,\"error\":{{\"code\":\"{}\",\"message\":{}}}}}",
+                let _ = write!(
+                    resp_buf,
+                    "{{\"id\":{},\"ok\":false,\"error\":{{\"code\":\"{}\",\"message\":",
                     id_str,
-                    error_code_str(&e),
-                    msg
-                )?;
+                    error_code_str(&e)
+                );
+                json_escape(&e.to_string(), &mut resp_buf);
+                resp_buf.push_str("}}\n");
             }
         }
+        writer.write_all(resp_buf.as_bytes())?;
         writer.flush()?;
         if should_close {
             break;
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_parser_handles_large_strings_and_validation() {
+        let big = "a".repeat(200_000);
+        let input = format!("\"{}\"", big);
+        let mut p = JsonParser::new(&input);
+        match p.parse_value().unwrap() {
+            Json::Str(s) => assert_eq!(s.len(), 200_000),
+            other => panic!("expected string, got {:?}", other),
+        }
+
+        // Control char rejected
+        assert!(JsonParser::new("\"abc\ndef\"").parse_value().is_err());
+        // Deep nesting rejected
+        let deep = "[".repeat(200) + &"]".repeat(200);
+        assert!(JsonParser::new(&deep).parse_value().is_err());
+        // Out-of-range integer & non-finite float & leading zero rejected
+        assert!(JsonParser::new("99999999999999999999999999").parse_value().is_err());
+        assert!(JsonParser::new("1e999").parse_value().is_err());
+        assert!(JsonParser::new("01").parse_value().is_err());
+        assert!(JsonParser::new("1.").parse_value().is_err());
+        assert!(JsonParser::new("1e").parse_value().is_err());
+    }
 }

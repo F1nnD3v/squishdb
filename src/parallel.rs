@@ -64,18 +64,21 @@ impl ParallelPool {
             // Leader thread participates too, so spawn num_threads - 1 background workers.
             for idx in 0..(num_threads - 1) {
                 let st = Arc::clone(&state);
-                let handle = thread::Builder::new()
+                match thread::Builder::new()
                     .name(format!("squishdb-worker-{}", idx))
                     .spawn(move || worker_loop(st))
-                    .expect("failed to spawn SquishDB worker thread");
-                workers.push(handle);
+                {
+                    Ok(handle) => workers.push(handle),
+                    Err(_) => break, // Fall back gracefully to fewer workers under OS thread limits.
+                }
             }
         }
+        let actual_threads = 1 + workers.len();
 
         ParallelPool {
             state,
             workers,
-            num_threads,
+            num_threads: actual_threads,
         }
     }
 
@@ -106,12 +109,15 @@ impl ParallelPool {
 
         let n = items.len();
         let workers = self.num_threads.min(n);
-        let chunk_size = (n + workers - 1) / workers;
-        let num_chunks = (n + chunk_size - 1) / chunk_size;
+        let base = n / workers;
+        let rem = n % workers;
+        let num_chunks = workers;
 
         let mut slots: Vec<Mutex<Option<Vec<R>>>> =
             (0..num_chunks).map(|_| Mutex::new(None)).collect();
-        let remaining = Arc::new((Mutex::new(num_chunks.saturating_sub(1)), Condvar::new()));
+        // Initialize remaining to 0 and increment only for each enqueued job so a panic before
+        // enqueue can never deadlock `WaitGuard::drop`.
+        let remaining = Arc::new((Mutex::new(0usize), Condvar::new()));
         let worker_panic: Arc<Mutex<Option<Box<dyn Any + Send>>>> = Arc::new(Mutex::new(None));
 
         let f_ref: &F = &f;
@@ -127,11 +133,14 @@ impl ParallelPool {
 
         if num_chunks > 1 {
             let (lock, cvar) = &*self.state;
-            let mut st = lock.lock().unwrap();
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let mut offset = base + usize::from(0 < rem);
             for chunk_idx in 1..num_chunks {
-                let start = chunk_idx * chunk_size;
-                let end = (start + chunk_size).min(n);
-                let rem = Arc::clone(&remaining);
+                let len = base + usize::from(chunk_idx < rem);
+                let start = offset;
+                let end = start + len;
+                offset = end;
+                let rem_ctr = Arc::clone(&remaining);
                 let panic_slot = Arc::clone(&worker_panic);
                 // SAFETY: `guard` drops before `slots` and before `execute_indexed` returns or
                 // unwinds, blocking until every dispatched worker has completed and released
@@ -147,7 +156,7 @@ impl ParallelPool {
                         }
                         let slot =
                             unsafe { &*(slots_ptr as *const Mutex<Option<Vec<R>>>).add(chunk_idx) };
-                        *slot.lock().unwrap() = Some(local);
+                        *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(local);
                     }));
                     if let Err(payload) = result {
                         let mut p = panic_slot.lock().unwrap_or_else(|e| e.into_inner());
@@ -155,26 +164,35 @@ impl ParallelPool {
                             *p = Some(payload);
                         }
                     }
-                    let (rlock, rcvar) = &*rem;
+                    let (rlock, rcvar) = &*rem_ctr;
                     let mut r = rlock.lock().unwrap_or_else(|e| e.into_inner());
                     *r -= 1;
                     if *r == 0 {
                         rcvar.notify_all();
                     }
                 });
+                {
+                    let (rlock, _) = &*remaining;
+                    let mut r = rlock.lock().unwrap_or_else(|e| e.into_inner());
+                    *r += 1;
+                }
                 st.queue.push(job);
             }
-            cvar.notify_all();
+            if num_chunks == 2 {
+                cvar.notify_one();
+            } else {
+                cvar.notify_all();
+            }
         }
 
         // Leader executes chunk 0; catch any panic so we wait for workers before re-raising.
-        let end0 = chunk_size.min(n);
+        let end0 = base + usize::from(0 < rem);
         let leader_res = catch_unwind(AssertUnwindSafe(|| {
             let mut local0 = Vec::with_capacity(end0);
             for i in 0..end0 {
                 local0.push(f(i, &items[i]));
             }
-            *slots[0].lock().unwrap() = Some(local0);
+            *slots[0].lock().unwrap_or_else(|e| e.into_inner()) = Some(local0);
         }));
 
         // Wait for all workers to finish before inspecting panics or touching `slots`.
@@ -194,7 +212,7 @@ impl ParallelPool {
 
         let mut out = Vec::with_capacity(n);
         for slot in &mut slots {
-            if let Some(chunk_out) = slot.get_mut().unwrap().take() {
+            if let Some(chunk_out) = slot.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
                 out.extend(chunk_out);
             }
         }
@@ -213,8 +231,8 @@ impl ParallelPool {
         if self.num_threads <= 1 || num_shards == 1 {
             return (0..num_shards).map(|s| f(s, num_shards)).collect();
         }
-        let ids: Vec<usize> = (0..num_shards).collect();
-        self.execute_indexed(&ids, |_, &shard_id| f(shard_id, num_shards))
+        let unit = vec![(); num_shards];
+        self.execute_indexed(&unit, |shard_id, _| f(shard_id, num_shards))
     }
 }
 

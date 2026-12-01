@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import threading
 from typing import Any, Iterable, Optional, Sequence, Union
 
 from ._ffi import (
@@ -75,15 +76,20 @@ class Cursor:
         self.rowcount = -1
 
         if results:
-            last = results[-1]
-            if last["kind"] == "rows":
+            rows_item = next(
+                (item for item in reversed(results) if item["kind"] == "rows"),
+                None,
+            )
+            if rows_item is not None:
                 self.description = [
-                    (col, None, None, None, None, None, None) for col in last["columns"]
+                    (col, None, None, None, None, None, None) for col in rows_item["columns"]
                 ]
-                self._rows = last["rows"]
+                self._rows = rows_item["rows"]
                 self.rowcount = len(self._rows)
-            elif last["kind"] == "affected":
-                self.rowcount = last["affected"]
+            else:
+                last = results[-1]
+                if last["kind"] == "affected":
+                    self.rowcount = last["affected"]
         return self
 
     def executemany(
@@ -161,11 +167,20 @@ class Connection:
     ) -> None:
         self._lib = load_library(lib_path)
         self._handle: Optional[int] = None
+        self._close_lock = threading.Lock()
         path_bytes = str(path).encode("utf-8")
 
         if read_only:
             handle = self._lib.squishdb_open_readonly(path_bytes)
         else:
+            for opt_name, opt_val in (
+                ("page_rows", page_rows),
+                ("auto_checkpoint_rows", auto_checkpoint_rows),
+                ("cache_pages", cache_pages),
+                ("index_cache_blocks", index_cache_blocks),
+            ):
+                if opt_val < 0:
+                    raise ProgrammingError(f"{opt_name} must be non-negative, got {opt_val}")
             key = compression.lower()
             if key not in PROFILE_MAP:
                 raise ProgrammingError(f"Unknown compression profile: {compression!r}")
@@ -266,7 +281,11 @@ class Connection:
         if not rows_list:
             return 0
         ncols = len(rows_list[0])
+        if ncols == 0:
+            raise ProgrammingError("Batch rows must contain at least one column")
         batch = self._lib.squishdb_batch_new(ncols)
+        if not batch:
+            raise DatabaseError(last_error(self._lib) or "Failed to allocate batch")
         try:
             for row in rows_list:
                 if len(row) != ncols:
@@ -335,20 +354,24 @@ class Connection:
         return json.loads(read_owned_cstr(self._lib, ptr))
 
     def close(self) -> None:
-        if self._handle:
-            self._lib.squishdb_close(self._handle)
+        with self._close_lock:
+            handle = self._handle
             self._handle = None
+        if handle:
+            self._lib.squishdb_close(handle)
 
     def __enter__(self) -> Connection:
         return self
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
-        if self.in_transaction:
-            if exc_type is None:
-                self.commit()
-            else:
-                self.rollback()
-        self.close()
+        try:
+            if self.in_transaction:
+                if exc_type is None:
+                    self.commit()
+                else:
+                    self.rollback()
+        finally:
+            self.close()
 
     def __del__(self) -> None:
         try:

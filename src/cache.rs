@@ -1,104 +1,267 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
+use std::hash::Hash;
 
 use crate::types::Row;
 use crate::vector::ColumnVector;
 
-/// Bounded in-memory LRU cache for decoded PAX pages (row form) AND individual decoded
+struct LruNode<K, V> {
+    key: K,
+    value: V,
+    prev: Option<usize>,
+    next: Option<usize>,
+}
+
+/// O(1) bounded LRU map backed by a slab vector with an intrusive doubly-linked list.
+pub struct LruMap<K, V> {
+    cap: usize,
+    map: HashMap<K, usize>,
+    nodes: Vec<Option<LruNode<K, V>>>,
+    free: Vec<usize>,
+    head: Option<usize>, // least recently used
+    tail: Option<usize>, // most recently used
+}
+
+impl<K: Eq + Hash + Copy, V> LruMap<K, V> {
+    pub fn new(cap: usize) -> Self {
+        LruMap {
+            cap: cap.max(1),
+            map: HashMap::new(),
+            nodes: Vec::new(),
+            free: Vec::new(),
+            head: None,
+            tail: None,
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
+    fn detach(&mut self, idx: usize) {
+        let (prev, next) = {
+            let n = self.nodes[idx].as_ref().unwrap();
+            (n.prev, n.next)
+        };
+        if let Some(p) = prev {
+            self.nodes[p].as_mut().unwrap().next = next;
+        } else {
+            self.head = next;
+        }
+        if let Some(nx) = next {
+            self.nodes[nx].as_mut().unwrap().prev = prev;
+        } else {
+            self.tail = prev;
+        }
+        let n = self.nodes[idx].as_mut().unwrap();
+        n.prev = None;
+        n.next = None;
+    }
+
+    fn push_tail(&mut self, idx: usize) {
+        let old_tail = self.tail;
+        {
+            let n = self.nodes[idx].as_mut().unwrap();
+            n.prev = old_tail;
+            n.next = None;
+        }
+        if let Some(t) = old_tail {
+            self.nodes[t].as_mut().unwrap().next = Some(idx);
+        } else {
+            self.head = Some(idx);
+        }
+        self.tail = Some(idx);
+    }
+
+    #[inline]
+    fn touch(&mut self, idx: usize) {
+        if self.tail == Some(idx) {
+            return;
+        }
+        self.detach(idx);
+        self.push_tail(idx);
+    }
+
+    pub fn get(&mut self, key: &K) -> Option<&V> {
+        let &idx = self.map.get(key)?;
+        self.touch(idx);
+        self.nodes[idx].as_ref().map(|n| &n.value)
+    }
+
+    #[inline]
+    pub fn contains_key(&self, key: &K) -> bool {
+        self.map.contains_key(key)
+    }
+
+    pub fn insert(&mut self, key: K, value: V) -> Option<K> {
+        if let Some(&idx) = self.map.get(&key) {
+            self.nodes[idx].as_mut().unwrap().value = value;
+            self.touch(idx);
+            return None;
+        }
+        let mut evicted_key = None;
+        if self.map.len() >= self.cap {
+            if let Some(evict_idx) = self.head {
+                self.detach(evict_idx);
+                if let Some(old) = self.nodes[evict_idx].take() {
+                    self.map.remove(&old.key);
+                    evicted_key = Some(old.key);
+                }
+                self.free.push(evict_idx);
+            }
+        }
+        let idx = if let Some(slot) = self.free.pop() {
+            self.nodes[slot] = Some(LruNode {
+                key,
+                value,
+                prev: None,
+                next: None,
+            });
+            slot
+        } else {
+            let slot = self.nodes.len();
+            self.nodes.push(Some(LruNode {
+                key,
+                value,
+                prev: None,
+                next: None,
+            }));
+            slot
+        };
+        self.map.insert(key, idx);
+        self.push_tail(idx);
+        evicted_key
+    }
+
+    pub fn remove(&mut self, key: &K) -> Option<V> {
+        let idx = self.map.remove(key)?;
+        self.detach(idx);
+        let old = self.nodes[idx].take().map(|n| n.value);
+        self.free.push(idx);
+        old
+    }
+
+    pub fn clear(&mut self) {
+        self.map.clear();
+        self.nodes.clear();
+        self.free.clear();
+        self.head = None;
+        self.tail = None;
+    }
+}
+
+/// Bounded in-memory O(1) LRU cache for decoded PAX pages (row form) and individual decoded
 /// typed `ColumnVector`s keyed by `(page_id, col_key)` (`col_key = u32::MAX` for rowids).
 pub struct PageCache {
-    max_pages: usize,
-    entries: HashMap<u64, Vec<Row>>,
-    order: VecDeque<u64>,
-    max_cols: usize,
-    col_entries: HashMap<(u64, u32), ColumnVector>,
-    col_order: VecDeque<(u64, u32)>,
+    pages: LruMap<u64, Vec<Row>>,
+    cols: LruMap<(u64, u32), ColumnVector>,
+    page_col_keys: HashMap<u64, Vec<u32>>,
     pub hits: u64,
     pub misses: u64,
 }
 
 impl PageCache {
     pub fn new(max_pages: usize) -> Self {
+        let max_pages = max_pages.max(1);
+        let max_cols = max_pages.saturating_mul(8).max(32);
         PageCache {
-            max_pages: max_pages.max(1),
-            entries: HashMap::new(),
-            order: VecDeque::new(),
-            max_cols: (max_pages * 8).max(32),
-            col_entries: HashMap::new(),
-            col_order: VecDeque::new(),
+            pages: LruMap::new(max_pages),
+            cols: LruMap::new(max_cols),
+            page_col_keys: HashMap::new(),
             hits: 0,
             misses: 0,
         }
     }
 
     pub fn get(&mut self, page_id: u64) -> Option<&[Row]> {
-        if self.entries.contains_key(&page_id) {
+        if let Some(rows) = self.pages.get(&page_id) {
             self.hits += 1;
-            if let Some(pos) = self.order.iter().position(|&id| id == page_id) {
-                self.order.remove(pos);
-            }
-            self.order.push_back(page_id);
-            return self.entries.get(&page_id).map(|v| v.as_slice());
+            Some(rows.as_slice())
+        } else {
+            self.misses += 1;
+            None
         }
-        self.misses += 1;
-        None
     }
 
     pub fn insert(&mut self, page_id: u64, rows: Vec<Row>) {
-        if self.entries.contains_key(&page_id) {
-            if let Some(pos) = self.order.iter().position(|&id| id == page_id) {
-                self.order.remove(pos);
-            }
-        } else if self.entries.len() >= self.max_pages {
-            if let Some(evicted) = self.order.pop_front() {
-                self.entries.remove(&evicted);
-            }
-        }
-        self.entries.insert(page_id, rows);
-        self.order.push_back(page_id);
+        self.pages.insert(page_id, rows);
     }
 
     #[inline]
     pub fn get_col(&mut self, page_id: u64, col_key: u32) -> Option<&ColumnVector> {
-        let key = (page_id, col_key);
-        if self.col_entries.contains_key(&key) {
+        if let Some(cv) = self.cols.get(&(page_id, col_key)) {
             self.hits += 1;
-            return self.col_entries.get(&key);
+            Some(cv)
+        } else {
+            self.misses += 1;
+            None
+        }
+    }
+
+    /// Looks up a column vector, loading and inserting it on cache miss with a single hit/miss count.
+    pub fn get_or_load_col<F>(
+        &mut self,
+        page_id: u64,
+        col_key: u32,
+        loader: F,
+    ) -> crate::types::Result<&ColumnVector>
+    where
+        F: FnOnce() -> crate::types::Result<ColumnVector>,
+    {
+        let key = (page_id, col_key);
+        if self.cols.contains_key(&key) {
+            self.hits += 1;
+            return Ok(self.cols.get(&key).unwrap());
         }
         self.misses += 1;
-        None
+        let cv = loader()?;
+        self.insert_col(page_id, col_key, cv);
+        Ok(self.cols.get(&key).unwrap())
     }
 
     pub fn insert_col(&mut self, page_id: u64, col_key: u32, vec: ColumnVector) {
         let key = (page_id, col_key);
-        if !self.col_entries.contains_key(&key) {
-            if self.col_entries.len() >= self.max_cols {
-                if let Some(evicted) = self.col_order.pop_front() {
-                    self.col_entries.remove(&evicted);
+        let existed = self.cols.contains_key(&key);
+        if let Some((ev_pid, ev_ck)) = self.cols.insert(key, vec) {
+            if let Some(v) = self.page_col_keys.get_mut(&ev_pid) {
+                if let Some(pos) = v.iter().position(|&c| c == ev_ck) {
+                    v.swap_remove(pos);
+                }
+                if v.is_empty() {
+                    self.page_col_keys.remove(&ev_pid);
                 }
             }
-            self.col_order.push_back(key);
         }
-        self.col_entries.insert(key, vec);
+        if !existed {
+            self.page_col_keys.entry(page_id).or_default().push(col_key);
+        }
     }
 
     pub fn invalidate(&mut self, page_id: u64) {
-        if self.entries.remove(&page_id).is_some() {
-            if let Some(pos) = self.order.iter().position(|&id| id == page_id) {
-                self.order.remove(pos);
+        self.pages.remove(&page_id);
+        if let Some(keys) = self.page_col_keys.remove(&page_id) {
+            for col_key in keys {
+                self.cols.remove(&(page_id, col_key));
             }
         }
-        self.col_entries.retain(|&(pid, _), _| pid != page_id);
-        self.col_order.retain(|&(pid, _)| pid != page_id);
     }
 
     pub fn clear(&mut self) {
-        self.entries.clear();
-        self.order.clear();
-        self.col_entries.clear();
-        self.col_order.clear();
+        self.pages.clear();
+        self.cols.clear();
+        self.page_col_keys.clear();
     }
 
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.pages.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.pages.is_empty()
     }
 }

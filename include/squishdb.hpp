@@ -46,6 +46,11 @@ using Blob = std::vector<uint8_t>;
 using Value = std::variant<std::monostate, int64_t, double, std::string, Blob>;
 
 inline Value null_value() { return std::monostate{}; }
+inline Value int_value(int64_t v) { return Value{v}; }
+inline Value bool_value(bool v) { return Value{static_cast<int64_t>(v ? 1 : 0)}; }
+inline Value real_value(double v) { return Value{v}; }
+inline Value text_value(std::string v) { return Value{std::move(v)}; }
+inline Value blob_value(Blob v) { return Value{std::move(v)}; }
 
 enum class ResultKind {
     Rows,
@@ -308,22 +313,26 @@ public:
         ensure_open();
         char* s = squishdb_stats_report(db_);
         if (!s) {
-            throw Error(detail::last_error_or("stats_report failed"));
+            throw Error(detail::last_error_or("stats_report failed"), squishdb_last_error_code());
         }
-        std::string out(s);
-        squishdb_string_free(s);
-        return out;
+        struct StringGuard {
+            char* ptr;
+            ~StringGuard() { squishdb_string_free(ptr); }
+        } guard{s};
+        return std::string(s);
     }
 
     std::string stats_json() const {
         ensure_open();
         char* s = squishdb_stats_json(db_);
         if (!s) {
-            throw Error(detail::last_error_or("stats_json failed"));
+            throw Error(detail::last_error_or("stats_json failed"), squishdb_last_error_code());
         }
-        std::string out(s);
-        squishdb_string_free(s);
-        return out;
+        struct StringGuard {
+            char* ptr;
+            ~StringGuard() { squishdb_string_free(ptr); }
+        } guard{s};
+        return std::string(s);
     }
 
 private:
@@ -344,7 +353,13 @@ private:
             return 0;
         }
         size_t ncols = rows[0].size();
+        if (ncols == 0) {
+            throw Error("Batch rows must contain at least one column", SQUISHDB_ERR_INVALID);
+        }
         SquishBatch* batch = squishdb_batch_new(ncols);
+        if (!batch) {
+            throw Error(detail::last_error_or("Failed to create batch"), squishdb_last_error_code());
+        }
         struct Guard {
             SquishBatch* ptr;
             ~Guard() { squishdb_batch_free(ptr); }
@@ -361,7 +376,7 @@ private:
             ? squishdb_bulk_insert(db_, table.c_str(), batch)
             : squishdb_insert_batch(db_, table.c_str(), batch);
         if (n < 0) {
-            throw Error(detail::last_error_or("batch insert failed"));
+            throw Error(detail::last_error_or("batch insert failed"), squishdb_last_error_code());
         }
         return n;
     }

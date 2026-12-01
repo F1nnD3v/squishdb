@@ -61,8 +61,11 @@ function encodeValue(v) {
   if (typeof v === "string") {
     return v;
   }
-  if (v instanceof Uint8Array || Buffer.isBuffer(v)) {
-    return { $blob: Buffer.from(v).toString("base64") };
+  if (Buffer.isBuffer(v)) {
+    return { $blob: v.toString("base64") };
+  }
+  if (v instanceof Uint8Array) {
+    return { $blob: Buffer.from(v.buffer, v.byteOffset, v.byteLength).toString("base64") };
   }
   throw new TypeError(`Unsupported SQL value type: ${typeof v}`);
 }
@@ -105,6 +108,7 @@ export class Database {
   #nextId = 1;
   #pending = new Map();
   #closed = false;
+  #exited = false;
   #stderr = "";
 
   constructor(proc) {
@@ -118,12 +122,28 @@ export class Database {
     // Prevent unhandled EPIPE error events if the child exits while writing
     proc.stdin.on("error", () => {});
 
+    const rejectOldest = (err) => {
+      const first = this.#pending.entries().next();
+      if (!first.done) {
+        const [id, entry] = first.value;
+        this.#pending.delete(id);
+        entry.reject(err);
+      }
+    };
+
     this.#rl.on("line", (line) => {
       if (!line.trim()) return;
       let msg;
       try {
         msg = JSON.parse(line);
       } catch (err) {
+        rejectOldest(new SquishError(`Malformed JSON response from squishdb: ${err.message}`, "Corruption"));
+        return;
+      }
+      if (msg.id === null || msg.id === undefined) {
+        const code = msg.error?.code ?? "InvalidData";
+        const message = msg.error?.message ?? "RPC protocol error";
+        rejectOldest(new SquishError(message, code));
         return;
       }
       const entry = this.#pending.get(msg.id);
@@ -140,6 +160,7 @@ export class Database {
 
     const failAll = (reason) => {
       this.#closed = true;
+      this.#exited = true;
       this.#rl.close();
       for (const [, entry] of this.#pending) {
         entry.reject(reason);
@@ -151,8 +172,9 @@ export class Database {
       failAll(new SquishError(`Failed to launch squishdb binary: ${err.message}`, "Io"));
     });
 
-    proc.on("close", (code) => {
-      const detail = this.#stderr.trim() || `squishdb process exited with code ${code}`;
+    proc.on("close", (code, signal) => {
+      const status = signal ? `signal ${signal}` : `code ${code}`;
+      const detail = this.#stderr.trim() || `squishdb process exited with ${status}`;
       failAll(new SquishError(detail, "Io"));
     });
   }
@@ -307,7 +329,7 @@ export class Database {
     this.#rl.close();
     this.#proc.stdin.end();
     await new Promise((resolve) => {
-      if (this.#proc.exitCode !== null) {
+      if (this.#exited || this.#proc.exitCode !== null || this.#proc.signalCode !== null) {
         resolve();
       } else {
         this.#proc.once("close", () => resolve());

@@ -69,8 +69,8 @@ mod sys {
             Ok(true)
         } else {
             let err = std::io::Error::last_os_error();
-            // ERROR_LOCK_VIOLATION (33) or ERROR_IO_PENDING (997)
-            if matches!(err.raw_os_error(), Some(33) | Some(997)) {
+            // ERROR_LOCK_VIOLATION (33)
+            if err.raw_os_error() == Some(33) {
                 Ok(false)
             } else {
                 Err(err)
@@ -133,16 +133,19 @@ mod sys {
         } else {
             LOCK_SH | LOCK_NB
         };
-        let rc = unsafe { flock(file.as_raw_fd(), op) };
-        if rc == 0 {
-            Ok(true)
-        } else {
-            let err = std::io::Error::last_os_error();
-            if err.kind() == std::io::ErrorKind::WouldBlock {
-                Ok(false)
-            } else {
-                Err(err)
+        loop {
+            let rc = unsafe { flock(file.as_raw_fd(), op) };
+            if rc == 0 {
+                return Ok(true);
             }
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            if err.kind() == std::io::ErrorKind::WouldBlock {
+                return Ok(false);
+            }
+            return Err(err);
         }
     }
 
@@ -181,18 +184,34 @@ impl OsFileLock {
         Self::try_acquire_path(Self::lock_path_for(db_path), db_path, exclusive)
     }
 
+    fn open_lock_file(lock_path: &Path, exclusive: bool) -> std::io::Result<File> {
+        let rw = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(lock_path);
+        match rw {
+            Ok(f) => Ok(f),
+            Err(e) if !exclusive => {
+                // Allow shared read-only locks when the directory or lock file is read-only.
+                if let Ok(ro) = OpenOptions::new().read(true).open(lock_path) {
+                    Ok(ro)
+                } else {
+                    Err(e)
+                }
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     /// Acquires a non-blocking OS-level lock on an explicit lock file path.
     pub fn try_acquire_path(
         lock_path: PathBuf,
         display_path: &Path,
         exclusive: bool,
     ) -> Result<Self> {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&lock_path)?;
+        let file = Self::open_lock_file(&lock_path, exclusive)?;
 
         let acquired = sys::try_lock(&file, exclusive)?;
         if !acquired {
@@ -211,12 +230,7 @@ impl OsFileLock {
 
     /// Acquires a blocking OS-level lock on an explicit lock file path (waits until available).
     pub fn acquire_blocking_path(lock_path: PathBuf, exclusive: bool) -> Result<Self> {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&lock_path)?;
+        let file = Self::open_lock_file(&lock_path, exclusive)?;
         sys::lock_blocking(&file, exclusive)?;
         Ok(OsFileLock {
             _file: file,
@@ -233,6 +247,22 @@ impl OsFileLock {
 impl Drop for OsFileLock {
     fn drop(&mut self) {
         sys::unlock(&self._file);
+    }
+}
+
+/// Syncs the parent directory of `path` on Unix so newly created or renamed file entries are durable.
+pub fn sync_parent_dir(path: &Path) {
+    #[cfg(not(windows))]
+    {
+        let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+        let dir_path = parent.unwrap_or_else(|| Path::new("."));
+        if let Ok(dir) = File::open(dir_path) {
+            let _ = dir.sync_all();
+        }
+    }
+    #[cfg(windows)]
+    {
+        let _ = path;
     }
 }
 

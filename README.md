@@ -181,10 +181,10 @@ Measured against vacuumed SQLite C and Apache Parquet with Zstd level 9 on the s
 
 | Benchmark | SQLite C | Parquet (Zstd L9) | SquishDB v0.5 | Comparison |
 |---|---:|---:|---:|---:|
-| GROUP BY + SUM/AVG/COUNT (100k rows) | 15.82 ms, 9.21 MB | n/a | 2.19 ms, 1.29 MB | 7.21x faster, 7.15x smaller |
-| 200 random UUID lookups (40k rows, B-tree) | 8.42 ms, 4.64 MB | n/a | 12.87 ms, 2.45 MB | 1.53x slower, 1.90x smaller |
+| GROUP BY + SUM/AVG/COUNT (100k rows) | 15.68 ms, 9.21 MB | n/a | 1.66 ms, 1.29 MB | 9.47x faster, 7.14x smaller |
+| 200 random UUID lookups (40k rows, B-tree) | 13.95 ms, 4.64 MB | n/a | 12.33 ms, 2.45 MB | 1.13x faster, 1.90x smaller |
 | UUID B-tree index disk overhead (40k rows) | +1,752 KB | n/a | +948 KB | 1.85x smaller B-tree index |
-| Multi-device IoT clustered (150k rows) | 7.82 MB | 1.50 MB | 0.40 MB | 19.45x smaller than SQLite, 3.74x smaller than Parquet |
+| Multi-device IoT clustered (150k rows) | 7.82 MB | 1.50 MB | 0.40 MB | 19.44x smaller than SQLite, 3.74x smaller than Parquet |
 | JSON telemetry logs (80k rows) | 14.81 MB | 1.47 MB | 1.05 MB | 14.09x smaller than SQLite |
 | Random 4 KB blobs (incompressible) | 8.80 MB | 7.85 MB | 7.81 MB | +0.58 B/row overhead |
 
@@ -192,10 +192,10 @@ Measured against vacuumed SQLite C and Apache Parquet with Zstd level 9 on the s
 
 Measured in release mode:
 
-- Single-row auto-commit with `sync_wal = true` (fsync per row): 1,170 rows/sec.
-- Single-row auto-commit with `sync_wal = false` (buffered WAL): 149,664 rows/sec.
-- Batched WAL transaction at 1,000 rows per `COMMIT` with `sync_wal = true`: 433,594 rows/sec.
-- Direct bulk PAX-v4 load plus parallel Brotli checkpoint over 50,000 rows: 2,154,866 rows/sec.
+- Single-row auto-commit with `sync_wal = true` (fsync per row): 1,260 rows/sec.
+- Single-row auto-commit with `sync_wal = false` (buffered WAL): 234,039 rows/sec.
+- Batched WAL transaction at 1,000 rows per `COMMIT` with `sync_wal = true`: 464,071 rows/sec.
+- Direct bulk PAX-v4 load plus parallel Brotli checkpoint over 50,000 rows: 2,279,743 rows/sec.
 
 Single-row fsynced writes are bound by disk fsync latency, so wrap bulk writes in `BEGIN` / `COMMIT` or call `insert_batch` or `bulk_insert`.
 

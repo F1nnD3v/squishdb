@@ -368,7 +368,7 @@ fn test_codec_randomized_fuzz_2000_vectors() {
                     let v = match dist {
                         0 => ((rng.range(10_000) as i64) - 5000) as f64 / 100.0,
                         1 => [-0.0, 0.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY, f64::MIN_POSITIVE / 4.0][rng.range(6)],
-                        2 => 3.141592653589793,
+                        2 => std::f64::consts::PI,
                         _ => f64::from_bits(rng.next_u64()),
                     };
                     vals.push(Value::Real(v));

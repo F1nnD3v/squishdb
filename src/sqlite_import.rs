@@ -1,6 +1,7 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufReader, ErrorKind, Read, Seek, SeekFrom};
 use std::path::Path;
 
 use crate::index::IndexKind;
@@ -9,6 +10,8 @@ use crate::types::{
     CheckConstraint, ColumnDef, ColumnType, Error, FkAction, ForeignKeyDef, Result, Value,
 };
 use crate::{Database, DbOptions};
+
+const MAX_SQLITE_BTREE_DEPTH: usize = 64;
 
 #[derive(Debug, Clone)]
 pub struct MigrateOptions {
@@ -45,12 +48,14 @@ struct SqliteReader {
     page_size: usize,
     usable_size: usize,
     text_encoding: u32,
+    max_payload_bytes: usize,
     wal_pages: HashMap<u32, Vec<u8>>,
 }
 
 impl SqliteReader {
     fn open(path: &Path) -> Result<Self> {
         let mut file = File::open(path)?;
+        let db_file_len = file.metadata()?.len();
         let mut hdr = [0u8; 100];
         file.read_exact(&mut hdr).map_err(|e| {
             Error::InvalidData(format!("Cannot read SQLite header from '{}': {}", path.display(), e))
@@ -76,13 +81,24 @@ impl SqliteReader {
         }
         let text_encoding = u32::from_be_bytes([hdr[56], hdr[57], hdr[58], hdr[59]]);
 
-        let wal_pages = Self::load_sqlite_wal(path, page_size).unwrap_or_default();
+        // Only replay companion -wal when header format read/write versions indicate WAL mode (2/2).
+        let is_wal_mode = hdr[18] == 2 && hdr[19] == 2;
+        let (wal_pages, wal_file_len) = if is_wal_mode {
+            Self::load_sqlite_wal(path, page_size)?
+        } else {
+            (HashMap::new(), 0u64)
+        };
+        let max_payload_bytes = db_file_len
+            .saturating_add(wal_file_len)
+            .max(page_size as u64)
+            .min(usize::MAX as u64) as usize;
 
         Ok(SqliteReader {
             file,
             page_size,
             usable_size,
             text_encoding,
+            max_payload_bytes,
             wal_pages,
         })
     }
@@ -107,52 +123,83 @@ impl SqliteReader {
         (s0, s1)
     }
 
-    /// Reads committed, checksum-verified frames from a companion `<file>-wal` if SQLite was left in WAL mode.
-    fn load_sqlite_wal(db_path: &Path, expected_page_size: usize) -> Option<HashMap<u32, Vec<u8>>> {
+    /// Streams committed, checksum-verified frames from a companion `<file>-wal` when SQLite is in WAL mode.
+    fn load_sqlite_wal(
+        db_path: &Path,
+        expected_page_size: usize,
+    ) -> Result<(HashMap<u32, Vec<u8>>, u64)> {
         let mut wal_os = db_path.as_os_str().to_os_string();
         wal_os.push("-wal");
-        let mut f = File::open(Path::new(&wal_os)).ok()?;
-        let mut raw = Vec::new();
-        f.read_to_end(&mut raw).ok()?;
-        if raw.len() < 32 {
-            return None;
+        let f = match File::open(Path::new(&wal_os)) {
+            Ok(f) => f,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok((HashMap::new(), 0)),
+            Err(e) => return Err(e.into()),
+        };
+        let wal_len = f.metadata()?.len();
+        if wal_len == 0 {
+            return Ok((HashMap::new(), 0));
         }
-        let magic = u32::from_be_bytes(raw[0..4].try_into().ok()?);
+        if wal_len < 32 {
+            return Err(Error::Corruption("Truncated SQLite WAL header".into()));
+        }
+        let mut reader = BufReader::new(f);
+        let mut hdr = [0u8; 32];
+        reader.read_exact(&mut hdr)?;
+        let magic = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
         let big_endian = match magic {
             0x377f_0682 => false,
             0x377f_0683 => true,
-            _ => return None,
+            _ => {
+                return Err(Error::Corruption(format!(
+                    "Invalid SQLite WAL magic: 0x{:08x}",
+                    magic
+                )));
+            }
         };
-        let wal_ps = u32::from_be_bytes(raw[8..12].try_into().ok()?) as usize;
+        let wal_ps = u32::from_be_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]) as usize;
         if wal_ps != expected_page_size {
-            return None;
+            return Err(Error::Corruption(format!(
+                "SQLite WAL page size {} does not match database page size {}",
+                wal_ps, expected_page_size
+            )));
         }
-        let salt1 = u32::from_be_bytes(raw[16..20].try_into().ok()?);
-        let salt2 = u32::from_be_bytes(raw[20..24].try_into().ok()?);
-        let hdr_c0 = u32::from_be_bytes(raw[24..28].try_into().ok()?);
-        let hdr_c1 = u32::from_be_bytes(raw[28..32].try_into().ok()?);
-        let calc_hdr = Self::sqlite_wal_checksum(&raw[0..24], (0, 0), big_endian);
+        let salt1 = u32::from_be_bytes([hdr[16], hdr[17], hdr[18], hdr[19]]);
+        let salt2 = u32::from_be_bytes([hdr[20], hdr[21], hdr[22], hdr[23]]);
+        let hdr_c0 = u32::from_be_bytes([hdr[24], hdr[25], hdr[26], hdr[27]]);
+        let hdr_c1 = u32::from_be_bytes([hdr[28], hdr[29], hdr[30], hdr[31]]);
+        let calc_hdr = Self::sqlite_wal_checksum(&hdr[0..24], (0, 0), big_endian);
         if calc_hdr != (hdr_c0, hdr_c1) {
-            return None;
+            return Err(Error::Corruption("SQLite WAL header checksum mismatch".into()));
         }
 
         let frame_size = 24 + wal_ps;
+        let mut frame_buf = vec![0u8; frame_size];
         let mut committed = HashMap::new();
         let mut pending: Vec<(u32, Vec<u8>)> = Vec::new();
         let mut running_csum = calc_hdr;
-        let mut pos = 32usize;
-        while pos + frame_size <= raw.len() {
-            let pgno = u32::from_be_bytes(raw[pos..pos + 4].try_into().ok()?);
-            let commit_pages = u32::from_be_bytes(raw[pos + 4..pos + 8].try_into().ok()?);
-            let f_salt1 = u32::from_be_bytes(raw[pos + 8..pos + 12].try_into().ok()?);
-            let f_salt2 = u32::from_be_bytes(raw[pos + 12..pos + 16].try_into().ok()?);
-            let f_c0 = u32::from_be_bytes(raw[pos + 16..pos + 20].try_into().ok()?);
-            let f_c1 = u32::from_be_bytes(raw[pos + 20..pos + 24].try_into().ok()?);
+
+        loop {
+            match reader.read_exact(&mut frame_buf) {
+                Ok(()) => {}
+                Err(e) if e.kind() == ErrorKind::UnexpectedEof => break,
+                Err(e) => return Err(e.into()),
+            }
+            let pgno = u32::from_be_bytes([frame_buf[0], frame_buf[1], frame_buf[2], frame_buf[3]]);
+            let commit_pages =
+                u32::from_be_bytes([frame_buf[4], frame_buf[5], frame_buf[6], frame_buf[7]]);
+            let f_salt1 =
+                u32::from_be_bytes([frame_buf[8], frame_buf[9], frame_buf[10], frame_buf[11]]);
+            let f_salt2 =
+                u32::from_be_bytes([frame_buf[12], frame_buf[13], frame_buf[14], frame_buf[15]]);
+            let f_c0 =
+                u32::from_be_bytes([frame_buf[16], frame_buf[17], frame_buf[18], frame_buf[19]]);
+            let f_c1 =
+                u32::from_be_bytes([frame_buf[20], frame_buf[21], frame_buf[22], frame_buf[23]]);
             if f_salt1 != salt1 || f_salt2 != salt2 || pgno == 0 {
                 break;
             }
-            let page_slice = &raw[pos + 24..pos + frame_size];
-            let step1 = Self::sqlite_wal_checksum(&raw[pos..pos + 8], running_csum, big_endian);
+            let page_slice = &frame_buf[24..frame_size];
+            let step1 = Self::sqlite_wal_checksum(&frame_buf[0..8], running_csum, big_endian);
             let step2 = Self::sqlite_wal_checksum(page_slice, step1, big_endian);
             if step2 != (f_c0, f_c1) {
                 break;
@@ -164,9 +211,8 @@ impl SqliteReader {
                     committed.insert(p, data);
                 }
             }
-            pos += frame_size;
         }
-        Some(committed)
+        Ok((committed, wal_len))
     }
 
     fn read_page(&mut self, pgno: u32) -> Result<Vec<u8>> {
@@ -176,21 +222,30 @@ impl SqliteReader {
         if let Some(p) = self.wal_pages.get(&pgno) {
             return Ok(p.clone());
         }
-        let offset = ((pgno as u64) - 1) * (self.page_size as u64);
+        let offset = ((pgno as u64) - 1)
+            .checked_mul(self.page_size as u64)
+            .ok_or_else(|| Error::Corruption("SQLite page offset overflow".into()))?;
         self.file.seek(SeekFrom::Start(offset))?;
         let mut buf = vec![0u8; self.page_size];
         self.file.read_exact(&mut buf)?;
         Ok(buf)
     }
 
-    fn read_cell_payload(
+    fn read_cell_payload<'a>(
         &mut self,
-        page: &[u8],
+        page: &'a [u8],
         pos: usize,
-        payload_len: usize,
+        payload_len_u64: u64,
         max_local: usize,
         min_local: usize,
-    ) -> Result<Vec<u8>> {
+    ) -> Result<Cow<'a, [u8]>> {
+        let payload_len = usize::try_from(payload_len_u64)
+            .map_err(|_| Error::Corruption("SQLite cell payload length overflow".into()))?;
+        if payload_len > self.max_payload_bytes {
+            return Err(Error::Corruption(
+                "SQLite cell payload length exceeds database size".into(),
+            ));
+        }
         let u = self.usable_size;
         if pos > page.len() {
             return Err(Error::Corruption("SQLite cell offset exceeds page".into()));
@@ -202,7 +257,7 @@ impl SqliteReader {
             if end > page.len() {
                 return Err(Error::Corruption("SQLite cell exceeds page".into()));
             }
-            Ok(page[pos..end].to_vec())
+            Ok(Cow::Borrowed(&page[pos..end]))
         } else {
             let k = min_local + ((payload_len.saturating_sub(min_local)) % (u - 4));
             let local_len = if k <= max_local { k } else { min_local };
@@ -220,10 +275,9 @@ impl SqliteReader {
                     .try_into()
                     .unwrap(),
             );
-            let mut ov_guard = 0usize;
+            let mut visited_ov = HashSet::new();
             while buf.len() < payload_len && ov_pg != 0 {
-                ov_guard += 1;
-                if ov_guard > 1_000_000 {
+                if !visited_ov.insert(ov_pg) {
                     return Err(Error::Corruption(
                         "SQLite overflow chain loop detected".into(),
                     ));
@@ -239,32 +293,52 @@ impl SqliteReader {
                     "Truncated SQLite overflow payload chain".into(),
                 ));
             }
-            Ok(buf)
+            Ok(Cow::Owned(buf))
         }
     }
 
     fn read_table_btree(&mut self, root_page: u32) -> Result<Vec<(i64, Vec<Value>)>> {
         let mut rows = Vec::new();
-        let mut visited = HashSet::new();
-        self.walk_table_page(root_page, &mut rows, &mut visited)?;
+        self.stream_table_btree(root_page, |rowid, vals| {
+            rows.push((rowid, vals));
+            Ok(())
+        })?;
         Ok(rows)
     }
 
-    /// Reads all records from a SQLite index B-tree (used for `WITHOUT ROWID` tables),
+    fn stream_table_btree<F>(&mut self, root_page: u32, mut cb: F) -> Result<()>
+    where
+        F: FnMut(i64, Vec<Value>) -> Result<()>,
+    {
+        let mut visited = HashSet::new();
+        self.walk_table_page_stream(root_page, 0, &mut visited, &mut cb)
+    }
+
+    /// Streams all records from a SQLite index B-tree (used for `WITHOUT ROWID` tables),
     /// performing an in-order traversal over interior (`0x02`) and leaf (`0x0A`) pages.
-    fn read_index_btree(&mut self, root_page: u32) -> Result<Vec<Vec<Value>>> {
-        let mut rows = Vec::new();
+    fn stream_index_btree<F>(&mut self, root_page: u32, mut cb: F) -> Result<()>
+    where
+        F: FnMut(Vec<Value>) -> Result<()>,
+    {
         let mut visited = HashSet::new();
-        self.walk_index_page(root_page, &mut rows, &mut visited)?;
-        Ok(rows)
+        self.walk_index_page_stream(root_page, 0, &mut visited, &mut cb)
     }
 
-    fn walk_index_page(
+    fn walk_index_page_stream<F>(
         &mut self,
         pgno: u32,
-        out: &mut Vec<Vec<Value>>,
+        depth: usize,
         visited: &mut HashSet<u32>,
-    ) -> Result<()> {
+        cb: &mut F,
+    ) -> Result<()>
+    where
+        F: FnMut(Vec<Value>) -> Result<()>,
+    {
+        if depth > MAX_SQLITE_BTREE_DEPTH {
+            return Err(Error::Corruption(
+                "SQLite index B-tree exceeds maximum depth".into(),
+            ));
+        }
         if !visited.insert(pgno) {
             return Err(Error::Corruption(format!(
                 "Cycle detected in SQLite index B-tree at page {}",
@@ -284,7 +358,7 @@ impl SqliteReader {
 
         match page_type {
             0x02 => {
-                // Interior index B-tree page: each cell holds a left_child pointer AND a full key/row record!
+                // Interior index B-tree page: each cell holds a left_child pointer AND a full key/row record.
                 if hdr_off + 12 > page.len() {
                     return Err(Error::Corruption(
                         "Truncated interior index B-tree header".into(),
@@ -313,15 +387,15 @@ impl SqliteReader {
                     let payload = self.read_cell_payload(
                         &page,
                         pos,
-                        payload_len_u64 as usize,
+                        payload_len_u64,
                         max_local,
                         min_local,
                     )?;
                     let values = decode_sqlite_record(&payload, self.text_encoding)?;
-                    self.walk_index_page(left_child, out, visited)?;
-                    out.push(values);
+                    self.walk_index_page_stream(left_child, depth + 1, visited, cb)?;
+                    cb(values)?;
                 }
-                self.walk_index_page(right_most, out, visited)?;
+                self.walk_index_page_stream(right_most, depth + 1, visited, cb)?;
             }
             0x0A => {
                 // Leaf index B-tree page: each cell holds varint(payload_len) + payload (no rowid varint).
@@ -339,12 +413,12 @@ impl SqliteReader {
                     let payload = self.read_cell_payload(
                         &page,
                         pos,
-                        payload_len_u64 as usize,
+                        payload_len_u64,
                         max_local,
                         min_local,
                     )?;
                     let values = decode_sqlite_record(&payload, self.text_encoding)?;
-                    out.push(values);
+                    cb(values)?;
                 }
             }
             other => {
@@ -357,12 +431,21 @@ impl SqliteReader {
         Ok(())
     }
 
-    fn walk_table_page(
+    fn walk_table_page_stream<F>(
         &mut self,
         pgno: u32,
-        out: &mut Vec<(i64, Vec<Value>)>,
+        depth: usize,
         visited: &mut HashSet<u32>,
-    ) -> Result<()> {
+        cb: &mut F,
+    ) -> Result<()>
+    where
+        F: FnMut(i64, Vec<Value>) -> Result<()>,
+    {
+        if depth > MAX_SQLITE_BTREE_DEPTH {
+            return Err(Error::Corruption(
+                "SQLite table B-tree exceeds maximum depth".into(),
+            ));
+        }
         if !visited.insert(pgno) {
             return Err(Error::Corruption(format!(
                 "Cycle detected in SQLite B-tree at page {}",
@@ -387,9 +470,20 @@ impl SqliteReader {
                     page[hdr_off + 8..hdr_off + 12].try_into().unwrap(),
                 );
                 let ptr_start = hdr_off + 12;
+                let max_cells = (page.len().saturating_sub(ptr_start)) / 2;
+                if cell_count > max_cells {
+                    return Err(Error::Corruption(
+                        "Invalid SQLite interior cell pointer array".into(),
+                    ));
+                }
                 let mut child_pages = Vec::with_capacity(cell_count + 1);
                 for i in 0..cell_count {
                     let p_off = ptr_start + i * 2;
+                    if p_off + 2 > page.len() {
+                        return Err(Error::Corruption(
+                            "Invalid SQLite interior cell pointer array".into(),
+                        ));
+                    }
                     let cell_off = u16::from_be_bytes([page[p_off], page[p_off + 1]]) as usize;
                     if cell_off + 4 > page.len() {
                         return Err(Error::Corruption("Invalid SQLite interior cell offset".into()));
@@ -401,7 +495,7 @@ impl SqliteReader {
                 }
                 child_pages.push(right_most);
                 for child in child_pages {
-                    self.walk_table_page(child, out, visited)?;
+                    self.walk_table_page_stream(child, depth + 1, visited, cb)?;
                 }
             }
             0x0D => {
@@ -421,16 +515,15 @@ impl SqliteReader {
                     pos += n1;
                     let (rowid_u64, n2) = read_sqlite_varint(&page, pos)?;
                     pos += n2;
-                    let payload_len = payload_len_u64 as usize;
                     let rowid = rowid_u64 as i64;
                     let payload =
-                        self.read_cell_payload(&page, pos, payload_len, max_local, min_local)?;
+                        self.read_cell_payload(&page, pos, payload_len_u64, max_local, min_local)?;
                     let values = decode_sqlite_record(&payload, self.text_encoding)?;
-                    out.push((rowid, values));
+                    cb(rowid, values)?;
                 }
             }
             0x02 | 0x0A => {
-                // Index B-tree page (handled via read_index_btree for WITHOUT ROWID tables)
+                // Index B-tree page (handled via stream_index_btree for WITHOUT ROWID tables)
             }
             other => {
                 return Err(Error::InvalidData(format!(
@@ -468,8 +561,9 @@ fn decode_sqlite_record(payload: &[u8], text_encoding: u32) -> Result<Vec<Value>
         return Ok(Vec::new());
     }
     let (hdr_len_u64, mut hpos) = read_sqlite_varint(payload, 0)?;
-    let hdr_len = hdr_len_u64 as usize;
-    if hdr_len > payload.len() {
+    let hdr_len = usize::try_from(hdr_len_u64)
+        .map_err(|_| Error::Corruption("SQLite record header length overflow".into()))?;
+    if hdr_len < hpos || hdr_len > payload.len() {
         return Err(Error::Corruption("SQLite record header exceeds payload".into()));
     }
     let mut serial_types = Vec::new();
@@ -477,6 +571,11 @@ fn decode_sqlite_record(payload: &[u8], text_encoding: u32) -> Result<Vec<Value>
         let (st, n) = read_sqlite_varint(payload, hpos)?;
         hpos += n;
         serial_types.push(st);
+    }
+    if hpos != hdr_len {
+        return Err(Error::Corruption(
+            "SQLite record header serial type extends past header".into(),
+        ));
     }
 
     let mut dpos = hdr_len;
@@ -543,13 +642,15 @@ fn decode_sqlite_record(payload: &[u8], text_encoding: u32) -> Result<Vec<Value>
             9 => vals.push(Value::Integer(1)),
             10 | 11 => vals.push(Value::Null),
             n if n >= 12 && n % 2 == 0 => {
-                let len = ((n - 12) / 2) as usize;
+                let len = usize::try_from((n - 12) / 2)
+                    .map_err(|_| Error::Corruption("SQLite blob length overflow".into()))?;
                 ensure_len(payload, dpos, len)?;
                 vals.push(Value::Blob(payload[dpos..dpos + len].to_vec()));
                 dpos += len;
             }
             n if n >= 13 && n % 2 == 1 => {
-                let len = ((n - 13) / 2) as usize;
+                let len = usize::try_from((n - 13) / 2)
+                    .map_err(|_| Error::Corruption("SQLite text length overflow".into()))?;
                 ensure_len(payload, dpos, len)?;
                 let bytes = &payload[dpos..dpos + len];
                 let s = decode_sqlite_text(bytes, text_encoding)?;
@@ -615,14 +716,16 @@ struct ParsedSqliteIndex {
 }
 
 fn normalize_sqlite_ident_quotes(sql: &str) -> String {
-    // Convert SQLite [bracketed] identifiers outside string literals into "double-quoted" ones.
-    let bytes = sql.as_bytes();
-    let mut out = String::with_capacity(sql.len());
+    // Strip comments first so comment text containing `[` or `` ` `` cannot affect quote matching,
+    // then convert SQLite [bracketed] and `backtick` identifiers outside string literals into "double-quoted" ones.
+    let clean = strip_sql_comments(sql);
+    let bytes = clean.as_bytes();
+    let mut out = String::with_capacity(clean.len());
     let mut i = 0usize;
     let mut in_single = false;
     let mut in_double = false;
     while i < bytes.len() {
-        let ch = sql[i..].chars().next().unwrap();
+        let ch = clean[i..].chars().next().unwrap();
         if in_single {
             out.push(ch);
             if ch == '\'' {
@@ -657,7 +760,7 @@ fn normalize_sqlite_ident_quotes(sql: &str) -> String {
             out.push('"');
             i += 1;
             while i < bytes.len() && bytes[i] != b']' {
-                let c2 = sql[i..].chars().next().unwrap();
+                let c2 = clean[i..].chars().next().unwrap();
                 if c2 == '"' {
                     out.push_str("\"\"");
                 } else {
@@ -669,12 +772,314 @@ fn normalize_sqlite_ident_quotes(sql: &str) -> String {
                 i += 1;
             }
             out.push('"');
+        } else if ch == '`' {
+            out.push('"');
+            i += 1;
+            while i < bytes.len() {
+                let c2 = clean[i..].chars().next().unwrap();
+                if c2 == '`' {
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'`' {
+                        out.push('`');
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                } else if c2 == '"' {
+                    out.push_str("\"\"");
+                } else {
+                    out.push(c2);
+                }
+                i += c2.len_utf8();
+            }
+            out.push('"');
         } else {
             out.push(ch);
             i += ch.len_utf8();
         }
     }
     out
+}
+
+/// Replaces single-quoted string literals and parenthesized expressions with spaces so
+/// keyword scans on column constraints cannot match tokens inside `CHECK (...)` or `DEFAULT '...'`.
+fn strip_parens_and_strings(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0usize;
+    let mut depth = 0i32;
+    let mut in_single = false;
+    let mut in_double = false;
+    while i < bytes.len() {
+        let ch = s[i..].chars().next().unwrap();
+        if in_single {
+            if ch == '\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+            out.push(' ');
+            i += ch.len_utf8();
+        } else if in_double {
+            if depth == 0 {
+                out.push(ch);
+            } else {
+                out.push(' ');
+            }
+            if ch == '"' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+                    if depth == 0 {
+                        out.push('"');
+                    }
+                    i += 2;
+                    continue;
+                }
+                in_double = false;
+            }
+            i += ch.len_utf8();
+        } else if ch == '\'' {
+            in_single = true;
+            out.push(' ');
+            i += 1;
+        } else if ch == '"' {
+            in_double = true;
+            if depth == 0 {
+                out.push(ch);
+            } else {
+                out.push(' ');
+            }
+            i += 1;
+        } else if ch == '(' {
+            depth += 1;
+            out.push(' ');
+            i += 1;
+        } else if ch == ')' {
+            depth = (depth - 1).max(0);
+            out.push(' ');
+            i += 1;
+        } else {
+            if depth == 0 {
+                out.push(ch);
+            } else {
+                out.push(' ');
+            }
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+/// Collapses ASCII whitespace runs to single spaces and converts ASCII letters to uppercase.
+fn collapse_ws_upper(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut last_ws = true;
+    for ch in s.chars() {
+        if ch.is_ascii_whitespace() {
+            if !last_ws {
+                out.push(' ');
+                last_ws = true;
+            }
+        } else {
+            out.push(ch.to_ascii_uppercase());
+            last_ws = false;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+/// Returns true if `haystack_collapsed_upper` contains the space-separated word sequence `needle`
+/// on word boundaries.
+fn contains_kw_seq(haystack_collapsed_upper: &str, needle: &str) -> bool {
+    let h_words: Vec<&str> = haystack_collapsed_upper.split_whitespace().collect();
+    let n_words: Vec<&str> = needle.split_whitespace().collect();
+    if n_words.is_empty() || h_words.len() < n_words.len() {
+        return false;
+    }
+    h_words.windows(n_words.len()).any(|w| w == n_words.as_slice())
+}
+
+/// Returns true if `s` begins with the given whitespace-separated SQL keyword sequence.
+fn starts_with_kw_seq(s: &str, kws: &[&str]) -> bool {
+    let mut rest = s.trim_start();
+    for (idx, kw) in kws.iter().enumerate() {
+        let end = rest
+            .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .unwrap_or(rest.len());
+        if end == 0 || !rest[..end].eq_ignore_ascii_case(kw) {
+            return false;
+        }
+        rest = &rest[end..];
+        if idx + 1 < kws.len() {
+            let trimmed = rest.trim_start();
+            if trimmed.len() == rest.len() {
+                return false;
+            }
+            rest = trimmed;
+        }
+    }
+    true
+}
+
+/// Strips a leading `CONSTRAINT <ident>` prefix (handling multiline whitespace and quoted names).
+fn strip_leading_constraint(s: &str) -> (Option<String>, &str) {
+    let trimmed = s.trim_start();
+    if !starts_with_kw_seq(trimmed, &["CONSTRAINT"]) {
+        return (None, trimmed);
+    }
+    let after_kw = trimmed["CONSTRAINT".len()..].trim_start();
+    let (cname, rest) = split_first_ident(after_kw);
+    if cname.is_empty() {
+        (None, trimmed)
+    } else {
+        (Some(cname), rest.trim_start())
+    }
+}
+
+/// Finds a keyword in `s` outside single/double quotes and parentheses, returning its byte offset.
+fn find_top_level_kw(s: &str, kw: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let kw_len = kw.len();
+    let mut i = 0usize;
+    let mut depth = 0i32;
+    let mut in_single = false;
+    let mut in_double = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+            i += 1;
+        } else if in_double {
+            if b == b'"' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+                    i += 2;
+                    continue;
+                }
+                in_double = false;
+            }
+            i += 1;
+        } else if b == b'\'' {
+            in_single = true;
+            i += 1;
+        } else if b == b'"' {
+            in_double = true;
+            i += 1;
+        } else if b == b'(' {
+            depth += 1;
+            i += 1;
+        } else if b == b')' {
+            depth = (depth - 1).max(0);
+            i += 1;
+        } else if depth == 0
+            && i + kw_len <= bytes.len()
+            && s.is_char_boundary(i)
+            && s.is_char_boundary(i + kw_len)
+            && s[i..i + kw_len].eq_ignore_ascii_case(kw)
+        {
+            let before_ok = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+            let after_ok = i + kw_len == bytes.len()
+                || !(bytes[i + kw_len].is_ascii_alphanumeric() || bytes[i + kw_len] == b'_');
+            if before_ok && after_ok {
+                return Some(i);
+            }
+            i += 1;
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+/// Parses a literal column `DEFAULT` value from a column constraint remainder.
+fn parse_lenient_default_value(remainder: &str, col_type: ColumnType) -> Option<Value> {
+    let def_pos = find_top_level_kw(remainder, "DEFAULT")?;
+    let mut after = remainder[def_pos + "DEFAULT".len()..].trim_start();
+    if after.starts_with('(') {
+        let close = find_matching_paren(after, 0)?;
+        after = after[1..close].trim();
+    }
+    if after.is_empty() {
+        return None;
+    }
+    // Single-quoted string literal
+    if after.starts_with('\'') {
+        let bytes = after.as_bytes();
+        let mut i = 1usize;
+        let mut s = String::new();
+        while i < bytes.len() {
+            if bytes[i] == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    s.push('\'');
+                    i += 2;
+                    continue;
+                }
+                return Some(coerce_sqlite_value(Value::Text(s), col_type));
+            }
+            let ch = after[i..].chars().next()?;
+            s.push(ch);
+            i += ch.len_utf8();
+        }
+        return None;
+    }
+    // Blob hex literal: X'...' or x'...'
+    if (after.starts_with("X'") || after.starts_with("x'")) && after.len() >= 3 {
+        let end = after[2..].find('\'')?;
+        let hex = &after[2..2 + end];
+        if hex.len() % 2 == 0 {
+            let mut out = Vec::with_capacity(hex.len() / 2);
+            let mut ok = true;
+            for pair in hex.as_bytes().chunks_exact(2) {
+                if let Ok(s) = std::str::from_utf8(pair) {
+                    if let Ok(b) = u8::from_str_radix(s, 16) {
+                        out.push(b);
+                        continue;
+                    }
+                }
+                ok = false;
+                break;
+            }
+            if ok {
+                return Some(coerce_sqlite_value(Value::Blob(out), col_type));
+            }
+        }
+        return None;
+    }
+    // Signed or unsigned numeric literal, NULL, TRUE, FALSE
+    let (tok, rest) = split_first_word(after);
+    if tok.eq_ignore_ascii_case("NULL") {
+        return Some(Value::Null);
+    }
+    if tok.eq_ignore_ascii_case("TRUE") {
+        return Some(coerce_sqlite_value(Value::Integer(1), col_type));
+    }
+    if tok.eq_ignore_ascii_case("FALSE") {
+        return Some(coerce_sqlite_value(Value::Integer(0), col_type));
+    }
+    let num_str: Cow<'_, str> = if tok == "-" || tok == "+" {
+        let (n2, _) = split_first_word(rest);
+        Cow::Owned(format!("{}{}", tok, n2))
+    } else {
+        Cow::Borrowed(tok)
+    };
+    if let Ok(i) = num_str.parse::<i64>() {
+        return Some(coerce_sqlite_value(Value::Integer(i), col_type));
+    }
+    if let Ok(f) = num_str.parse::<f64>() {
+        if f.is_finite() {
+            return Some(coerce_sqlite_value(Value::Real(f), col_type));
+        }
+    }
+    None
 }
 
 /// Maps SQLite type affinity rules (Section 3.1 of SQLite docs) to SquishDB ColumnType.
@@ -837,33 +1242,16 @@ fn find_sqlite_rowid_alias_col(sql: &str) -> Option<String> {
     let mut alias_candidate: Option<String> = None;
 
     for item in items {
-        let trimmed = item.trim();
-        let up = trimmed.to_ascii_uppercase();
-        let rest = if up.starts_with("CONSTRAINT ") {
-            let after = trimmed[11..].trim();
-            let split_at = after
-                .find(|c: char| c.is_ascii_whitespace())
-                .unwrap_or(after.len());
-            after[split_at..].trim()
-        } else {
-            trimmed
-        };
-        let rest_up = rest.to_ascii_uppercase();
+        let (_, rest) = strip_leading_constraint(&item);
 
-        if rest_up.starts_with("PRIMARY KEY") {
+        if starts_with_kw_seq(rest, &["PRIMARY", "KEY"]) {
             if let Some(p0) = rest.find('(') {
                 if let Some(p1) = find_matching_paren(rest, p0) {
                     let pk_items = split_top_level_commas(&rest[p0 + 1..p1]);
                     if pk_items.len() == 1 {
-                        let pk_up = pk_items[0].to_ascii_uppercase();
-                        let pk_words: Vec<&str> = pk_up.split_whitespace().collect();
-                        let has_desc = pk_words.iter().any(|&w| w == "DESC");
-                        let col = unquote_ident(
-                            pk_items[0]
-                                .split_whitespace()
-                                .next()
-                                .unwrap_or(pk_items[0].as_str()),
-                        );
+                        let (col, col_rem) = split_first_ident(&pk_items[0]);
+                        let rem_up = collapse_ws_upper(col_rem);
+                        let has_desc = contains_kw_seq(&rem_up, "DESC");
                         if !has_desc
                             && exact_integer_cols
                                 .iter()
@@ -876,9 +1264,9 @@ fn find_sqlite_rowid_alias_col(sql: &str) -> Option<String> {
             }
             continue;
         }
-        if rest_up.starts_with("UNIQUE")
-            || rest_up.starts_with("CHECK")
-            || rest_up.starts_with("FOREIGN KEY")
+        if starts_with_kw_seq(rest, &["UNIQUE"])
+            || starts_with_kw_seq(rest, &["CHECK"])
+            || starts_with_kw_seq(rest, &["FOREIGN", "KEY"])
         {
             continue;
         }
@@ -927,9 +1315,9 @@ fn find_sqlite_rowid_alias_col(sql: &str) -> Option<String> {
             exact_integer_cols.push(col_name.clone());
         }
 
-        let rem_up = remainder.to_ascii_uppercase();
-        if let Some(pk_pos) = rem_up.find("PRIMARY KEY") {
-            let after_pk = rem_up[pk_pos + "PRIMARY KEY".len()..].trim();
+        let flags_up = collapse_ws_upper(&strip_parens_and_strings(remainder));
+        if let Some(pk_pos) = flags_up.find("PRIMARY KEY") {
+            let after_pk = flags_up[pk_pos + "PRIMARY KEY".len()..].trim();
             let first_after = after_pk.split_whitespace().next().unwrap_or("");
             let is_desc = first_after == "DESC";
             if is_exact_integer && !is_desc {
@@ -972,6 +1360,8 @@ fn strip_sql_comments(sql: &str) -> String {
     let mut i = 0usize;
     let mut in_single = false;
     let mut in_double = false;
+    let mut in_backtick = false;
+    let mut in_bracket = false;
     while i < bytes.len() {
         let ch = sql[i..].chars().next().unwrap();
         if in_single {
@@ -996,6 +1386,23 @@ fn strip_sql_comments(sql: &str) -> String {
                 in_double = false;
             }
             i += ch.len_utf8();
+        } else if in_backtick {
+            out.push(ch);
+            if ch == '`' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'`' {
+                    out.push('`');
+                    i += 2;
+                    continue;
+                }
+                in_backtick = false;
+            }
+            i += ch.len_utf8();
+        } else if in_bracket {
+            out.push(ch);
+            if ch == ']' {
+                in_bracket = false;
+            }
+            i += ch.len_utf8();
         } else if ch == '-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
             i += 2;
             while i < bytes.len() && bytes[i] != b'\n' {
@@ -1018,6 +1425,10 @@ fn strip_sql_comments(sql: &str) -> String {
                 in_single = true;
             } else if ch == '"' {
                 in_double = true;
+            } else if ch == '`' {
+                in_backtick = true;
+            } else if ch == '[' {
+                in_bracket = true;
             }
             out.push(ch);
             i += ch.len_utf8();
@@ -1026,7 +1437,7 @@ fn strip_sql_comments(sql: &str) -> String {
     out
 }
 
-/// Finds the top-level column-list `(...)` span in a comment-stripped CREATE TABLE statement,
+/// Finds the top-level column-list `(...)` span in a comment-stripped CREATE TABLE/INDEX statement,
 /// ignoring any parentheses inside quoted table names or string literals.
 fn find_create_table_body_parens(sql: &str) -> Option<(usize, usize)> {
     let bytes = sql.as_bytes();
@@ -1099,20 +1510,9 @@ fn extract_sqlite_pk_columns(sql: &str) -> Vec<String> {
     };
 
     for item in split_top_level_commas(body) {
-        let trimmed = item.trim();
-        let up = trimmed.to_ascii_uppercase();
-        let rest = if up.starts_with("CONSTRAINT ") {
-            let after = trimmed[11..].trim();
-            let split_at = after
-                .find(|c: char| c.is_ascii_whitespace())
-                .unwrap_or(after.len());
-            after[split_at..].trim()
-        } else {
-            trimmed
-        };
-        let rest_up = rest.to_ascii_uppercase();
+        let (_, rest) = strip_leading_constraint(&item);
 
-        if rest_up.starts_with("PRIMARY KEY") {
+        if starts_with_kw_seq(rest, &["PRIMARY", "KEY"]) {
             if let Some(p0) = rest.find('(') {
                 if let Some(p1) = find_matching_paren(rest, p0) {
                     for part in split_top_level_commas(&rest[p0 + 1..p1]) {
@@ -1125,14 +1525,15 @@ fn extract_sqlite_pk_columns(sql: &str) -> Vec<String> {
             }
             continue;
         }
-        if rest_up.starts_with("UNIQUE")
-            || rest_up.starts_with("CHECK")
-            || rest_up.starts_with("FOREIGN KEY")
+        if starts_with_kw_seq(rest, &["UNIQUE"])
+            || starts_with_kw_seq(rest, &["CHECK"])
+            || starts_with_kw_seq(rest, &["FOREIGN", "KEY"])
         {
             continue;
         }
         let (col_name, after_name) = split_first_ident(rest);
-        if !col_name.is_empty() && after_name.to_ascii_uppercase().contains("PRIMARY KEY") {
+        let flags_up = collapse_ws_upper(&strip_parens_and_strings(after_name));
+        if !col_name.is_empty() && contains_kw_seq(&flags_up, "PRIMARY KEY") {
             push_unique(col_name);
         }
     }
@@ -1187,34 +1588,15 @@ fn parse_sqlite_create_table(table_name: &str, root_page: u32, raw_sql: &str) ->
     let mut foreign_keys: Vec<ForeignKeyDef> = Vec::new();
 
     for item in items {
-        let trimmed = item.trim();
-        let up = trimmed.to_ascii_uppercase();
+        let (cname, rest) = strip_leading_constraint(&item);
 
-        // Strip optional CONSTRAINT <name>
-        let (cname, rest) = if up.starts_with("CONSTRAINT ") {
-            let after = trimmed[11..].trim();
-            let split_at = after
-                .find(|c: char| c.is_ascii_whitespace())
-                .unwrap_or(after.len());
-            (
-                Some(unquote_ident(&after[..split_at])),
-                after[split_at..].trim(),
-            )
-        } else {
-            (None, trimmed)
-        };
-        let rest_up = rest.to_ascii_uppercase();
-
-        if rest_up.starts_with("PRIMARY KEY") {
+        if starts_with_kw_seq(rest, &["PRIMARY", "KEY"]) {
             if let Some(p0) = rest.find('(') {
                 if let Some(p1) = find_matching_paren(rest, p0) {
                     let pk_cols: Vec<String> = split_top_level_commas(&rest[p0 + 1..p1])
                         .into_iter()
-                        .map(|c| {
-                            unquote_ident(
-                                c.split_whitespace().next().unwrap_or(c.as_str()),
-                            )
-                        })
+                        .map(|c| split_first_ident(&c).0)
+                        .filter(|c| !c.is_empty())
                         .collect();
                     if pk_cols.len() == 1 {
                         if let Some(col) = columns
@@ -1228,12 +1610,13 @@ fn parse_sqlite_create_table(table_name: &str, root_page: u32, raw_sql: &str) ->
             }
             continue;
         }
-        if rest_up.starts_with("UNIQUE") {
+        if starts_with_kw_seq(rest, &["UNIQUE"]) {
             if let Some(p0) = rest.find('(') {
                 if let Some(p1) = find_matching_paren(rest, p0) {
                     let ucols: Vec<String> = split_top_level_commas(&rest[p0 + 1..p1])
                         .into_iter()
-                        .map(|c| unquote_ident(c.split_whitespace().next().unwrap_or(c.as_str())))
+                        .map(|c| split_first_ident(&c).0)
+                        .filter(|c| !c.is_empty())
                         .collect();
                     if ucols.len() == 1 {
                         if let Some(col) = columns
@@ -1247,7 +1630,7 @@ fn parse_sqlite_create_table(table_name: &str, root_page: u32, raw_sql: &str) ->
             }
             continue;
         }
-        if rest_up.starts_with("CHECK") {
+        if starts_with_kw_seq(rest, &["CHECK"]) {
             if let Some(p0) = rest.find('(') {
                 if let Some(p1) = find_matching_paren(rest, p0) {
                     let expr_sql = rest[p0 + 1..p1].trim().to_string();
@@ -1261,7 +1644,7 @@ fn parse_sqlite_create_table(table_name: &str, root_page: u32, raw_sql: &str) ->
             }
             continue;
         }
-        if rest_up.starts_with("FOREIGN KEY") {
+        if starts_with_kw_seq(rest, &["FOREIGN", "KEY"]) {
             if let Some(fk) = parse_lenient_fk(cname, rest) {
                 foreign_keys.push(fk);
             }
@@ -1307,13 +1690,22 @@ fn parse_sqlite_create_table(table_name: &str, root_page: u32, raw_sql: &str) ->
         }
 
         let col_type = sqlite_type_affinity(&type_tokens);
-        let rem_up = remainder.to_ascii_uppercase();
-        let primary_key = rem_up.contains("PRIMARY KEY");
-        let not_null = rem_up.contains("NOT NULL");
-        let unique = rem_up.contains("UNIQUE");
+        let flags_up = collapse_ws_upper(&strip_parens_and_strings(remainder));
+        // SQLite VIRTUAL generated columns are not stored in B-tree records; skip them so
+        // remaining physical column positions stay aligned with record slots.
+        let is_generated = contains_kw_seq(&flags_up, "GENERATED ALWAYS AS")
+            || contains_kw_seq(&flags_up, "AS");
+        if is_generated && !contains_kw_seq(&flags_up, "STORED") {
+            continue;
+        }
 
-        // Extract column-level CHECK (...) if present
-        if let Some(chk_pos) = rem_up.find("CHECK") {
+        let primary_key = contains_kw_seq(&flags_up, "PRIMARY KEY");
+        let not_null = contains_kw_seq(&flags_up, "NOT NULL");
+        let unique = contains_kw_seq(&flags_up, "UNIQUE");
+        let default_value = parse_lenient_default_value(remainder, col_type);
+
+        // Extract column-level CHECK (...) if present (outside strings/parens)
+        if let Some(chk_pos) = find_top_level_kw(remainder, "CHECK") {
             let sub = &remainder[chk_pos..];
             if let Some(p0) = sub.find('(') {
                 if let Some(p1) = find_matching_paren(sub, p0) {
@@ -1328,8 +1720,8 @@ fn parse_sqlite_create_table(table_name: &str, root_page: u32, raw_sql: &str) ->
             }
         }
 
-        // Extract column-level REFERENCES tbl(col) if present
-        if let Some(ref_pos) = rem_up.find("REFERENCES") {
+        // Extract column-level REFERENCES tbl(col) if present (outside strings/parens)
+        if let Some(ref_pos) = find_top_level_kw(remainder, "REFERENCES") {
             let sub = &remainder[ref_pos..];
             if let Some(fk) = parse_lenient_col_fk(&col_name, sub) {
                 foreign_keys.push(fk);
@@ -1342,7 +1734,7 @@ fn parse_sqlite_create_table(table_name: &str, root_page: u32, raw_sql: &str) ->
             primary_key,
             not_null,
             unique,
-            default_value: None,
+            default_value,
         });
     }
 
@@ -1360,11 +1752,11 @@ fn parse_sqlite_create_table(table_name: &str, root_page: u32, raw_sql: &str) ->
                 c.not_null = true;
             }
         }
-        if pk_columns.len() > 1 {
-            // Composite PK uniqueness is preserved via a generated UNIQUE B-tree index.
-            for c in &mut columns {
-                c.primary_key = false;
-            }
+    }
+    if pk_columns.len() > 1 {
+        // Composite PK uniqueness is preserved via a generated UNIQUE B-tree index.
+        for c in &mut columns {
+            c.primary_key = false;
         }
     }
 
@@ -1415,7 +1807,7 @@ fn split_first_word(s: &str) -> (&str, &str) {
 }
 
 fn parse_fk_actions(tail: &str) -> (FkAction, FkAction) {
-    let up = tail.to_ascii_uppercase();
+    let up = collapse_ws_upper(tail);
     let parse_one = |kw: &str| -> FkAction {
         if let Some(idx) = up.find(kw) {
             let after = up[idx + kw.len()..].trim();
@@ -1498,18 +1890,67 @@ fn parse_lenient_col_fk(col_name: &str, ref_clause: &str) -> Option<ForeignKeyDe
 
 fn parse_sqlite_create_index(name: &str, table_name: &str, raw_sql: &str) -> Option<ParsedSqliteIndex> {
     let sql = normalize_sqlite_ident_quotes(raw_sql);
-    let unique = sql.to_ascii_uppercase().contains("CREATE UNIQUE INDEX");
-    let p0 = sql.find('(')?;
-    let p1 = find_matching_paren(&sql, p0)?;
+    let (p0, p1) = find_create_table_body_parens(&sql)?;
+    let head_up = collapse_ws_upper(&sql[..p0]);
+    let unique = contains_kw_seq(&head_up, "CREATE UNIQUE INDEX");
+    // Skip partial indexes (WHERE ...): SquishDB indexes cover all rows, so migrating a
+    // partial UNIQUE index as a full UNIQUE index would reject valid rows.
+    let tail_up = collapse_ws_upper(&strip_parens_and_strings(&sql[p1 + 1..]));
+    if contains_kw_seq(&tail_up, "WHERE") {
+        return None;
+    }
     let parts = split_top_level_commas(&sql[p0 + 1..p1]);
     let mut columns = Vec::new();
     let mut desc = Vec::new();
     for p in parts {
-        let (col, rem) = split_first_ident(&p);
+        let pt = p.trim();
+        // Expression indexes like `(a + b)` or `lower(name)` are not column-list indexes.
+        if pt.starts_with('(') {
+            return None;
+        }
+        let (col, rem) = split_first_ident(pt);
         if col.is_empty() {
             return None;
         }
-        let is_desc = rem.to_ascii_uppercase().contains("DESC");
+        let mut r = rem.trim();
+        // Function call expression like `lower(name)` has `(` immediately after the identifier.
+        if r.starts_with('(') {
+            return None;
+        }
+        // Only allow optional COLLATE <name>, ASC/DESC, NULLS FIRST/LAST modifiers on plain columns.
+        let mut is_desc = false;
+        while !r.is_empty() {
+            let (kw, next_r) = split_first_word(r);
+            let kw_up = kw.to_ascii_uppercase();
+            match kw_up.as_str() {
+                "COLLATE" => {
+                    let (coll, after_coll) = split_first_ident(next_r);
+                    if coll.is_empty() {
+                        return None;
+                    }
+                    r = after_coll.trim();
+                }
+                "ASC" => {
+                    is_desc = false;
+                    r = next_r.trim();
+                }
+                "DESC" => {
+                    is_desc = true;
+                    r = next_r.trim();
+                }
+                "NULLS" => {
+                    let (dir, after_dir) = split_first_word(next_r);
+                    if !dir.eq_ignore_ascii_case("FIRST") && !dir.eq_ignore_ascii_case("LAST") {
+                        return None;
+                    }
+                    r = after_dir.trim();
+                }
+                _ => {
+                    // Operator or extra expression token (e.g. `a + b`, `a || b`).
+                    return None;
+                }
+            }
+        }
         columns.push(col);
         desc.push(is_desc);
     }
@@ -1585,19 +2026,50 @@ fn coerce_sqlite_value(v: Value, target: ColumnType) -> Value {
         (Value::Text(s), ColumnType::Text) => Value::Text(s),
         (Value::Blob(b), ColumnType::Blob) => Value::Blob(b),
         (Value::Text(s), ColumnType::Blob) => Value::Blob(s.into_bytes()),
+        (Value::Integer(i), ColumnType::Blob) => Value::Blob(i.to_string().into_bytes()),
+        (Value::Real(f), ColumnType::Blob) => Value::Blob(f.to_string().into_bytes()),
         (Value::Integer(i), ColumnType::Text) => Value::Text(i.to_string()),
         (Value::Real(f), ColumnType::Text) => Value::Text(f.to_string()),
-        (Value::Real(f), ColumnType::Integer) => Value::Integer(f as i64),
+        (Value::Real(f), ColumnType::Integer) => {
+            if f.is_finite() {
+                Value::Integer(f as i64)
+            } else {
+                Value::Null
+            }
+        }
         (Value::Text(s), ColumnType::Integer) => {
             s.trim().parse::<i64>().map(Value::Integer).unwrap_or(Value::Null)
         }
-        (Value::Text(s), ColumnType::Real) => {
-            s.trim().parse::<f64>().map(Value::Real).unwrap_or(Value::Null)
-        }
+        (Value::Text(s), ColumnType::Real) => s
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|f| f.is_finite())
+            .map(Value::Real)
+            .unwrap_or(Value::Null),
         (Value::Blob(b), ColumnType::Text) => {
             Value::Text(String::from_utf8_lossy(&b).into_owned())
         }
-        (other, _) => other,
+        (Value::Blob(b), ColumnType::Integer) => std::str::from_utf8(&b)
+            .ok()
+            .and_then(|s| s.trim().parse::<i64>().ok())
+            .map(Value::Integer)
+            .unwrap_or(Value::Null),
+        (Value::Blob(b), ColumnType::Real) => std::str::from_utf8(&b)
+            .ok()
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .filter(|f| f.is_finite())
+            .map(Value::Real)
+            .unwrap_or(Value::Null),
+    }
+}
+
+fn remove_sqdb_sidecars(sqdb_path: &Path) {
+    let _ = std::fs::remove_file(sqdb_path);
+    for suffix in ["-wal", ".lock", "-mvcc.log", "-mvcc.meta", "-mvcc.snap.lock"] {
+        let mut p = sqdb_path.as_os_str().to_os_string();
+        p.push(suffix);
+        let _ = std::fs::remove_file(Path::new(&p));
     }
 }
 
@@ -1610,6 +2082,23 @@ pub fn migrate_sqlite<P1: AsRef<Path>, P2: AsRef<Path>>(
 ) -> Result<MigrationReport> {
     let sqlite_path = sqlite_path.as_ref();
     let sqdb_path = sqdb_path.as_ref();
+
+    if sqlite_path == sqdb_path {
+        return Err(Error::InvalidData(
+            "Source SQLite path and destination SquishDB path must be different".into(),
+        ));
+    }
+    if let (Ok(c1), Ok(c2)) = (
+        std::fs::canonicalize(sqlite_path),
+        std::fs::canonicalize(sqdb_path),
+    ) {
+        if c1 == c2 {
+            return Err(Error::InvalidData(
+                "Source SQLite path and destination SquishDB path must be different".into(),
+            ));
+        }
+    }
+
     let sqlite_bytes = std::fs::metadata(sqlite_path)?.len();
 
     let mut reader = SqliteReader::open(sqlite_path)?;
@@ -1657,16 +2146,34 @@ pub fn migrate_sqlite<P1: AsRef<Path>, P2: AsRef<Path>>(
         }
     }
 
+    // Resolve implicit SQLite `REFERENCES parent` (empty ref_columns) using the target table's
+    // declared PRIMARY KEY columns before table creation clears non-rowid `primary_key` flags.
+    let pk_map: HashMap<String, Vec<String>> = parsed_tables
+        .iter()
+        .map(|t| (t.name.to_ascii_lowercase(), t.pk_columns.clone()))
+        .collect();
+    for tbl in &mut parsed_tables {
+        for fk in &mut tbl.foreign_keys {
+            if fk.ref_columns.is_empty() {
+                if let Some(ref_pks) = pk_map.get(&fk.ref_table.to_ascii_lowercase()) {
+                    if !ref_pks.is_empty() {
+                        fk.ref_columns = ref_pks.clone();
+                    }
+                }
+            }
+        }
+    }
+
     let ordered_tables = order_tables_for_fk(parsed_tables);
 
-    // Overwrite destination cleanly if it already exists
-    let _ = std::fs::remove_file(sqdb_path);
+    // Overwrite destination and any stale WAL/MVCC sidecars cleanly if they already exist.
+    remove_sqdb_sidecars(sqdb_path);
     let mut db_opts = DbOptions::default();
     db_opts.compression = migrate_opts.compression;
     db_opts.parallel_workers = migrate_opts.parallel_workers;
     let mut db = Database::open_with_options(sqdb_path, db_opts)?;
     // Disable FK enforcement during bulk load if source SQLite had orphaned rows,
-    // while still preserving the FK metadata in the schema!
+    // while still preserving the FK metadata in the schema.
     db.set_foreign_keys_enabled(false);
 
     let mut total_rows = 0u64;
@@ -1690,6 +2197,11 @@ pub fn migrate_sqlite<P1: AsRef<Path>, P2: AsRef<Path>>(
 
         let int_pk_col = tbl.rowid_alias_col;
         let num_cols = tbl.columns.len();
+        let col_defaults: Vec<Value> = tbl
+            .columns
+            .iter()
+            .map(|c| c.default_value.clone().unwrap_or(Value::Null))
+            .collect();
         let mut batch: Vec<Vec<Value>> = Vec::with_capacity(4096);
 
         if tbl.without_rowid {
@@ -1713,9 +2225,8 @@ pub fn migrate_sqlite<P1: AsRef<Path>, P2: AsRef<Path>>(
                 }
             }
 
-            let raw_recs = reader.read_index_btree(tbl.root_page)?;
-            for rec_vals in raw_recs {
-                let mut vals = vec![Value::Null; num_cols];
+            reader.stream_index_btree(tbl.root_page, |rec_vals| {
+                let mut vals = col_defaults.clone();
                 for (rec_i, v) in rec_vals.into_iter().enumerate() {
                     if let Some(&tbl_i) = rec_to_tbl.get(rec_i) {
                         vals[tbl_i] = coerce_sqlite_value(v, tbl.columns[tbl_i].col_type);
@@ -1726,13 +2237,17 @@ pub fn migrate_sqlite<P1: AsRef<Path>, P2: AsRef<Path>>(
                 if batch.len() >= 4096 {
                     db.bulk_insert(&tbl.name, std::mem::take(&mut batch))?;
                 }
-            }
+                Ok(())
+            })?;
         } else {
-            let raw_rows = reader.read_table_btree(tbl.root_page)?;
-            for (rowid, mut vals) in raw_rows {
-                if vals.len() < num_cols {
-                    vals.resize(num_cols, Value::Null);
-                } else if vals.len() > num_cols {
+            reader.stream_table_btree(tbl.root_page, |rowid, mut vals| {
+                let orig_len = vals.len();
+                if orig_len < num_cols {
+                    vals.reserve(num_cols - orig_len);
+                    for c_i in orig_len..num_cols {
+                        vals.push(col_defaults[c_i].clone());
+                    }
+                } else if orig_len > num_cols {
                     vals.truncate(num_cols);
                 }
                 if let Some(pk_i) = int_pk_col {
@@ -1749,7 +2264,8 @@ pub fn migrate_sqlite<P1: AsRef<Path>, P2: AsRef<Path>>(
                 if batch.len() >= 4096 {
                     db.bulk_insert(&tbl.name, std::mem::take(&mut batch))?;
                 }
-            }
+                Ok(())
+            })?;
         }
         if !batch.is_empty() {
             db.bulk_insert(&tbl.name, batch)?;
@@ -1764,7 +2280,7 @@ pub fn migrate_sqlite<P1: AsRef<Path>, P2: AsRef<Path>>(
 
     let mut indexes_migrated = 0usize;
     for tbl in &ordered_tables {
-        if tbl.without_rowid && tbl.pk_columns.len() > 1 {
+        if tbl.pk_columns.len() > 1 {
             let pk_idx_name = format!("idx_pk_{}", tbl.name.to_ascii_lowercase());
             let desc = vec![false; tbl.pk_columns.len()];
             if db

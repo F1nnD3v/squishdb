@@ -9,6 +9,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Embedded Java (and Kotlin/JVM) binding for SquishDB using the standard
@@ -77,7 +78,17 @@ public final class SquishDb implements AutoCloseable {
     private static final int TYPE_BLOB = 4;
 
     private static final Linker LINKER = Linker.nativeLinker();
+    private static final ValueLayout SIZE_T = requireSizeTLayout();
     private static final SymbolLookup LIB = loadNativeLibrary();
+
+    private static ValueLayout requireSizeTLayout() {
+        MemoryLayout layout = LINKER.canonicalLayouts().get("size_t");
+        if (!(layout instanceof ValueLayout vl) || vl.byteSize() != 8) {
+            throw new UnsupportedOperationException(
+                    "SquishDb Java FFM binding requires a 64-bit size_t platform");
+        }
+        return vl;
+    }
 
     private static final MethodHandle MH_VERSION = downcall("squishdb_version",
             FunctionDescriptor.of(ValueLayout.ADDRESS));
@@ -96,10 +107,10 @@ public final class SquishDb implements AutoCloseable {
                     ValueLayout.ADDRESS,
                     ValueLayout.JAVA_INT,
                     ValueLayout.JAVA_INT,
-                    ValueLayout.JAVA_LONG,
-                    ValueLayout.JAVA_LONG,
-                    ValueLayout.JAVA_LONG,
-                    ValueLayout.JAVA_LONG));
+                    SIZE_T,
+                    SIZE_T,
+                    SIZE_T,
+                    SIZE_T));
     private static final MethodHandle MH_CLOSE = downcall("squishdb_close",
             FunctionDescriptor.ofVoid(ValueLayout.ADDRESS));
 
@@ -114,9 +125,9 @@ public final class SquishDb implements AutoCloseable {
     private static final MethodHandle MH_PARAMS_PUSH_REAL = downcall("squishdb_params_push_real",
             FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_DOUBLE));
     private static final MethodHandle MH_PARAMS_PUSH_TEXT = downcall("squishdb_params_push_text",
-            FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG));
+            FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, SIZE_T));
     private static final MethodHandle MH_PARAMS_PUSH_BLOB = downcall("squishdb_params_push_blob",
-            FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG));
+            FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, SIZE_T));
 
     private static final MethodHandle MH_EXECUTE = downcall("squishdb_execute",
             FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS));
@@ -126,32 +137,32 @@ public final class SquishDb implements AutoCloseable {
     private static final MethodHandle MH_RESULTS_FREE = downcall("squishdb_results_free",
             FunctionDescriptor.ofVoid(ValueLayout.ADDRESS));
     private static final MethodHandle MH_RESULTS_COUNT = downcall("squishdb_results_count",
-            FunctionDescriptor.of(ValueLayout.JAVA_LONG, ValueLayout.ADDRESS));
+            FunctionDescriptor.of(SIZE_T, ValueLayout.ADDRESS));
     private static final MethodHandle MH_RESULT_KIND = downcall("squishdb_result_kind",
-            FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG));
+            FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, SIZE_T));
     private static final MethodHandle MH_RESULT_AFFECTED = downcall("squishdb_result_affected",
-            FunctionDescriptor.of(ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG));
+            FunctionDescriptor.of(ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, SIZE_T));
     private static final MethodHandle MH_RESULT_MESSAGE = downcall("squishdb_result_message",
-            FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG));
+            FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.ADDRESS, SIZE_T));
     private static final MethodHandle MH_RESULT_COL_COUNT = downcall("squishdb_result_column_count",
-            FunctionDescriptor.of(ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG));
+            FunctionDescriptor.of(SIZE_T, ValueLayout.ADDRESS, SIZE_T));
     private static final MethodHandle MH_RESULT_COL_NAME = downcall("squishdb_result_column_name",
-            FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG));
+            FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.ADDRESS, SIZE_T, SIZE_T));
     private static final MethodHandle MH_RESULT_ROW_COUNT = downcall("squishdb_result_row_count",
-            FunctionDescriptor.of(ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG));
+            FunctionDescriptor.of(SIZE_T, ValueLayout.ADDRESS, SIZE_T));
     private static final MethodHandle MH_RESULT_VAL_TYPE = downcall("squishdb_result_value_type",
-            FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG));
+            FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, SIZE_T, SIZE_T, SIZE_T));
     private static final MethodHandle MH_RESULT_VAL_INT = downcall("squishdb_result_value_int",
-            FunctionDescriptor.of(ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG));
+            FunctionDescriptor.of(ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, SIZE_T, SIZE_T, SIZE_T));
     private static final MethodHandle MH_RESULT_VAL_REAL = downcall("squishdb_result_value_real",
-            FunctionDescriptor.of(ValueLayout.JAVA_DOUBLE, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG));
+            FunctionDescriptor.of(ValueLayout.JAVA_DOUBLE, ValueLayout.ADDRESS, SIZE_T, SIZE_T, SIZE_T));
     private static final MethodHandle MH_RESULT_VAL_TEXT = downcall("squishdb_result_value_text",
-            FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG, ValueLayout.ADDRESS));
+            FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.ADDRESS, SIZE_T, SIZE_T, SIZE_T, ValueLayout.ADDRESS));
     private static final MethodHandle MH_RESULT_VAL_BLOB = downcall("squishdb_result_value_blob",
-            FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG, ValueLayout.ADDRESS));
+            FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.ADDRESS, SIZE_T, SIZE_T, SIZE_T, ValueLayout.ADDRESS));
 
     private static final MethodHandle MH_BATCH_NEW = downcall("squishdb_batch_new",
-            FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.JAVA_LONG));
+            FunctionDescriptor.of(ValueLayout.ADDRESS, SIZE_T));
     private static final MethodHandle MH_BATCH_FREE = downcall("squishdb_batch_free",
             FunctionDescriptor.ofVoid(ValueLayout.ADDRESS));
     private static final MethodHandle MH_BATCH_PUSH_NULL = downcall("squishdb_batch_push_null",
@@ -161,9 +172,9 @@ public final class SquishDb implements AutoCloseable {
     private static final MethodHandle MH_BATCH_PUSH_REAL = downcall("squishdb_batch_push_real",
             FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_DOUBLE));
     private static final MethodHandle MH_BATCH_PUSH_TEXT = downcall("squishdb_batch_push_text",
-            FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG));
+            FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, SIZE_T));
     private static final MethodHandle MH_BATCH_PUSH_BLOB = downcall("squishdb_batch_push_blob",
-            FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG));
+            FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS, SIZE_T));
     private static final MethodHandle MH_INSERT_BATCH = downcall("squishdb_insert_batch",
             FunctionDescriptor.of(ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS));
     private static final MethodHandle MH_BULK_INSERT = downcall("squishdb_bulk_insert",
@@ -248,10 +259,10 @@ public final class SquishDb implements AutoCloseable {
     // Instance State & Lifecycle
     // ========================================================================
 
-    private MemorySegment handle;
+    private final AtomicReference<MemorySegment> handleRef;
 
     private SquishDb(MemorySegment handle) {
-        this.handle = handle;
+        this.handleRef = new AtomicReference<>(handle);
     }
 
     public static SquishDb open(String path) {
@@ -262,7 +273,7 @@ public final class SquishDb implements AutoCloseable {
                 throw new SquishException(lastError());
             }
             return new SquishDb(h);
-        } catch (SquishException e) {
+        } catch (SquishException | Error e) {
             throw e;
         } catch (Throwable t) {
             throw new SquishException("open failed: " + t.getMessage());
@@ -277,7 +288,7 @@ public final class SquishDb implements AutoCloseable {
                 throw new SquishException(lastError());
             }
             return new SquishDb(h);
-        } catch (SquishException e) {
+        } catch (SquishException | Error e) {
             throw e;
         } catch (Throwable t) {
             throw new SquishException("openReadOnly failed: " + t.getMessage());
@@ -293,21 +304,23 @@ public final class SquishDb implements AutoCloseable {
                 throw new SquishException(lastError());
             }
             return new SquishDb(h);
-        } catch (SquishException e) {
+        } catch (SquishException | Error e) {
             throw e;
         } catch (Throwable t) {
             throw new SquishException("openWithOptions failed: " + t.getMessage());
         }
     }
 
-    private void ensureOpen() {
-        if (handle == null || handle.equals(MemorySegment.NULL)) {
+    private MemorySegment requireHandle() {
+        MemorySegment h = handleRef.get();
+        if (h == null || h.equals(MemorySegment.NULL)) {
             throw new SquishException("Database is closed");
         }
+        return h;
     }
 
     public List<StatementResult> execute(String sql, Object... params) {
-        ensureOpen();
+        MemorySegment handle = requireHandle();
         try (Arena arena = Arena.ofConfined()) {
             MemorySegment csql = arena.allocateFrom(sql, StandardCharsets.UTF_8);
             MemorySegment resPtr;
@@ -328,7 +341,7 @@ public final class SquishDb implements AutoCloseable {
                 throw new SquishException(lastError());
             }
             return extractResults(arena, resPtr);
-        } catch (SquishException | IllegalArgumentException e) {
+        } catch (SquishException | IllegalArgumentException | Error e) {
             throw e;
         } catch (Throwable t) {
             throw new SquishException("execute failed: " + t.getMessage());
@@ -354,21 +367,30 @@ public final class SquishDb implements AutoCloseable {
     }
 
     private long runBatch(String table, List<List<Object>> rows, boolean bulk) {
-        ensureOpen();
+        MemorySegment handle = requireHandle();
         if (rows == null || rows.isEmpty()) {
             return 0;
         }
         int ncols = rows.get(0).size();
+        if (ncols == 0) {
+            throw new IllegalArgumentException("Batch rows must contain at least one column");
+        }
         try (Arena arena = Arena.ofConfined()) {
             MemorySegment batch = (MemorySegment) MH_BATCH_NEW.invokeExact((long) ncols);
+            if (batch.equals(MemorySegment.NULL)) {
+                throw new SquishException(lastError());
+            }
             try {
                 for (List<Object> row : rows) {
                     if (row.size() != ncols) {
                         throw new IllegalArgumentException(
                                 "Inconsistent column count in batch: expected " + ncols + ", got " + row.size());
                     }
-                    for (Object v : row) {
-                        pushBatchValue(arena, batch, v);
+                    // Use a per-row arena so native buffers for strings/blobs are released after each row.
+                    try (Arena rowArena = Arena.ofConfined()) {
+                        for (Object v : row) {
+                            pushBatchValue(rowArena, batch, v);
+                        }
                     }
                 }
                 MemorySegment ctable = arena.allocateFrom(table, StandardCharsets.UTF_8);
@@ -382,7 +404,7 @@ public final class SquishDb implements AutoCloseable {
             } finally {
                 MH_BATCH_FREE.invokeExact(batch);
             }
-        } catch (SquishException | IllegalArgumentException e) {
+        } catch (SquishException | IllegalArgumentException | Error e) {
             throw e;
         } catch (Throwable t) {
             throw new SquishException("batch insert failed: " + t.getMessage());
@@ -396,14 +418,14 @@ public final class SquishDb implements AutoCloseable {
     public void vacuum() { runOp(MH_VACUUM, "vacuum"); }
 
     public void backupTo(String destPath) {
-        ensureOpen();
+        MemorySegment handle = requireHandle();
         try (Arena arena = Arena.ofConfined()) {
             MemorySegment cdest = arena.allocateFrom(destPath, StandardCharsets.UTF_8);
             int rc = (int) MH_BACKUP_TO.invokeExact(handle, cdest);
             if (rc != SQUISHDB_OK) {
                 throw new SquishException(lastError(), rc);
             }
-        } catch (SquishException e) {
+        } catch (SquishException | Error e) {
             throw e;
         } catch (Throwable t) {
             throw new SquishException("backupTo failed: " + t.getMessage());
@@ -411,7 +433,7 @@ public final class SquishDb implements AutoCloseable {
     }
 
     public String statsJson() {
-        ensureOpen();
+        MemorySegment handle = requireHandle();
         try {
             MemorySegment ptr = (MemorySegment) MH_STATS_JSON.invokeExact(handle);
             if (ptr.equals(MemorySegment.NULL)) {
@@ -422,7 +444,7 @@ public final class SquishDb implements AutoCloseable {
             } finally {
                 MH_STRING_FREE.invokeExact(ptr);
             }
-        } catch (SquishException e) {
+        } catch (SquishException | Error e) {
             throw e;
         } catch (Throwable t) {
             throw new SquishException("statsJson failed: " + t.getMessage());
@@ -431,23 +453,25 @@ public final class SquishDb implements AutoCloseable {
 
     @Override
     public void close() {
-        if (handle != null && !handle.equals(MemorySegment.NULL)) {
+        MemorySegment h = handleRef.getAndSet(MemorySegment.NULL);
+        if (h != null && !h.equals(MemorySegment.NULL)) {
             try {
-                MH_CLOSE.invokeExact(handle);
+                MH_CLOSE.invokeExact(h);
+            } catch (Error e) {
+                throw e;
             } catch (Throwable ignored) {
             }
-            handle = MemorySegment.NULL;
         }
     }
 
     private void runOp(MethodHandle mh, String name) {
-        ensureOpen();
+        MemorySegment handle = requireHandle();
         try {
             int rc = (int) mh.invokeExact(handle);
             if (rc != SQUISHDB_OK) {
                 throw new SquishException(lastError(), rc);
             }
-        } catch (SquishException e) {
+        } catch (SquishException | Error e) {
             throw e;
         } catch (Throwable t) {
             throw new SquishException(name + " failed: " + t.getMessage());

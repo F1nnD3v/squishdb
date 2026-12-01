@@ -139,28 +139,53 @@ impl WriteSet {
 
     fn read_binary(buf: &[u8], pos: &mut usize) -> Result<Self> {
         let mut ws = WriteSet::default();
-        let n_ddl = read_uvarint(buf, pos)? as usize;
+        let rem = |p: usize| buf.len().saturating_sub(p);
+        let n_ddl = usize::try_from(read_uvarint(buf, pos)?)
+            .map_err(|_| Error::Corruption("MVCC ddl_tables count overflow".into()))?;
+        if n_ddl > rem(*pos) {
+            return Err(Error::Corruption("MVCC ddl_tables count exceeds buffer".into()));
+        }
         for _ in 0..n_ddl {
             ws.ddl_tables.insert(read_str(buf, pos)?);
         }
-        let n_touched = read_uvarint(buf, pos)? as usize;
+        let n_touched = usize::try_from(read_uvarint(buf, pos)?)
+            .map_err(|_| Error::Corruption("MVCC touched_tables count overflow".into()))?;
+        if n_touched > rem(*pos) {
+            return Err(Error::Corruption("MVCC touched_tables count exceeds buffer".into()));
+        }
         for _ in 0..n_touched {
             ws.touched_tables.insert(read_str(buf, pos)?);
         }
-        let n_mod = read_uvarint(buf, pos)? as usize;
+        let n_mod = usize::try_from(read_uvarint(buf, pos)?)
+            .map_err(|_| Error::Corruption("MVCC modified_rowids count overflow".into()))?;
+        if n_mod > rem(*pos) {
+            return Err(Error::Corruption("MVCC modified_rowids count exceeds buffer".into()));
+        }
         for _ in 0..n_mod {
             let tbl = read_str(buf, pos)?;
-            let n_ids = read_uvarint(buf, pos)? as usize;
+            let n_ids = usize::try_from(read_uvarint(buf, pos)?)
+                .map_err(|_| Error::Corruption("MVCC modified_rowids ids overflow".into()))?;
+            if n_ids > rem(*pos) {
+                return Err(Error::Corruption("MVCC modified_rowids ids exceed buffer".into()));
+            }
             let mut set = HashSet::with_capacity(n_ids);
             for _ in 0..n_ids {
                 set.insert(read_zigzag_varint(buf, pos)?);
             }
             ws.modified_rowids.insert(tbl, set);
         }
-        let n_ins = read_uvarint(buf, pos)? as usize;
+        let n_ins = usize::try_from(read_uvarint(buf, pos)?)
+            .map_err(|_| Error::Corruption("MVCC inserted_rowids count overflow".into()))?;
+        if n_ins > rem(*pos) {
+            return Err(Error::Corruption("MVCC inserted_rowids count exceeds buffer".into()));
+        }
         for _ in 0..n_ins {
             let tbl = read_str(buf, pos)?;
-            let n_ids = read_uvarint(buf, pos)? as usize;
+            let n_ids = usize::try_from(read_uvarint(buf, pos)?)
+                .map_err(|_| Error::Corruption("MVCC inserted_rowids ids overflow".into()))?;
+            if n_ids > rem(*pos) {
+                return Err(Error::Corruption("MVCC inserted_rowids ids exceed buffer".into()));
+            }
             let mut set = HashSet::with_capacity(n_ids);
             for _ in 0..n_ids {
                 set.insert(read_zigzag_varint(buf, pos)?);
@@ -304,20 +329,24 @@ fn append_mvcc_log_record(
     ws: &WriteSet,
     sync: bool,
 ) -> Result<u64> {
-    let mut payload = Vec::new();
-    ws.write_binary(&mut payload);
-    let crc = crc32fast::hash(&payload);
-    let mut hdr = [0u8; 21];
-    hdr[0..4].copy_from_slice(MVCC_LOG_MAGIC);
-    hdr[4..12].copy_from_slice(&version.to_le_bytes());
-    hdr[12] = flags;
-    hdr[13..17].copy_from_slice(&(payload.len() as u32).to_le_bytes());
-    hdr[17..21].copy_from_slice(&crc.to_le_bytes());
+    let mut frame = Vec::with_capacity(64);
+    frame.resize(21, 0);
+    ws.write_binary(&mut frame);
+    let payload_len = frame.len() - 21;
+    let payload_len_u32 = u32::try_from(payload_len)
+        .map_err(|_| Error::InvalidData("MVCC log record exceeds 4 GiB".into()))?;
+    let crc = crc32fast::hash(&frame[21..]);
+    frame[0..4].copy_from_slice(MVCC_LOG_MAGIC);
+    frame[4..12].copy_from_slice(&version.to_le_bytes());
+    frame[12] = flags;
+    frame[13..17].copy_from_slice(&payload_len_u32.to_le_bytes());
+    frame[17..21].copy_from_slice(&crc.to_le_bytes());
 
     let mut f = OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
+        .truncate(false)
         .open(log_path)?;
     // Truncate any torn/corrupt tail beyond the last CRC32-verified offset before appending
     // so subsequent readers never stall on an incomplete crash frame.
@@ -326,12 +355,14 @@ fn append_mvcc_log_record(
         f.set_len(truncate_to)?;
     }
     let write_pos = f.seek(SeekFrom::Start(truncate_to.min(cur_len)))?;
-    f.write_all(&hdr)?;
-    f.write_all(&payload)?;
+    if let Err(e) = f.write_all(&frame) {
+        let _ = f.set_len(write_pos);
+        return Err(e.into());
+    }
     if sync {
         f.sync_data()?;
     }
-    Ok(write_pos + 21 + payload.len() as u64)
+    Ok(write_pos + frame.len() as u64)
 }
 
 impl MvccCoordinator {
@@ -344,18 +375,26 @@ impl MvccCoordinator {
     /// Synchronizes both `meta` (commit version + WriteSet history) and `db` (catalog + WAL)
     /// from disk so commits, checkpoints, and vacuums from other OS processes are visible.
     /// Caller must hold at least a shared OS lock on `commit_lock_path` and write access to `db`.
-    fn sync_from_disk_locked(&self, db: &mut Database, meta: &mut MvccMeta) -> Result<()> {
+    fn sync_from_disk_locked(
+        &self,
+        db: &mut Database,
+        meta: &mut MvccMeta,
+        allow_wal_truncate: bool,
+    ) -> Result<()> {
         let log_len = self.mvcc_log_len();
         let mut saw_vacuum = false;
         if log_len != meta.mvcc_log_offset {
-            let start = if log_len < meta.mvcc_log_offset {
+            let reset = log_len < meta.mvcc_log_offset;
+            let start = if reset {
                 meta.history.clear();
+                meta.committed_version = 0;
+                meta.oldest_retained_version = 0;
                 0
             } else {
                 meta.mvcc_log_offset
             };
             let (entries, new_off, vac) = read_mvcc_log_from(&self.mvcc_log_path, start)?;
-            saw_vacuum = vac;
+            saw_vacuum = vac || reset;
             for (ver, ws) in entries {
                 if ver > meta.committed_version {
                     meta.committed_version = ver;
@@ -370,9 +409,15 @@ impl MvccCoordinator {
                     }
                 }
             }
+            if reset && meta.committed_version == 0 {
+                meta.committed_version = 1;
+                meta.oldest_retained_version = 1;
+            }
             meta.mvcc_log_offset = new_off;
         }
-        db.sync_from_disk_mvcc(&mut meta.wal_offset, saw_vacuum)?;
+        db.sync_from_disk_mvcc(&mut meta.wal_offset, saw_vacuum, allow_wal_truncate)?;
+        #[cfg(windows)]
+        db.close_idle_storage_handle();
         Ok(())
     }
 
@@ -418,7 +463,10 @@ impl SharedDatabase {
 
         // Serialize initial open/creation across processes so concurrent first-opens never race.
         let _open_guard = OsFileLock::acquire_blocking_path(commit_lock_path.clone(), true)?;
-        let (db, wal_offset) = Database::open_for_mvcc(&db_path, options)?;
+        #[allow(unused_mut)]
+        let (mut db, wal_offset) = Database::open_for_mvcc(&db_path, options)?;
+        #[cfg(windows)]
+        db.close_idle_storage_handle();
 
         let (entries, mvcc_log_offset, _) = read_mvcc_log_from(&mvcc_log_path, 0)?;
         let mut committed_version = 1u64;
@@ -484,8 +532,10 @@ impl SharedDatabase {
             OsFileLock::acquire_blocking_path(self.inner.commit_lock_path.clone(), true)?;
         let mut db = self.inner.committed.write().unwrap();
         let mut meta = self.inner.meta.lock().unwrap();
-        self.inner.sync_from_disk_locked(&mut db, &mut meta)?;
+        self.inner.sync_from_disk_locked(&mut db, &mut meta, true)?;
         db.checkpoint()?;
+        #[cfg(windows)]
+        db.close_idle_storage_handle();
         meta.wal_offset = db.wal_file_len();
         Ok(())
     }
@@ -518,19 +568,24 @@ impl SharedDatabase {
             Err(e) => return Err(e),
         };
 
-        self.inner.sync_from_disk_locked(&mut db, &mut meta)?;
+        self.inner.sync_from_disk_locked(&mut db, &mut meta, true)?;
         db.vacuum()?;
+        #[cfg(windows)]
+        db.close_idle_storage_handle();
         meta.wal_offset = db.wal_file_len();
-        // Record a vacuum barrier in the cross-process MVCC log so peer processes reload the file.
+        // Compact -mvcc.log at vacuum barrier (zero active snapshots across all processes)
+        // by truncating to 0 and writing a single vacuum barrier record with monotonic version.
         let new_ver = meta.committed_version + 1;
         let new_off = append_mvcc_log_record(
             &self.inner.mvcc_log_path,
-            meta.mvcc_log_offset,
+            0,
             new_ver,
             MVCC_FLAG_VACUUM,
             &WriteSet::default(),
             db.sync_wal_enabled(),
         )?;
+        meta.history.clear();
+        meta.oldest_retained_version = new_ver;
         meta.committed_version = new_ver;
         meta.mvcc_log_offset = new_off;
         Ok(())
@@ -547,7 +602,7 @@ impl SharedDatabase {
         if need_sync {
             let mut db = self.inner.committed.write().unwrap();
             let mut meta = self.inner.meta.lock().unwrap();
-            self.inner.sync_from_disk_locked(&mut db, &mut meta)?;
+            self.inner.sync_from_disk_locked(&mut db, &mut meta, false)?;
         }
         let db = self.inner.committed.read().unwrap();
         db.stats()
@@ -565,7 +620,7 @@ impl SharedDatabase {
             if need_sync {
                 let mut db = self.inner.committed.write().unwrap();
                 let mut meta = self.inner.meta.lock().unwrap();
-                let _ = self.inner.sync_from_disk_locked(&mut db, &mut meta);
+                let _ = self.inner.sync_from_disk_locked(&mut db, &mut meta, false);
             }
         }
         self.inner.meta.lock().unwrap().committed_version
@@ -576,11 +631,25 @@ impl SharedDatabase {
     }
 }
 
+/// RAII guard guaranteeing `active_snapshots` is decremented on drop, error, or unwind.
+struct SnapshotRefGuard {
+    coord: Arc<MvccCoordinator>,
+}
+
+impl Drop for SnapshotRefGuard {
+    fn drop(&mut self) {
+        let mut m = self.coord.meta.lock().unwrap_or_else(|e| e.into_inner());
+        m.active_snapshots = m.active_snapshots.saturating_sub(1);
+    }
+}
+
 struct ActiveMvccTx {
     snapshot_version: u64,
     sandbox: Database,
     /// Shared OS lock held across processes while this snapshot is open (blocks cross-process VACUUM).
+    /// Declared AFTER `sandbox` so sandbox file handles close before releasing the OS snap lock.
     _snap_lock: OsFileLock,
+    _snap_ref: SnapshotRefGuard,
     /// Tracks whether the user called explicit `BEGIN` vs implicit savepoint transaction.
     explicit_begin: bool,
 }
@@ -602,7 +671,10 @@ impl MvccConnection {
         self.active.as_ref().map(|t| t.snapshot_version)
     }
 
-    fn open_snapshot_sandbox(&self, read_only: bool) -> Result<(u64, Database, OsFileLock)> {
+    fn open_snapshot_sandbox(
+        &self,
+        read_only: bool,
+    ) -> Result<(u64, Database, OsFileLock, SnapshotRefGuard)> {
         // Lock order: commit_lock (shared) -> snap_lock (shared), matching VACUUM's commit_lock -> snap_lock.
         let _os_shared =
             OsFileLock::acquire_blocking_path(self.coord.commit_lock_path.clone(), false)?;
@@ -615,35 +687,40 @@ impl MvccConnection {
         if need_sync {
             let mut db = self.coord.committed.write().unwrap();
             let mut meta = self.coord.meta.lock().unwrap();
-            self.coord.sync_from_disk_locked(&mut db, &mut meta)?;
+            self.coord.sync_from_disk_locked(&mut db, &mut meta, false)?;
         }
 
         let db_guard = self.coord.committed.read().unwrap();
         let snap_lock =
             OsFileLock::acquire_blocking_path(self.coord.snap_lock_path.clone(), false)?;
-        let (path, catalog, hot, opts, fk_enabled) = db_guard.snapshot_for_mvcc();
-        let sandbox =
-            Database::from_mvcc_snapshot(path, catalog, hot, opts, fk_enabled, read_only)?;
+        let (path, superblock, catalog, hot, opts, fk_enabled) = db_guard.snapshot_for_mvcc();
+        let sandbox = Database::from_mvcc_snapshot(
+            path,
+            superblock,
+            catalog,
+            hot,
+            opts,
+            fk_enabled,
+            read_only,
+        )?;
         let ver = {
             let mut m = self.coord.meta.lock().unwrap();
             m.active_snapshots += 1;
             m.committed_version
         };
+        let snap_ref = SnapshotRefGuard {
+            coord: Arc::clone(&self.coord),
+        };
         drop(db_guard);
         drop(_os_shared);
-        Ok((ver, sandbox, snap_lock))
-    }
-
-    fn release_snapshot_ref(&self) {
-        let mut m = self.coord.meta.lock().unwrap();
-        m.active_snapshots = m.active_snapshots.saturating_sub(1);
+        Ok((ver, sandbox, snap_lock, snap_ref))
     }
 
     pub fn begin(&mut self) -> Result<()> {
         if self.active.is_some() {
             return Err(Error::Sql("Transaction already active".into()));
         }
-        let (ver, mut sandbox, snap_lock) = self.open_snapshot_sandbox(self.read_only)?;
+        let (ver, mut sandbox, snap_lock, snap_ref) = self.open_snapshot_sandbox(self.read_only)?;
         if !self.read_only {
             sandbox.begin()?;
         }
@@ -651,6 +728,7 @@ impl MvccConnection {
             snapshot_version: ver,
             sandbox,
             _snap_lock: snap_lock,
+            _snap_ref: snap_ref,
             explicit_begin: true,
         });
         Ok(())
@@ -661,12 +739,13 @@ impl MvccConnection {
             return Err(Error::Sql("Database is opened read-only".into()));
         }
         if self.active.is_none() {
-            let (ver, mut sandbox, snap_lock) = self.open_snapshot_sandbox(false)?;
+            let (ver, mut sandbox, snap_lock, snap_ref) = self.open_snapshot_sandbox(false)?;
             sandbox.begin()?;
             self.active = Some(ActiveMvccTx {
                 snapshot_version: ver,
                 sandbox,
                 _snap_lock: snap_lock,
+                _snap_ref: snap_ref,
                 explicit_begin: false,
             });
         }
@@ -699,7 +778,6 @@ impl MvccConnection {
             .take()
             .ok_or_else(|| Error::Sql("No active transaction".into()))?;
         drop(tx);
-        self.release_snapshot_ref();
         Ok(())
     }
 
@@ -710,7 +788,6 @@ impl MvccConnection {
             .ok_or_else(|| Error::Sql("No active transaction".into()))?;
         let res = self.commit_active_tx(&mut tx);
         drop(tx);
-        self.release_snapshot_ref();
         res
     }
 
@@ -732,7 +809,7 @@ impl MvccConnection {
 
         let mut db = self.coord.committed.write().unwrap();
         let mut meta = self.coord.meta.lock().unwrap();
-        self.coord.sync_from_disk_locked(&mut db, &mut meta)?;
+        self.coord.sync_from_disk_locked(&mut db, &mut meta, true)?;
 
         if tx.snapshot_version < meta.oldest_retained_version {
             return Err(Error::Busy(
@@ -774,6 +851,12 @@ impl MvccConnection {
                 meta.oldest_retained_version = evicted.version;
             }
         }
+        // Run auto-checkpoint only AFTER meta & mvcc.log are updated so commit metadata stays accurate.
+        if db.maybe_auto_checkpoint_mvcc().is_ok() {
+            meta.wal_offset = db.wal_file_len();
+        }
+        #[cfg(windows)]
+        db.close_idle_storage_handle();
         Ok(())
     }
 
@@ -825,6 +908,9 @@ impl MvccConnection {
                     )));
                 }
                 Statement::Checkpoint => {
+                    if self.read_only {
+                        return Err(Error::Sql("Database is opened read-only".into()));
+                    }
                     if self.active.is_some() {
                         return Err(Error::Sql(
                             "Cannot checkpoint while a transaction is active".into(),
@@ -837,12 +923,17 @@ impl MvccConnection {
                     )?;
                     let mut db = self.coord.committed.write().unwrap();
                     let mut meta = self.coord.meta.lock().unwrap();
-                    self.coord.sync_from_disk_locked(&mut db, &mut meta)?;
+                    self.coord.sync_from_disk_locked(&mut db, &mut meta, true)?;
                     db.checkpoint()?;
+                    #[cfg(windows)]
+                    db.close_idle_storage_handle();
                     meta.wal_offset = db.wal_file_len();
                     results.push(QueryResult::Message("Checkpoint complete.".into()));
                 }
                 Statement::Vacuum { table_sort } => {
+                    if self.read_only {
+                        return Err(Error::Sql("Database is opened read-only".into()));
+                    }
                     if self.active.is_some() {
                         return Err(Error::Sql(
                             "Cannot VACUUM while a transaction is active".into(),
@@ -874,24 +965,63 @@ impl MvccConnection {
                         }
                         Err(e) => return Err(e),
                     };
-                    self.coord.sync_from_disk_locked(&mut db, &mut meta)?;
+                    self.coord.sync_from_disk_locked(&mut db, &mut meta, true)?;
                     if let Some((tbl, cols)) = table_sort {
                         db.set_cluster_by(&tbl, cols)?;
                     }
                     db.vacuum()?;
+                    #[cfg(windows)]
+                    db.close_idle_storage_handle();
                     meta.wal_offset = db.wal_file_len();
                     let new_ver = meta.committed_version + 1;
                     let new_off = append_mvcc_log_record(
                         &self.coord.mvcc_log_path,
-                        meta.mvcc_log_offset,
+                        0,
                         new_ver,
                         MVCC_FLAG_VACUUM,
                         &WriteSet::default(),
                         db.sync_wal_enabled(),
                     )?;
+                    meta.history.clear();
+                    meta.oldest_retained_version = new_ver;
                     meta.committed_version = new_ver;
                     meta.mvcc_log_offset = new_off;
                     results.push(QueryResult::Message("Database vacuumed.".into()));
+                }
+                Statement::Backup { path: dest_path } => {
+                    if self.read_only {
+                        return Err(Error::Sql("Database is opened read-only".into()));
+                    }
+                    let _g = self.coord.commit_lock.lock().unwrap();
+                    let _os_g = OsFileLock::acquire_blocking_path(
+                        self.coord.commit_lock_path.clone(),
+                        true,
+                    )?;
+                    let mut db = self.coord.committed.write().unwrap();
+                    let mut meta = self.coord.meta.lock().unwrap();
+                    self.coord.sync_from_disk_locked(&mut db, &mut meta, true)?;
+                    db.backup_to(&dest_path)?;
+                    #[cfg(windows)]
+                    db.close_idle_storage_handle();
+                    meta.wal_offset = db.wal_file_len();
+                    results.push(QueryResult::Message(format!(
+                        "Database backed up to '{}'.",
+                        dest_path
+                    )));
+                }
+                Statement::PragmaSet { key, value } => {
+                    if self.read_only {
+                        return Err(Error::Sql("Database is opened read-only".into()));
+                    }
+                    let qr = {
+                        let _g = self.coord.commit_lock.lock().unwrap();
+                        let mut db = self.coord.committed.write().unwrap();
+                        execute_statement(&mut db, Statement::PragmaSet { key: key.clone(), value: value.clone() })?
+                    };
+                    if let Some(ref mut tx) = self.active {
+                        let _ = execute_statement(&mut tx.sandbox, Statement::PragmaSet { key, value });
+                    }
+                    results.push(qr);
                 }
                 Statement::PragmaStats => {
                     let _os_shared = OsFileLock::acquire_blocking_path(
@@ -906,7 +1036,7 @@ impl MvccConnection {
                     if need_sync {
                         let mut db = self.coord.committed.write().unwrap();
                         let mut meta = self.coord.meta.lock().unwrap();
-                        self.coord.sync_from_disk_locked(&mut db, &mut meta)?;
+                        self.coord.sync_from_disk_locked(&mut db, &mut meta, false)?;
                     }
                     let stats = self.coord.committed.read().unwrap().stats()?;
                     results.push(QueryResult::Message(stats.format_report()));
@@ -923,7 +1053,7 @@ impl MvccConnection {
                         if self.read_only && !is_read_only_stmt {
                             return Err(Error::Sql("Database is opened read-only".into()));
                         }
-                        let (ver, mut sandbox, snap_lock) =
+                        let (ver, mut sandbox, snap_lock, snap_ref) =
                             self.open_snapshot_sandbox(is_read_only_stmt || self.read_only)?;
                         if !is_read_only_stmt {
                             sandbox.begin()?;
@@ -932,25 +1062,14 @@ impl MvccConnection {
                             snapshot_version: ver,
                             sandbox,
                             _snap_lock: snap_lock,
+                            _snap_ref: snap_ref,
                             explicit_begin: true,
                         };
-                        let exec_res = execute_statement(&mut auto_tx.sandbox, other);
-                        let res = match exec_res {
-                            Ok(qr) => {
-                                if !is_read_only_stmt {
-                                    if let Err(e) = self.commit_active_tx(&mut auto_tx) {
-                                        drop(auto_tx);
-                                        self.release_snapshot_ref();
-                                        return Err(e);
-                                    }
-                                }
-                                Ok(qr)
-                            }
-                            Err(e) => Err(e),
-                        };
-                        drop(auto_tx);
-                        self.release_snapshot_ref();
-                        results.push(res?);
+                        let qr = execute_statement(&mut auto_tx.sandbox, other)?;
+                        if !is_read_only_stmt {
+                            self.commit_active_tx(&mut auto_tx)?;
+                        }
+                        results.push(qr);
                     }
                 }
             }
@@ -961,9 +1080,6 @@ impl MvccConnection {
 
 impl Drop for MvccConnection {
     fn drop(&mut self) {
-        if let Some(tx) = self.active.take() {
-            drop(tx);
-            self.release_snapshot_ref();
-        }
+        let _ = self.active.take();
     }
 }

@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use crate::index::hash_value;
+use crate::index::{hash_blob, hash_f64, hash_i64, hash_str, hash_value, splitmix64};
 use crate::types::{ColumnType, Value};
 
 /// Typed columnar array for a single column inside a decoded PAX page.
@@ -34,11 +34,18 @@ pub enum ColumnVector {
 impl ColumnVector {
     pub fn from_values(col_type: ColumnType, values: Vec<Value>) -> Self {
         let n = values.len();
-        let has_null = values.iter().any(|v| v.is_null());
+        let has_invalid = match col_type {
+            ColumnType::Integer => values.iter().any(|v| !matches!(v, Value::Integer(_))),
+            ColumnType::Real => values
+                .iter()
+                .any(|v| !matches!(v, Value::Real(_) | Value::Integer(_))),
+            ColumnType::Text => values.iter().any(|v| !matches!(v, Value::Text(_))),
+            ColumnType::Blob => values.iter().any(|v| !matches!(v, Value::Blob(_))),
+        };
         match col_type {
             ColumnType::Integer => {
                 let mut data = Vec::with_capacity(n);
-                let mut valid = if has_null {
+                let mut valid = if has_invalid {
                     Some(Vec::with_capacity(n))
                 } else {
                     None
@@ -63,7 +70,7 @@ impl ColumnVector {
             }
             ColumnType::Real => {
                 let mut data = Vec::with_capacity(n);
-                let mut valid = if has_null {
+                let mut valid = if has_invalid {
                     Some(Vec::with_capacity(n))
                 } else {
                     None
@@ -94,7 +101,7 @@ impl ColumnVector {
             }
             ColumnType::Text => {
                 let mut data = Vec::with_capacity(n);
-                let mut valid = if has_null {
+                let mut valid = if has_invalid {
                     Some(Vec::with_capacity(n))
                 } else {
                     None
@@ -119,7 +126,7 @@ impl ColumnVector {
             }
             ColumnType::Blob => {
                 let mut data = Vec::with_capacity(n);
-                let mut valid = if has_null {
+                let mut valid = if has_invalid {
                     Some(Vec::with_capacity(n))
                 } else {
                     None
@@ -147,15 +154,44 @@ impl ColumnVector {
 
     pub fn filled(col_type: ColumnType, default_val: Option<&Value>, row_count: usize) -> Self {
         match (col_type, default_val) {
+            (ColumnType::Integer, Some(Value::Integer(i))) => ColumnVector::Int64 {
+                data: vec![*i; row_count],
+                valid: None,
+            },
+            (ColumnType::Integer, _) => ColumnVector::Int64 {
+                data: vec![0; row_count],
+                valid: Some(vec![false; row_count]),
+            },
+            (ColumnType::Real, Some(Value::Real(f))) => ColumnVector::Float64 {
+                data: vec![*f; row_count],
+                valid: None,
+            },
+            (ColumnType::Real, Some(Value::Integer(i))) => ColumnVector::Float64 {
+                data: vec![*i as f64; row_count],
+                valid: None,
+            },
+            (ColumnType::Real, _) => ColumnVector::Float64 {
+                data: vec![0.0; row_count],
+                valid: Some(vec![false; row_count]),
+            },
             (ColumnType::Text, Some(Value::Text(s))) => ColumnVector::DictText {
                 dict: vec![s.clone()],
                 codes: vec![0; row_count],
                 valid: None,
             },
-            (col_t, dv) => {
-                let v = dv.cloned().unwrap_or(Value::Null);
-                Self::from_values(col_t, vec![v; row_count])
-            }
+            (ColumnType::Text, _) => ColumnVector::DictText {
+                dict: Vec::new(),
+                codes: vec![0; row_count],
+                valid: Some(vec![false; row_count]),
+            },
+            (ColumnType::Blob, Some(Value::Blob(b))) => ColumnVector::Blob {
+                data: vec![b.clone(); row_count],
+                valid: None,
+            },
+            (ColumnType::Blob, _) => ColumnVector::Blob {
+                data: vec![Vec::new(); row_count],
+                valid: Some(vec![false; row_count]),
+            },
         }
     }
 
@@ -168,6 +204,11 @@ impl ColumnVector {
             ColumnVector::Text { data, .. } => data.len(),
             ColumnVector::Blob { data, .. } => data.len(),
         }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 
     #[inline]
@@ -192,9 +233,10 @@ impl ColumnVector {
         match self {
             ColumnVector::Int64 { data, .. } => Value::Integer(data[row]),
             ColumnVector::Float64 { data, .. } => Value::Real(data[row]),
-            ColumnVector::DictText { dict, codes, .. } => {
-                Value::Text(dict[codes[row] as usize].clone())
-            }
+            ColumnVector::DictText { dict, codes, .. } => dict
+                .get(codes[row] as usize)
+                .map(|s| Value::Text(s.clone()))
+                .unwrap_or(Value::Null),
             ColumnVector::Text { data, .. } => Value::Text(data[row].clone()),
             ColumnVector::Blob { data, .. } => Value::Blob(data[row].clone()),
         }
@@ -214,14 +256,34 @@ impl ColumnVector {
             (ColumnVector::Float64 { data, .. }, Value::Integer(v)) => {
                 Value::Real(data[row]).sql_cmp(&Value::Integer(*v)).is_eq()
             }
-            (ColumnVector::DictText { dict, codes, .. }, Value::Text(s)) => {
-                dict[codes[row] as usize].as_str() == s.as_str()
-            }
+            (ColumnVector::DictText { dict, codes, .. }, Value::Text(s)) => dict
+                .get(codes[row] as usize)
+                .is_some_and(|d| d.as_str() == s.as_str()),
             (ColumnVector::Text { data, .. }, Value::Text(s)) => data[row].as_str() == s.as_str(),
             (ColumnVector::Blob { data, .. }, Value::Blob(b)) => {
                 data[row].as_slice() == b.as_slice()
             }
             _ => self.get_value(row).sql_cmp(target).is_eq(),
+        }
+    }
+
+    /// Zero-allocation ordering check against an existing `Value` (for Min/Max without cloning).
+    #[inline]
+    fn cmp_value_at(&self, row: usize, other: &Value) -> std::cmp::Ordering {
+        match (self, other) {
+            (ColumnVector::Int64 { data, .. }, Value::Integer(b)) => data[row].cmp(b),
+            (ColumnVector::Float64 { data, .. }, Value::Real(b)) => {
+                Value::Real(data[row]).sql_cmp(&Value::Real(*b))
+            }
+            (ColumnVector::DictText { dict, codes, .. }, Value::Text(b)) => dict
+                .get(codes[row] as usize)
+                .map(|s| s.as_str().cmp(b.as_str()))
+                .unwrap_or(std::cmp::Ordering::Less),
+            (ColumnVector::Text { data, .. }, Value::Text(b)) => data[row].as_str().cmp(b.as_str()),
+            (ColumnVector::Blob { data, .. }, Value::Blob(b)) => {
+                data[row].as_slice().cmp(b.as_slice())
+            }
+            _ => self.get_value(row).sql_cmp(other),
         }
     }
 
@@ -245,53 +307,21 @@ impl ColumnVector {
             return NULL_HASH;
         }
         match self {
-            ColumnVector::Int64 { data, .. } => {
-                hash_value(&Value::Integer(data[row])).unwrap_or(NULL_HASH)
-            }
-            ColumnVector::Float64 { data, .. } => {
-                hash_value(&Value::Real(data[row])).unwrap_or(NULL_HASH)
-            }
+            ColumnVector::Int64 { data, .. } => hash_i64(data[row]),
+            ColumnVector::Float64 { data, .. } => hash_f64(data[row]),
             ColumnVector::DictText { dict, codes, .. } => dict
                 .get(codes[row] as usize)
-                .map(|s| fnv1a_str_hash(s.as_bytes()))
+                .map(|s| hash_str(s))
                 .unwrap_or(NULL_HASH),
-            ColumnVector::Text { data, .. } => fnv1a_str_hash(data[row].as_bytes()),
-            ColumnVector::Blob { data, .. } => fnv1a_blob_hash(&data[row]),
+            ColumnVector::Text { data, .. } => hash_str(&data[row]),
+            ColumnVector::Blob { data, .. } => hash_blob(&data[row]),
         }
     }
 }
 
 #[inline]
-fn splitmix64_local(mut x: u64) -> u64 {
-    x = x.wrapping_add(0x9e3779b97f4a7c15);
-    x = (x ^ (x >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
-    x = (x ^ (x >> 27)).wrapping_mul(0x94d049bb133111eb);
-    x ^ (x >> 31)
-}
-
-#[inline]
-fn fnv1a_str_hash(bytes: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf29ce484222325;
-    for &b in bytes {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    splitmix64_local(h) ^ 0xAAAA_BBBB_CCCC_DDDD
-}
-
-#[inline]
-fn fnv1a_blob_hash(bytes: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf29ce484222325;
-    for &b in bytes {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    splitmix64_local(h) ^ 0xDDDD_EEEE_FFFF_1111
-}
-
-#[inline]
 fn combine_key_hash(acc: u64, h: u64) -> u64 {
-    splitmix64_local(acc ^ h.wrapping_mul(0x9e37_79b9_7f4a_7c15))
+    splitmix64(acc ^ h.wrapping_mul(0x9e37_79b9_7f4a_7c15))
 }
 
 #[inline]
@@ -380,10 +410,16 @@ impl VecAggAcc {
                 },
             ) => {
                 if *hb {
+                    let prev_ra = *ra;
                     *ha = true;
                     *ra |= *rb;
+                    if *ra {
+                        if !prev_ra {
+                            *fa = *ia as f64;
+                        }
+                        *fa += if *rb { *fb } else { *ib as f64 };
+                    }
                     *ia = ia.wrapping_add(*ib);
-                    *fa += *fb;
                 }
             }
             (VecAggAcc::Avg { cnt: ca, sum: sa }, VecAggAcc::Avg { cnt: cb, sum: sb }) => {
@@ -427,6 +463,9 @@ impl VecAggAcc {
                 if let Some(ref cv) = batch.columns[ci] {
                     match cv {
                         ColumnVector::Float64 { data, valid: None } => {
+                            if *has_val && !*is_real {
+                                *sum_f = *sum_i as f64;
+                            }
                             *has_val = true;
                             *is_real = true;
                             *sum_f += data[row];
@@ -434,13 +473,18 @@ impl VecAggAcc {
                         ColumnVector::Int64 { data, valid: None } => {
                             *has_val = true;
                             *sum_i = sum_i.wrapping_add(data[row]);
-                            *sum_f += data[row] as f64;
+                            if *is_real {
+                                *sum_f += data[row] as f64;
+                            }
                         }
                         ColumnVector::Float64 {
                             data,
                             valid: Some(bm),
                         } => {
                             if bm[row] {
+                                if *has_val && !*is_real {
+                                    *sum_f = *sum_i as f64;
+                                }
                                 *has_val = true;
                                 *is_real = true;
                                 *sum_f += data[row];
@@ -453,7 +497,9 @@ impl VecAggAcc {
                             if bm[row] {
                                 *has_val = true;
                                 *sum_i = sum_i.wrapping_add(data[row]);
-                                *sum_f += data[row] as f64;
+                                if *is_real {
+                                    *sum_f += data[row] as f64;
+                                }
                             }
                         }
                         _ => {}
@@ -498,10 +544,11 @@ impl VecAggAcc {
                     if !cv.is_valid(row) {
                         return;
                     }
-                    let v = cv.get_value(row);
                     match best {
-                        None => *best = Some(v),
-                        Some(cur) if v.sql_cmp(cur).is_lt() => *best = Some(v),
+                        None => *best = Some(cv.get_value(row)),
+                        Some(cur) if cv.cmp_value_at(row, cur).is_lt() => {
+                            *best = Some(cv.get_value(row))
+                        }
                         _ => {}
                     }
                 }
@@ -511,15 +558,134 @@ impl VecAggAcc {
                     if !cv.is_valid(row) {
                         return;
                     }
-                    let v = cv.get_value(row);
                     match best {
-                        None => *best = Some(v),
-                        Some(cur) if v.sql_cmp(cur).is_gt() => *best = Some(v),
+                        None => *best = Some(cv.get_value(row)),
+                        Some(cur) if cv.cmp_value_at(row, cur).is_gt() => {
+                            *best = Some(cv.get_value(row))
+                        }
                         _ => {}
                     }
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Column-major dense batch aggregation for global aggregates (auto-vectorizable over &[i64]/&[f64]).
+    pub fn update_batch_dense(&mut self, kind: VecAggKind, batch: &ColumnBatch) {
+        let n = batch.row_count;
+        if n == 0 {
+            return;
+        }
+        match kind {
+            VecAggKind::CountStar => {
+                if let VecAggAcc::Count(c) = self {
+                    *c += n as i64;
+                }
+            }
+            VecAggKind::Count(ci) => {
+                if let (VecAggAcc::Count(c), Some(cv)) = (self, &batch.columns[ci]) {
+                    match cv {
+                        ColumnVector::Int64 { valid: None, .. }
+                        | ColumnVector::Float64 { valid: None, .. }
+                        | ColumnVector::DictText { valid: None, .. }
+                        | ColumnVector::Text { valid: None, .. }
+                        | ColumnVector::Blob { valid: None, .. } => *c += n as i64,
+                        ColumnVector::Int64 { valid: Some(bm), .. }
+                        | ColumnVector::Float64 { valid: Some(bm), .. }
+                        | ColumnVector::DictText { valid: Some(bm), .. }
+                        | ColumnVector::Text { valid: Some(bm), .. }
+                        | ColumnVector::Blob { valid: Some(bm), .. } => {
+                            *c += bm.iter().filter(|&&b| b).count() as i64;
+                        }
+                    }
+                }
+            }
+            VecAggKind::Sum(ci) => {
+                if let Some(cv) = &batch.columns[ci] {
+                    match (self, cv) {
+                        (
+                            VecAggAcc::Sum {
+                                has_val,
+                                is_real,
+                                sum_i,
+                                sum_f,
+                            },
+                            ColumnVector::Int64 { data, valid: None },
+                        ) => {
+                            let mut acc = 0i64;
+                            for &v in data {
+                                acc = acc.wrapping_add(v);
+                            }
+                            *has_val = true;
+                            *sum_i = sum_i.wrapping_add(acc);
+                            if *is_real {
+                                *sum_f += acc as f64;
+                            }
+                        }
+                        (
+                            VecAggAcc::Sum {
+                                has_val,
+                                is_real,
+                                sum_i,
+                                sum_f,
+                            },
+                            ColumnVector::Float64 { data, valid: None },
+                        ) => {
+                            if *has_val && !*is_real {
+                                *sum_f = *sum_i as f64;
+                            }
+                            let mut acc = 0.0f64;
+                            for &v in data {
+                                acc += v;
+                            }
+                            *has_val = true;
+                            *is_real = true;
+                            *sum_f += acc;
+                        }
+                        (acc, _) => {
+                            for row in 0..n {
+                                acc.update_batch(kind, batch, row);
+                            }
+                        }
+                    }
+                }
+            }
+            VecAggKind::Avg(ci) => {
+                if let Some(cv) = &batch.columns[ci] {
+                    match (self, cv) {
+                        (VecAggAcc::Avg { cnt, sum }, ColumnVector::Int64 { data, valid: None }) => {
+                            let mut acc = 0.0f64;
+                            for &v in data {
+                                acc += v as f64;
+                            }
+                            *cnt += data.len() as u64;
+                            *sum += acc;
+                        }
+                        (
+                            VecAggAcc::Avg { cnt, sum },
+                            ColumnVector::Float64 { data, valid: None },
+                        ) => {
+                            let mut acc = 0.0f64;
+                            for &v in data {
+                                acc += v;
+                            }
+                            *cnt += data.len() as u64;
+                            *sum += acc;
+                        }
+                        (acc, _) => {
+                            for row in 0..n {
+                                acc.update_batch(kind, batch, row);
+                            }
+                        }
+                    }
+                }
+            }
+            VecAggKind::Min(_) | VecAggKind::Max(_) => {
+                for row in 0..n {
+                    self.update_batch(kind, batch, row);
+                }
+            }
         }
     }
 
@@ -765,6 +931,15 @@ impl VectorGroupTable {
             return;
         }
 
+        // Fast dense global aggregation: zero SelectionVector allocation, column-major loops!
+        if self.group_cols.is_empty() && bound_filter.is_none() && deleted_slots.is_empty() {
+            let accs = self.global_group.as_mut().unwrap();
+            for (acc, &kind) in accs.iter_mut().zip(&self.agg_kinds) {
+                acc.update_batch_dense(kind, batch);
+            }
+            return;
+        }
+
         // Build tight SelectionVector of surviving row indices!
         let mut sel: Vec<usize> = Vec::with_capacity(batch.row_count);
         let mut del_idx = 0usize;
@@ -800,8 +975,8 @@ impl VectorGroupTable {
         // GLOBAL GROUPING (0 group columns)
         if self.group_cols.is_empty() {
             let accs = self.global_group.as_mut().unwrap();
-            for &row in &sel {
-                for (acc, &kind) in accs.iter_mut().zip(&self.agg_kinds) {
+            for (acc, &kind) in accs.iter_mut().zip(&self.agg_kinds) {
+                for &row in &sel {
                     acc.update_batch(kind, batch, row);
                 }
             }
@@ -811,102 +986,131 @@ impl VectorGroupTable {
         // SINGLE-COLUMN GROUPING (preserves L1 flat-array DictText fast path!)
         if self.group_cols.len() == 1 {
             let gc = self.group_cols[0];
-            if let Some(ColumnVector::DictText { dict, codes, valid }) = &batch.columns[gc] {
-                let dlen = dict.len();
-                let mut local: Vec<Vec<VecAggAcc>> = (0..dlen)
-                    .map(|_| self.agg_kinds.iter().map(|&k| VecAggAcc::new(k)).collect())
-                    .collect();
-                let mut touched = vec![false; dlen];
-
-                if let Some(bm) = valid {
+            match &batch.columns[gc] {
+                None => {
+                    // Missing/all-NULL column routes into `null_group` so NULL is never duplicated in `multi_groups`.
+                    let accs = self.null_group.get_or_insert_with(|| {
+                        self.agg_kinds.iter().map(|&k| VecAggAcc::new(k)).collect()
+                    });
                     for &row in &sel {
-                        if !bm[row] {
-                            let accs = self.null_group.get_or_insert_with(|| {
-                                self.agg_kinds.iter().map(|&k| VecAggAcc::new(k)).collect()
-                            });
-                            for (acc, &kind) in accs.iter_mut().zip(&self.agg_kinds) {
-                                acc.update_batch(kind, batch, row);
-                            }
-                        } else {
-                            let code = codes[row] as usize;
-                            touched[code] = true;
-                            let accs = &mut local[code];
-                            for (acc, &kind) in accs.iter_mut().zip(&self.agg_kinds) {
-                                acc.update_batch(kind, batch, row);
-                            }
-                        }
-                    }
-                } else {
-                    for &row in &sel {
-                        let code = codes[row] as usize;
-                        touched[code] = true;
-                        let accs = &mut local[code];
                         for (acc, &kind) in accs.iter_mut().zip(&self.agg_kinds) {
                             acc.update_batch(kind, batch, row);
                         }
                     }
+                    return;
                 }
+                Some(ColumnVector::DictText { dict, codes, valid }) => {
+                    let dlen = dict.len();
+                    let mut local: Vec<Option<Vec<VecAggAcc>>> = vec![None; dlen];
+                    let mut touched: Vec<usize> = Vec::new();
 
-                for code in 0..dlen {
-                    if !touched[code] {
-                        continue;
-                    }
-                    let key = &dict[code];
-                    if let Some(existing) = self.str_groups.get_mut(key.as_str()) {
-                        for (ga, la) in existing.iter_mut().zip(&local[code]) {
-                            ga.merge_from(la);
-                        }
-                    } else {
-                        self.str_groups.insert(key.clone(), local[code].clone());
-                    }
-                }
-                return;
-            }
-
-            if matches!(
-                batch.columns[gc],
-                Some(ColumnVector::Text { .. }) | Some(ColumnVector::Int64 { .. })
-            ) {
-                for &row in &sel {
-                    let accs: &mut Vec<VecAggAcc> = match &batch.columns[gc] {
-                        Some(ColumnVector::Text { data, valid }) => {
-                            if !valid.as_ref().map(|v| v[row]).unwrap_or(true) {
-                                self.null_group.get_or_insert_with(|| {
+                    if let Some(bm) = valid {
+                        for &row in &sel {
+                            let code = codes[row] as usize;
+                            if !bm[row] || code >= dlen {
+                                let accs = self.null_group.get_or_insert_with(|| {
                                     self.agg_kinds.iter().map(|&k| VecAggAcc::new(k)).collect()
-                                })
+                                });
+                                for (acc, &kind) in accs.iter_mut().zip(&self.agg_kinds) {
+                                    acc.update_batch(kind, batch, row);
+                                }
                             } else {
-                                let key = &data[row];
-                                if let Some(existing) = self.str_groups.get_mut(key.as_str()) {
-                                    existing
-                                } else {
-                                    let fresh: Vec<VecAggAcc> = self
-                                        .agg_kinds
-                                        .iter()
-                                        .map(|&k| VecAggAcc::new(k))
-                                        .collect();
-                                    self.str_groups.entry(key.clone()).or_insert(fresh)
+                                let slot = &mut local[code];
+                                if slot.is_none() {
+                                    touched.push(code);
+                                    *slot = Some(
+                                        self.agg_kinds.iter().map(|&k| VecAggAcc::new(k)).collect(),
+                                    );
+                                }
+                                let accs = slot.as_mut().unwrap();
+                                for (acc, &kind) in accs.iter_mut().zip(&self.agg_kinds) {
+                                    acc.update_batch(kind, batch, row);
                                 }
                             }
                         }
-                        Some(ColumnVector::Int64 { data, valid }) => {
-                            if !valid.as_ref().map(|v| v[row]).unwrap_or(true) {
-                                self.null_group.get_or_insert_with(|| {
+                    } else {
+                        for &row in &sel {
+                            let code = codes[row] as usize;
+                            if code >= dlen {
+                                let accs = self.null_group.get_or_insert_with(|| {
                                     self.agg_kinds.iter().map(|&k| VecAggAcc::new(k)).collect()
-                                })
-                            } else {
-                                let k = data[row];
-                                self.int_groups.entry(k).or_insert_with(|| {
-                                    self.agg_kinds.iter().map(|&ak| VecAggAcc::new(ak)).collect()
-                                })
+                                });
+                                for (acc, &kind) in accs.iter_mut().zip(&self.agg_kinds) {
+                                    acc.update_batch(kind, batch, row);
+                                }
+                                continue;
+                            }
+                            let slot = &mut local[code];
+                            if slot.is_none() {
+                                touched.push(code);
+                                *slot = Some(
+                                    self.agg_kinds.iter().map(|&k| VecAggAcc::new(k)).collect(),
+                                );
+                            }
+                            let accs = slot.as_mut().unwrap();
+                            for (acc, &kind) in accs.iter_mut().zip(&self.agg_kinds) {
+                                acc.update_batch(kind, batch, row);
                             }
                         }
-                        _ => unreachable!(),
-                    };
-                    for (acc, &kind) in accs.iter_mut().zip(&self.agg_kinds) {
-                        acc.update_batch(kind, batch, row);
                     }
+
+                    for code in touched {
+                        let local_accs = local[code].take().unwrap();
+                        let key = &dict[code];
+                        if let Some(existing) = self.str_groups.get_mut(key.as_str()) {
+                            for (ga, la) in existing.iter_mut().zip(&local_accs) {
+                                ga.merge_from(la);
+                            }
+                        } else {
+                            self.str_groups.insert(key.clone(), local_accs);
+                        }
+                    }
+                    return;
                 }
-                return;
+                Some(ColumnVector::Text { data, valid }) => {
+                    for &row in &sel {
+                        let accs = if !valid.as_ref().map(|v| v[row]).unwrap_or(true) {
+                            self.null_group.get_or_insert_with(|| {
+                                self.agg_kinds.iter().map(|&k| VecAggAcc::new(k)).collect()
+                            })
+                        } else {
+                            let key = &data[row];
+                            if let Some(existing) = self.str_groups.get_mut(key.as_str()) {
+                                existing
+                            } else {
+                                let fresh: Vec<VecAggAcc> =
+                                    self.agg_kinds.iter().map(|&k| VecAggAcc::new(k)).collect();
+                                self.str_groups.entry(key.clone()).or_insert(fresh)
+                            }
+                        };
+                        for (acc, &kind) in accs.iter_mut().zip(&self.agg_kinds) {
+                            acc.update_batch(kind, batch, row);
+                        }
+                    }
+                    return;
+                }
+                Some(ColumnVector::Int64 { data, valid }) => {
+                    for &row in &sel {
+                        let accs = if !valid.as_ref().map(|v| v[row]).unwrap_or(true) {
+                            self.null_group.get_or_insert_with(|| {
+                                self.agg_kinds.iter().map(|&k| VecAggAcc::new(k)).collect()
+                            })
+                        } else {
+                            let k = data[row];
+                            self.int_groups.entry(k).or_insert_with(|| {
+                                self.agg_kinds.iter().map(|&ak| VecAggAcc::new(ak)).collect()
+                            })
+                        };
+                        for (acc, &kind) in accs.iter_mut().zip(&self.agg_kinds) {
+                            acc.update_batch(kind, batch, row);
+                        }
+                    }
+                    return;
+                }
+                Some(_) => {
+                    // Float64 / Blob single-column grouping falls through to multi_groups below;
+                    // route NULLs to null_group only if null_group is already used, otherwise keep in multi_groups.
+                }
             }
         }
 
@@ -1096,7 +1300,27 @@ impl VectorGroupTable {
             ));
         }
         if let Some(accs) = self.null_group {
-            out.push((vec![Value::Null], accs.iter().map(|a| a.finalize()).collect()));
+            if self.multi_groups.is_empty() {
+                out.push((vec![Value::Null], accs.iter().map(|a| a.finalize()).collect()));
+            } else {
+                // Merge into multi_groups so [Value::Null] can never be emitted twice.
+                let mut merged = self.multi_groups;
+                let h = hash_value_tuple(&[Value::Null]);
+                let bucket = merged.entry(h).or_default();
+                if let Some((_, existing)) = bucket.iter_mut().find(|(ek, _)| ek.len() == 1 && ek[0].is_null()) {
+                    for (ea, na) in existing.iter_mut().zip(&accs) {
+                        ea.merge_from(na);
+                    }
+                } else {
+                    bucket.push((vec![Value::Null], accs));
+                }
+                for (_, entries) in merged {
+                    for (key, accs) in entries {
+                        out.push((key, accs.iter().map(|a| a.finalize()).collect()));
+                    }
+                }
+                return out;
+            }
         }
         for (_, entries) in self.multi_groups {
             for (key, accs) in entries {

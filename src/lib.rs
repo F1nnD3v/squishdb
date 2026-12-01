@@ -255,7 +255,6 @@ struct TxState {
 
 pub struct Database {
     path: PathBuf,
-    _lock: Option<OsFileLock>,
     read_only: bool,
     mvcc_sandbox: bool,
     mvcc_managed: bool,
@@ -271,6 +270,9 @@ pub struct Database {
     active_tx: Option<TxState>,
     next_internal_sp: u64,
     dirty: bool,
+    // Declared LAST so Rust drops `storage` and `wal` handles BEFORE releasing OS file locks.
+    _mvcc_snap_lock: Option<OsFileLock>,
+    _lock: Option<OsFileLock>,
 }
 
 pub fn sort_rows_by_cluster(schema: &TableSchema, rows: &mut [Row]) {
@@ -308,6 +310,18 @@ impl Database {
     pub fn open_readonly<P: AsRef<Path>>(path: P) -> Result<Self> {
         let path_buf = path.as_ref().to_path_buf();
         let lock = OsFileLock::try_acquire(&path_buf, false)?;
+        // Hold a shared snapshot lock on `<db>-mvcc.snap.lock` when accessible so a concurrent
+        // `SharedDatabase::vacuum()` cannot replace `.sqdb` while this read-only handle is open.
+        let snap_lock_path = {
+            let mut os = path_buf.as_os_str().to_os_string();
+            os.push("-mvcc.snap.lock");
+            PathBuf::from(os)
+        };
+        let mvcc_snap_lock = match OsFileLock::try_acquire_path(snap_lock_path, &path_buf, false) {
+            Ok(l) => Some(l),
+            Err(Error::Busy(msg)) => return Err(Error::Busy(msg)),
+            Err(_) => None, // Read-only directory without an existing snap lock file.
+        };
         let (storage, catalog) = StorageFile::open_readonly(&path_buf)?;
         let mut wal = WalFile::open_readonly(&path_buf)?;
         let frames = wal.read_frames(storage.superblock.generation)?;
@@ -316,7 +330,6 @@ impl Database {
 
         let mut db = Database {
             path: path_buf,
-            _lock: Some(lock),
             read_only: true,
             mvcc_sandbox: false,
             mvcc_managed: false,
@@ -332,6 +345,8 @@ impl Database {
             active_tx: None,
             next_internal_sp: 0,
             dirty: false,
+            _mvcc_snap_lock: mvcc_snap_lock,
+            _lock: Some(lock),
         };
 
         if !frames.is_empty() {
@@ -350,7 +365,10 @@ impl Database {
         let (storage, catalog) = StorageFile::open(&path_buf)?;
         let mut wal = WalFile::open(&path_buf)?;
         let (frames, wal_offset) = wal.read_frames_from(storage.superblock.generation, 0)?;
-        if wal.file_len() > wal_offset {
+        if frames.is_empty() && wal.file_len() > 0 {
+            // All WAL frames were strictly older than current_gen (or corrupt); reset stale WAL.
+            wal.truncate_to(0)?;
+        } else if wal.file_len() > wal_offset {
             wal.truncate_to(wal_offset)?;
         }
         let cache_cap = options.cache_pages;
@@ -360,7 +378,6 @@ impl Database {
 
         let mut db = Database {
             path: path_buf,
-            _lock: Some(lock),
             read_only: false,
             mvcc_sandbox: false,
             mvcc_managed: false,
@@ -376,6 +393,8 @@ impl Database {
             active_tx: None,
             next_internal_sp: 0,
             dirty: migrated,
+            _mvcc_snap_lock: None,
+            _lock: Some(lock),
         };
 
         if !frames.is_empty() {
@@ -402,8 +421,11 @@ impl Database {
         let lock = OsFileLock::try_acquire(&path_buf, false)?;
         let (storage, catalog) = StorageFile::open(&path_buf)?;
         let mut wal = WalFile::open(&path_buf)?;
-        let (frames, wal_offset) = wal.read_frames_from(storage.superblock.generation, 0)?;
-        if wal.file_len() > wal_offset {
+        let (frames, mut wal_offset) = wal.read_frames_from(storage.superblock.generation, 0)?;
+        if frames.is_empty() && wal.file_len() > 0 {
+            wal.truncate_to(0)?;
+            wal_offset = 0;
+        } else if wal.file_len() > wal_offset {
             wal.truncate_to(wal_offset)?;
         }
         let cache_cap = options.cache_pages;
@@ -413,7 +435,6 @@ impl Database {
 
         let mut db = Database {
             path: path_buf,
-            _lock: Some(lock),
             read_only: false,
             mvcc_sandbox: false,
             mvcc_managed: true,
@@ -429,6 +450,8 @@ impl Database {
             active_tx: None,
             next_internal_sp: 0,
             dirty: migrated,
+            _mvcc_snap_lock: None,
+            _lock: Some(lock),
         };
 
         if !frames.is_empty() {
@@ -443,12 +466,18 @@ impl Database {
         Ok((db, wal_offset))
     }
 
+    pub(crate) fn close_idle_storage_handle(&mut self) {
+        self.storage.close_idle_handle();
+    }
+
     /// Refreshes an MVCC-managed canonical `Database` from disk after another process commits,
     /// checkpoints, or vacuums. Uses O(delta) WAL tail replay when superblock generation is unchanged.
+    /// Only truncates a torn WAL tail when `allow_wal_truncate` is true (caller holds exclusive commit lock).
     pub(crate) fn sync_from_disk_mvcc(
         &mut self,
         wal_offset: &mut u64,
         force_reload: bool,
+        allow_wal_truncate: bool,
     ) -> Result<()> {
         let disk_gen = StorageFile::read_latest_generation(&self.path)?;
         let cur_wal_len = self.wal.file_len();
@@ -481,7 +510,7 @@ impl Database {
                     self.apply_wal_op_in_memory(op)?;
                 }
             }
-            if cur_wal_len > new_off {
+            if allow_wal_truncate && cur_wal_len > new_off {
                 let _ = self.wal.truncate_to(new_off);
             }
             *wal_offset = new_off;
@@ -504,12 +533,24 @@ impl Database {
         self.storage.superblock.generation
     }
 
+    pub(crate) fn maybe_auto_checkpoint_mvcc(&mut self) -> Result<()> {
+        self.maybe_auto_checkpoint()
+    }
+
     /// Creates a lightweight MVCC snapshot copy (called by `SharedDatabase`).
     pub(crate) fn snapshot_for_mvcc(
         &self,
-    ) -> (PathBuf, Catalog, HashMap<String, Vec<Row>>, DbOptions, bool) {
+    ) -> (
+        PathBuf,
+        storage::Superblock,
+        Catalog,
+        HashMap<String, Vec<Row>>,
+        DbOptions,
+        bool,
+    ) {
         (
             self.path.clone(),
+            self.storage.superblock.clone(),
             self.catalog.clone(),
             self.hot_buffers.clone(),
             self.options.clone(),
@@ -517,16 +558,18 @@ impl Database {
         )
     }
 
-    /// Opens an isolated MVCC sandbox against immutable on-disk PAX pages (no OS lock).
+    /// Opens an isolated MVCC sandbox against immutable on-disk PAX pages (no OS lock,
+    /// and skips redundant catalog decompression by reusing the snapshot superblock).
     pub(crate) fn from_mvcc_snapshot(
         path: PathBuf,
+        superblock: storage::Superblock,
         catalog: Catalog,
         hot_buffers: HashMap<String, Vec<Row>>,
         options: DbOptions,
         foreign_keys_enabled: bool,
         read_only: bool,
     ) -> Result<Self> {
-        let (storage, _) = StorageFile::open_readonly(&path)?;
+        let storage = StorageFile::open_data_handle_readonly(&path, superblock)?;
         let wal = WalFile::open_readonly(&path)?;
         let cache_cap = options.cache_pages;
         let idx_cap = options.index_cache_blocks;
@@ -535,7 +578,6 @@ impl Database {
         let pool = ParallelPool::new(1);
         Ok(Database {
             path,
-            _lock: None,
             read_only,
             mvcc_sandbox: true,
             mvcc_managed: false,
@@ -551,6 +593,8 @@ impl Database {
             active_tx: None,
             next_internal_sp: 0,
             dirty: false,
+            _mvcc_snap_lock: None,
+            _lock: None,
         })
     }
 
@@ -719,6 +763,13 @@ impl Database {
                             }
                         }
                         let old_ids: HashSet<i64> = rows.iter().map(|r| r.rowid).collect();
+                        let old_parent_rows = if self.foreign_keys_enabled
+                            && !self.find_referencing_fks(&schema.name).is_empty()
+                        {
+                            self.fetch_rows_by_ids(&schema.name, &old_ids)?
+                        } else {
+                            Vec::new()
+                        };
                         self.check_row_constraints(&schema, &rows)?;
                         self.check_unique_constraints(
                             &schema.name,
@@ -734,6 +785,9 @@ impl Database {
                             .entry(key)
                             .or_default()
                             .extend(rows.clone());
+                        if !old_parent_rows.is_empty() {
+                            deleted_parent_tables.push((schema.name.clone(), old_parent_rows));
+                        }
                         applied.push(WalOp::UpdateRows {
                             table_name: schema.name,
                             rows,
@@ -744,6 +798,17 @@ impl Database {
                         table_name,
                         column_name,
                     } => {
+                        if self
+                            .catalog
+                            .indexes
+                            .iter()
+                            .any(|i| i.name.eq_ignore_ascii_case(&name))
+                        {
+                            return Err(Error::Busy(format!(
+                                "MVCC conflict: index '{}' already exists",
+                                name
+                            )));
+                        }
                         self.build_index_in_memory(
                             &name,
                             &table_name,
@@ -766,6 +831,17 @@ impl Database {
                         kind,
                         unique,
                     } => {
+                        if self
+                            .catalog
+                            .indexes
+                            .iter()
+                            .any(|i| i.name.eq_ignore_ascii_case(&name))
+                        {
+                            return Err(Error::Busy(format!(
+                                "MVCC conflict: index '{}' already exists",
+                                name
+                            )));
+                        }
                         self.build_index_in_memory(
                             &name,
                             &table_name,
@@ -802,6 +878,19 @@ impl Database {
                         });
                     }
                     WalOp::AddColumn { table_name, column } => {
+                        let idx = self.find_table_idx(&table_name).ok_or_else(|| {
+                            Error::Schema(format!("No such table: '{}'", table_name))
+                        })?;
+                        if self.catalog.tables[idx]
+                            .schema
+                            .col_index(&column.name)
+                            .is_some()
+                        {
+                            return Err(Error::Busy(format!(
+                                "MVCC conflict: column '{}' already exists on '{}'",
+                                column.name, table_name
+                            )));
+                        }
                         self.apply_wal_op_in_memory(WalOp::AddColumn {
                             table_name: table_name.clone(),
                             column: column.clone(),
@@ -814,6 +903,49 @@ impl Database {
                         check_constraints,
                         foreign_keys,
                     } => {
+                        let idx = self.find_table_idx(&table_name).ok_or_else(|| {
+                            Error::Schema(format!("No such table: '{}'", table_name))
+                        })?;
+                        if self.catalog.tables[idx]
+                            .schema
+                            .col_index(&column.name)
+                            .is_some()
+                        {
+                            return Err(Error::Busy(format!(
+                                "MVCC conflict: column '{}' already exists on '{}'",
+                                column.name, table_name
+                            )));
+                        }
+                        let mut candidate_schema = self.catalog.tables[idx].schema.clone();
+                        candidate_schema.columns.push(column.clone());
+                        candidate_schema
+                            .check_constraints
+                            .extend(check_constraints.clone());
+                        candidate_schema
+                            .foreign_keys
+                            .extend(foreign_keys.clone());
+                        self.validate_table_constraints_ddl(&candidate_schema)?;
+
+                        let existing_rows = self.count_rows(&table_name)?;
+                        let has_non_null_default = column
+                            .default_value
+                            .as_ref()
+                            .is_some_and(|v| !v.is_null());
+                        if column.not_null && !has_non_null_default && existing_rows > 0 {
+                            return Err(Error::Schema(
+                                "Cannot ADD COLUMN with NOT NULL and NULL/no DEFAULT to non-empty table"
+                                    .into(),
+                            ));
+                        }
+                        if self.foreign_keys_enabled && existing_rows > 0 && !foreign_keys.is_empty()
+                        {
+                            let mut existing = self.scan_all(&table_name)?;
+                            let fill = column.default_value.clone().unwrap_or(Value::Null);
+                            for r in &mut existing {
+                                r.values.push(fill.clone());
+                            }
+                            self.check_foreign_keys_on_write(&candidate_schema, &existing)?;
+                        }
                         self.apply_wal_op_in_memory(WalOp::AddColumnV5 {
                             table_name: table_name.clone(),
                             column: column.clone(),
@@ -853,7 +985,7 @@ impl Database {
             }
 
             // Post-commit FK integrity check: verify no remaining child row (including one
-            // inserted concurrently by another MVCC writer) still references a deleted parent key.
+            // inserted concurrently by another MVCC writer) still references a deleted/changed parent key.
             if self.foreign_keys_enabled {
                 for (parent_tbl, del_rows) in &deleted_parent_tables {
                     self.verify_no_referencing_children(parent_tbl, del_rows)?;
@@ -871,7 +1003,6 @@ impl Database {
         match res {
             Ok(applied) => {
                 self.dirty = true;
-                self.maybe_auto_checkpoint()?;
                 Ok(applied)
             }
             Err(e) => {
@@ -1004,14 +1135,14 @@ impl Database {
                     .iter()
                     .any(|i| i.name.eq_ignore_ascii_case(&name))
                 {
-                    let _ = self.build_index_in_memory(
+                    self.build_index_in_memory(
                         &name,
                         &table_name,
                         &[column_name],
                         &[false],
                         IndexKind::Hash,
                         false,
-                    );
+                    )?;
                 }
             }
             WalOp::CreateIndexV5 {
@@ -1028,8 +1159,7 @@ impl Database {
                     .iter()
                     .any(|i| i.name.eq_ignore_ascii_case(&name))
                 {
-                    let _ = self
-                        .build_index_in_memory(&name, &table_name, &columns, &desc, kind, unique);
+                    self.build_index_in_memory(&name, &table_name, &columns, &desc, kind, unique)?;
                 }
             }
             WalOp::DropIndex(name) => {
@@ -1108,7 +1238,7 @@ impl Database {
                 new_name,
             } => {
                 if self.find_table_idx(&table_name).is_some() {
-                    let _ = self.apply_rename_column_core(&table_name, &old_name, &new_name);
+                    self.apply_rename_column_core(&table_name, &old_name, &new_name)?;
                 }
             }
         }
@@ -1186,11 +1316,16 @@ impl Database {
             .take()
             .ok_or_else(|| Error::Sql("No active transaction".into()))?;
         if !tx.pending_wal_ops.is_empty() && !self.mvcc_sandbox {
-            self.wal.append_frame(
+            if let Err(e) = self.wal.append_frame(
                 self.storage.superblock.generation,
                 &tx.pending_wal_ops,
                 self.options.sync_wal,
-            )?;
+            ) {
+                self.catalog = tx.snapshot_catalog;
+                self.hot_buffers = tx.snapshot_hot;
+                self.cache.clear();
+                return Err(e);
+            }
             self.dirty = true;
             self.maybe_auto_checkpoint()?;
         }
@@ -1411,7 +1546,7 @@ impl Database {
     pub fn create_table_full(
         &mut self,
         name: &str,
-        columns: Vec<ColumnDef>,
+        mut columns: Vec<ColumnDef>,
         cluster_by: Vec<String>,
         check_constraints: Vec<CheckConstraint>,
         mut foreign_keys: Vec<ForeignKeyDef>,
@@ -1422,6 +1557,29 @@ impl Database {
         }
         if self.find_table_idx(name).is_some() {
             return Err(Error::Schema(format!("Table '{}' already exists", name)));
+        }
+        let mut seen_cols: HashSet<String> = HashSet::with_capacity(columns.len());
+        let mut pk_count = 0usize;
+        for c in &mut columns {
+            let lower = c.name.to_ascii_lowercase();
+            if !seen_cols.insert(lower) {
+                return Err(Error::Schema(format!(
+                    "Duplicate column '{}' in table '{}'",
+                    c.name, name
+                )));
+            }
+            if c.primary_key {
+                pk_count += 1;
+                if pk_count > 1 {
+                    return Err(Error::Schema(format!(
+                        "Table '{}' cannot have multiple PRIMARY KEY columns",
+                        name
+                    )));
+                }
+            }
+            if let Some(ref dv) = c.default_value {
+                c.default_value = Some(dv.coerce_for_column(c.col_type)?);
+            }
         }
         for cb in &cluster_by {
             if !columns.iter().any(|c| c.name.eq_ignore_ascii_case(cb)) {
@@ -1509,19 +1667,35 @@ impl Database {
             column.default_value = Some(dv.coerce_for_column(column.col_type)?);
         }
         let existing_rows = self.count_rows(table_name)?;
+        if column.primary_key
+            && self.catalog.tables[idx]
+                .schema
+                .columns
+                .iter()
+                .any(|c| c.primary_key)
+        {
+            return Err(Error::Schema(format!(
+                "Table '{}' already has a PRIMARY KEY column",
+                table_name
+            )));
+        }
         if column.primary_key && existing_rows > 0 {
             return Err(Error::Schema(
                 "Cannot ADD COLUMN with PRIMARY KEY to non-empty table".into(),
             ));
         }
-        if column.unique && column.default_value.is_some() && existing_rows > 1 {
+        let has_non_null_default = column
+            .default_value
+            .as_ref()
+            .is_some_and(|v| !v.is_null());
+        if column.unique && has_non_null_default && existing_rows > 1 {
             return Err(Error::Schema(
                 "Cannot ADD COLUMN with UNIQUE and non-NULL DEFAULT to table with >1 rows".into(),
             ));
         }
-        if column.not_null && column.default_value.is_none() && existing_rows > 0 {
+        if column.not_null && !has_non_null_default && existing_rows > 0 {
             return Err(Error::Schema(
-                "Cannot ADD COLUMN with NOT NULL and no DEFAULT to non-empty table".into(),
+                "Cannot ADD COLUMN with NOT NULL and no non-NULL DEFAULT to non-empty table".into(),
             ));
         }
         let mut foreign_keys = foreign_keys;
@@ -1965,29 +2139,37 @@ impl Database {
 
         let pages = self.catalog.tables[t_idx].pages.clone();
 
-        // Parallel page scan for index build when >= 4 pages
+        // Parallel page scan for index build when >= 4 pages (1 File handle per shard, not per page!)
         let extracted: Vec<Result<Vec<(Vec<Value>, u64, u32)>>> =
             if pages.len() >= 4 && self.pool.worker_count() > 1 {
                 let path = self.path.clone();
                 let schema_ref = &schema;
                 let needed_ref = &needed;
                 let col_idxs_ref = &col_idxs;
-                self.pool.execute_indexed(&pages, |_, p| {
-                    if p.live_rows() == 0 {
-                        return Ok(Vec::new());
-                    }
+                let pages_ref = &pages;
+                let num_shards = self.pool.worker_count().min(pages.len());
+                let base = pages.len() / num_shards;
+                let rem = pages.len() % num_shards;
+                self.pool.execute_shards(num_shards, |shard, _| {
+                    let start = shard * base + shard.min(rem);
+                    let end = start + base + usize::from(shard < rem);
                     let mut f = File::open(&path)?;
-                    let rows = read_pax_page_from_file(&mut f, schema_ref, p, Some(needed_ref))?;
-                    let mut local = Vec::with_capacity(rows.len());
-                    for (slot, row) in rows.iter().enumerate() {
-                        if p.is_deleted(slot as u32) {
+                    let mut local = Vec::new();
+                    for p in &pages_ref[start..end] {
+                        if p.live_rows() == 0 {
                             continue;
                         }
-                        let key: Vec<Value> = col_idxs_ref
-                            .iter()
-                            .map(|&ci| row.values[ci].clone())
-                            .collect();
-                        local.push((key, p.page_id, slot as u32));
+                        let rows = read_pax_page_from_file(&mut f, schema_ref, p, Some(needed_ref))?;
+                        for (slot, row) in rows.iter().enumerate() {
+                            if p.is_deleted(slot as u32) {
+                                continue;
+                            }
+                            let key: Vec<Value> = col_idxs_ref
+                                .iter()
+                                .map(|&ci| row.values[ci].clone())
+                                .collect();
+                            local.push((key, p.page_id, slot as u32));
+                        }
                     }
                     Ok(local)
                 })
@@ -2167,7 +2349,12 @@ impl Database {
         }
     }
 
-    fn update_indexes_for_new_page(&mut self, schema: &TableSchema, page_id: u64, rows: &[Row]) {
+    fn update_indexes_for_new_page_unsorted(
+        &mut self,
+        schema: &TableSchema,
+        page_id: u64,
+        rows: &[Row],
+    ) {
         for idx in &mut self.catalog.indexes {
             if idx.table_name.eq_ignore_ascii_case(&schema.name) {
                 let col_idxs: Option<Vec<usize>> = idx
@@ -2180,8 +2367,16 @@ impl Database {
                         .iter()
                         .map(|r| cis.iter().map(|&ci| r.values[ci].clone()).collect())
                         .collect();
-                    idx.index_page_tuples(page_id, tuples);
+                    idx.index_page_tuples_unsorted(page_id, tuples);
                 }
+            }
+        }
+    }
+
+    fn sort_pending_indexes_for_table(&mut self, table_name: &str) {
+        for idx in &mut self.catalog.indexes {
+            if idx.table_name.eq_ignore_ascii_case(table_name) {
+                idx.sort_pending();
             }
         }
     }
@@ -2195,28 +2390,44 @@ impl Database {
         let mut by_page: HashMap<u64, Vec<u32>> = HashMap::new();
         let mut blocks_read = 0usize;
 
-        let blocks_meta = self.catalog.indexes[ix_idx].blocks.clone();
-        let pending = self.catalog.indexes[ix_idx].pending_entries.clone();
-        let removed = self.catalog.indexes[ix_idx].removed_pages.clone();
+        // Disjoint field borrows avoid cloning index metadata on every lookup!
+        let ix = &self.catalog.indexes[ix_idx];
+        let storage = &mut self.storage;
+        let index_cache = &mut self.index_cache;
 
         for tuple in key_tuples {
             let target = match hash_key_tuple(tuple) {
                 Some(h) => h,
                 None => continue,
             };
-            if !pending.is_empty() {
-                IndexEntry::search_sorted_slice(&pending, target, &removed, &mut by_page);
+            if !ix.pending_entries.is_empty() {
+                IndexEntry::search_sorted_slice(
+                    &ix.pending_entries,
+                    target,
+                    &ix.removed_pages,
+                    &mut by_page,
+                );
             }
-            let cand_blocks = self.catalog.indexes[ix_idx].candidate_blocks(target);
+            let cand_blocks = ix.candidate_blocks(target);
             for b_i in cand_blocks {
-                let bmeta = &blocks_meta[b_i];
-                if let Some(cached) = self.index_cache.get(bmeta.offset) {
-                    IndexEntry::search_sorted_slice(cached, target, &removed, &mut by_page);
+                let bmeta = &ix.blocks[b_i];
+                if let Some(cached) = index_cache.get(bmeta.offset) {
+                    IndexEntry::search_sorted_slice(
+                        cached,
+                        target,
+                        &ix.removed_pages,
+                        &mut by_page,
+                    );
                 } else {
                     blocks_read += 1;
-                    let decoded = self.storage.read_index_block(bmeta)?;
-                    IndexEntry::search_sorted_slice(&decoded, target, &removed, &mut by_page);
-                    self.index_cache.insert(bmeta.offset, decoded);
+                    let decoded = storage.read_index_block(bmeta)?;
+                    IndexEntry::search_sorted_slice(
+                        &decoded,
+                        target,
+                        &ix.removed_pages,
+                        &mut by_page,
+                    );
+                    index_cache.insert(bmeta.offset, decoded);
                 }
             }
         }
@@ -2236,25 +2447,43 @@ impl Database {
         let mut by_page: HashMap<u64, Vec<u32>> = HashMap::new();
         let mut blocks_read = 0usize;
 
-        let blocks_meta = self.catalog.indexes[ix_idx].btree_blocks.clone();
-        let pending = self.catalog.indexes[ix_idx].pending_btree.clone();
-        let removed = self.catalog.indexes[ix_idx].removed_pages.clone();
-        let desc = self.catalog.indexes[ix_idx].desc.clone();
+        // Disjoint field borrows avoid cloning B-tree directories & pending entries per lookup!
+        let ix = &self.catalog.indexes[ix_idx];
+        let storage = &mut self.storage;
+        let index_cache = &mut self.index_cache;
 
         for spec in specs {
-            if !pending.is_empty() {
-                IndexEntry::search_btree_slice(&pending, spec, &desc, &removed, &mut by_page);
+            if !ix.pending_btree.is_empty() {
+                IndexEntry::search_btree_slice(
+                    &ix.pending_btree,
+                    spec,
+                    &ix.desc,
+                    &ix.removed_pages,
+                    &mut by_page,
+                );
             }
-            let cand_blocks = self.catalog.indexes[ix_idx].candidate_btree_blocks(spec);
+            let cand_blocks = ix.candidate_btree_blocks(spec);
             for b_i in cand_blocks {
-                let bmeta = &blocks_meta[b_i];
-                if let Some(cached) = self.index_cache.get_btree(bmeta.offset) {
-                    IndexEntry::search_btree_slice(cached, spec, &desc, &removed, &mut by_page);
+                let bmeta = &ix.btree_blocks[b_i];
+                if let Some(cached) = index_cache.get_btree(bmeta.offset) {
+                    IndexEntry::search_btree_slice(
+                        cached,
+                        spec,
+                        &ix.desc,
+                        &ix.removed_pages,
+                        &mut by_page,
+                    );
                 } else {
                     blocks_read += 1;
-                    let decoded = self.storage.read_btree_index_block(bmeta)?;
-                    IndexEntry::search_btree_slice(&decoded, spec, &desc, &removed, &mut by_page);
-                    self.index_cache.insert_btree(bmeta.offset, decoded);
+                    let decoded = storage.read_btree_index_block(bmeta)?;
+                    IndexEntry::search_btree_slice(
+                        &decoded,
+                        spec,
+                        &ix.desc,
+                        &ix.removed_pages,
+                        &mut by_page,
+                    );
+                    index_cache.insert_btree(bmeta.offset, decoded);
                 }
             }
         }
@@ -2272,6 +2501,7 @@ impl Database {
         table_name: &str,
         preds: &HashMap<String, ColumnPredicates>,
     ) -> Option<(usize, IndexPlan)> {
+        const MAX_INDEX_IN_TUPLES: usize = 256;
         let mut best: Option<(usize, usize, IndexPlan)> = None; // (score, ix_idx, plan)
 
         for (ix_idx, ix) in self.catalog.indexes.iter().enumerate() {
@@ -2281,12 +2511,18 @@ impl Database {
             match ix.kind {
                 IndexKind::Hash => {
                     // Hash index requires equality on ALL indexed columns
-                    let mut all_eqs: Vec<Vec<Value>> = Vec::with_capacity(ix.columns.len());
+                    let mut all_eqs: Vec<&[Value]> = Vec::with_capacity(ix.columns.len());
                     let mut ok = true;
+                    let mut prod = 1usize;
                     for col in &ix.columns {
                         if let Some(cp) = preds.get(&col.to_ascii_lowercase()) {
                             if let Some(ref eqs) = cp.eq_values {
-                                all_eqs.push(eqs.clone());
+                                prod = prod.saturating_mul(eqs.len());
+                                if prod > MAX_INDEX_IN_TUPLES {
+                                    ok = false;
+                                    break;
+                                }
+                                all_eqs.push(eqs.as_slice());
                                 continue;
                             }
                         }
@@ -2296,18 +2532,15 @@ impl Database {
                     if !ok {
                         continue;
                     }
-                    // Build cartesian product of equality tuples (bounded to avoid blowup)
+                    // Build complete Cartesian product (never truncate, which would silently drop rows!).
                     let mut tuples: Vec<Vec<Value>> = vec![Vec::new()];
                     for vals in &all_eqs {
-                        let mut next = Vec::new();
+                        let mut next = Vec::with_capacity(tuples.len() * vals.len());
                         for pref in &tuples {
-                            for v in vals {
+                            for v in *vals {
                                 let mut t = pref.clone();
                                 t.push(v.clone());
                                 next.push(t);
-                                if next.len() > 256 {
-                                    break;
-                                }
                             }
                         }
                         tuples = next;
@@ -2326,15 +2559,17 @@ impl Database {
                     for col in &ix.columns {
                         if let Some(cp) = preds.get(&col.to_ascii_lowercase()) {
                             if let Some(ref eqs) = cp.eq_values {
-                                let mut next = Vec::new();
+                                if eq_prefixes.len().saturating_mul(eqs.len()) > MAX_INDEX_IN_TUPLES
+                                {
+                                    // Stop extending the prefix here instead of truncating keys.
+                                    break;
+                                }
+                                let mut next = Vec::with_capacity(eq_prefixes.len() * eqs.len());
                                 for pref in &eq_prefixes {
                                     for v in eqs {
                                         let mut t = pref.clone();
                                         t.push(v.clone());
                                         next.push(t);
-                                        if next.len() > 256 {
-                                            break;
-                                        }
                                     }
                                 }
                                 eq_prefixes = next;
@@ -2680,8 +2915,13 @@ impl Database {
                 .collect();
 
             for prow in deleted_rows {
-                let pkey: Vec<&Value> = p_idxs.iter().map(|&i| &prow.values[i]).collect();
-                if pkey.iter().any(|v| v.is_null()) {
+                let pkey_owned: Vec<Value> = p_idxs.iter().map(|&i| prow.values[i].clone()).collect();
+                if pkey_owned.iter().any(|v| v.is_null()) {
+                    continue;
+                }
+                // Skip keys that still exist in the parent table after all ops in this transaction
+                // (e.g. a PK swap or delete + re-insert of the same key).
+                if self.key_exists_in_table(&parent_schema.name, &fk.ref_columns, &pkey_owned, None)? {
                     continue;
                 }
                 for crow in &child_rows {
@@ -2692,12 +2932,12 @@ impl Database {
                     }
                     if c_idxs
                         .iter()
-                        .zip(&pkey)
+                        .zip(&pkey_owned)
                         .all(|(&ci, pv)| crow.values[ci].sql_cmp(pv).is_eq())
                     {
                         return Err(Error::InvalidData(format!(
                             "FOREIGN KEY constraint failed: cannot DELETE from '{}' because '{}' references {:?}",
-                            parent_table, child_table, pkey
+                            parent_table, child_table, pkey_owned
                         )));
                     }
                 }
@@ -2801,16 +3041,28 @@ impl Database {
                 }
                 FkAction::SetNull | FkAction::SetDefault => {
                     let is_null = fk.on_delete == FkAction::SetNull;
+                    let pk_col = child_schema.integer_pk_col();
+                    let mut next_rowid = child_schema.next_rowid;
+                    let mut rowid_changed = false;
                     let mut updated = Vec::with_capacity(matched_children.len());
                     let mut old_ids = HashSet::with_capacity(matched_children.len());
+                    let mut old_ids_vec = Vec::with_capacity(matched_children.len());
+                    let mut child_pairs = Vec::with_capacity(matched_children.len());
                     for mut crow in matched_children {
+                        let orig = crow.clone();
                         old_ids.insert(crow.rowid);
+                        old_ids_vec.push(crow.rowid);
                         for &ci in &c_idxs {
                             let col_def = &child_schema.columns[ci];
                             let new_v = if is_null {
                                 Value::Null
                             } else {
-                                col_def.default_value.clone().unwrap_or(Value::Null)
+                                col_def
+                                    .default_value
+                                    .as_ref()
+                                    .map(|dv| dv.coerce_for_column(col_def.col_type))
+                                    .transpose()?
+                                    .unwrap_or(Value::Null)
                             };
                             if (col_def.not_null || col_def.primary_key) && new_v.is_null() {
                                 return Err(Error::InvalidData(format!(
@@ -2820,6 +3072,18 @@ impl Database {
                             }
                             crow.values[ci] = new_v;
                         }
+                        if let Some(pk_i) = pk_col {
+                            if let Value::Integer(new_pk) = crow.values[pk_i] {
+                                if new_pk != crow.rowid {
+                                    crow.rowid = new_pk;
+                                    rowid_changed = true;
+                                }
+                                if new_pk >= next_rowid {
+                                    next_rowid = new_pk.saturating_add(1);
+                                }
+                            }
+                        }
+                        child_pairs.push((orig, crow.clone()));
                         updated.push(crow);
                     }
                     self.check_row_constraints(&child_schema, &updated)?;
@@ -2829,16 +3093,34 @@ impl Database {
                         &updated,
                         Some(&old_ids),
                     )?;
+                    self.check_foreign_keys_on_write(&child_schema, &updated)?;
+                    if let Some(c_idx) = self.find_table_idx(&child_schema.name) {
+                        self.catalog.tables[c_idx].schema.next_rowid = next_rowid;
+                    }
                     self.mark_rowids_deleted_in_memory(&child_schema.name, &old_ids)?;
                     let ckey = child_schema.name.to_ascii_lowercase();
                     self.hot_buffers
                         .entry(ckey)
                         .or_default()
                         .extend(updated.clone());
-                    self.record_wal_op(WalOp::UpdateRows {
-                        table_name: child_schema.name,
-                        rows: updated,
-                    })?;
+                    if rowid_changed {
+                        self.record_wal_ops(vec![
+                            WalOp::DeleteRowIds {
+                                table_name: child_schema.name.clone(),
+                                rowids: old_ids_vec,
+                            },
+                            WalOp::InsertRows {
+                                table_name: child_schema.name.clone(),
+                                rows: updated,
+                            },
+                        ])?;
+                    } else {
+                        self.record_wal_op(WalOp::UpdateRows {
+                            table_name: child_schema.name.clone(),
+                            rows: updated,
+                        })?;
+                    }
+                    self.enforce_parent_update_cascades(&child_schema.name, &child_pairs)?;
                 }
             }
         }
@@ -2923,20 +3205,28 @@ impl Database {
                     )));
                 }
                 FkAction::Cascade | FkAction::SetNull | FkAction::SetDefault => {
+                    let pk_col = child_schema.integer_pk_col();
+                    let mut next_rowid = child_schema.next_rowid;
+                    let mut rowid_changed = false;
                     let mut updated = Vec::with_capacity(matched.len());
                     let mut old_ids = HashSet::with_capacity(matched.len());
+                    let mut old_ids_vec = Vec::with_capacity(matched.len());
                     let mut child_pairs = Vec::with_capacity(matched.len());
                     for (mut crow, new_k) in matched {
                         let orig = crow.clone();
                         old_ids.insert(crow.rowid);
+                        old_ids_vec.push(crow.rowid);
                         for (pos, &ci) in c_idxs.iter().enumerate() {
                             let col_def = &child_schema.columns[ci];
                             let nv = match fk.on_update {
                                 FkAction::Cascade => new_k[pos].coerce_for_column(col_def.col_type)?,
                                 FkAction::SetNull => Value::Null,
-                                FkAction::SetDefault => {
-                                    col_def.default_value.clone().unwrap_or(Value::Null)
-                                }
+                                FkAction::SetDefault => col_def
+                                    .default_value
+                                    .as_ref()
+                                    .map(|dv| dv.coerce_for_column(col_def.col_type))
+                                    .transpose()?
+                                    .unwrap_or(Value::Null),
                                 _ => unreachable!(),
                             };
                             if (col_def.not_null || col_def.primary_key) && nv.is_null() {
@@ -2946,6 +3236,17 @@ impl Database {
                                 )));
                             }
                             crow.values[ci] = nv;
+                        }
+                        if let Some(pk_i) = pk_col {
+                            if let Value::Integer(new_pk) = crow.values[pk_i] {
+                                if new_pk != crow.rowid {
+                                    crow.rowid = new_pk;
+                                    rowid_changed = true;
+                                }
+                                if new_pk >= next_rowid {
+                                    next_rowid = new_pk.saturating_add(1);
+                                }
+                            }
                         }
                         child_pairs.push((orig, crow.clone()));
                         updated.push(crow);
@@ -2957,16 +3258,33 @@ impl Database {
                         &updated,
                         Some(&old_ids),
                     )?;
+                    self.check_foreign_keys_on_write(&child_schema, &updated)?;
+                    if let Some(c_idx) = self.find_table_idx(&child_schema.name) {
+                        self.catalog.tables[c_idx].schema.next_rowid = next_rowid;
+                    }
                     self.mark_rowids_deleted_in_memory(&child_schema.name, &old_ids)?;
                     let ckey = child_schema.name.to_ascii_lowercase();
                     self.hot_buffers
                         .entry(ckey)
                         .or_default()
                         .extend(updated.clone());
-                    self.record_wal_op(WalOp::UpdateRows {
-                        table_name: child_schema.name.clone(),
-                        rows: updated,
-                    })?;
+                    if rowid_changed {
+                        self.record_wal_ops(vec![
+                            WalOp::DeleteRowIds {
+                                table_name: child_schema.name.clone(),
+                                rowids: old_ids_vec,
+                            },
+                            WalOp::InsertRows {
+                                table_name: child_schema.name.clone(),
+                                rows: updated,
+                            },
+                        ])?;
+                    } else {
+                        self.record_wal_op(WalOp::UpdateRows {
+                            table_name: child_schema.name.clone(),
+                            rows: updated,
+                        })?;
+                    }
                     self.enforce_parent_update_cascades(&child_schema.name, &child_pairs)?;
                 }
             }
@@ -3035,6 +3353,7 @@ impl Database {
             if Some(c_idx) == pk_col
                 && ignore_rowids.is_none()
                 && all_int
+                && current_next_rowid < i64::MAX
                 && min_int_val >= current_next_rowid
             {
                 continue;
@@ -3394,11 +3713,10 @@ impl Database {
         }
 
         let count = rows.len();
+        let saved_next_rowid = self.catalog.tables[idx].schema.next_rowid;
+        let saved_pages_len = self.catalog.tables[idx].pages.len();
         self.catalog.tables[idx].schema.next_rowid = next_rowid;
         let key = schema.name.to_ascii_lowercase();
-        let buf = self.hot_buffers.entry(key).or_default();
-        buf.extend(rows);
-
         let flush_thresh = if schema.cluster_by.is_empty() {
             self.options.page_rows
         } else {
@@ -3406,34 +3724,58 @@ impl Database {
         };
         let page_rows = self.options.page_rows;
         let profile = self.options.compression;
-        if buf.len() >= flush_thresh {
-            let mut to_flush = std::mem::take(buf);
+
+        let combined_len = self.hot_buffers.get(&key).map(|b| b.len()).unwrap_or(0) + rows.len();
+        if combined_len >= flush_thresh {
+            let mut to_flush = self.hot_buffers.remove(&key).unwrap_or_default();
+            let prev_hot_len = to_flush.len();
+            to_flush.extend(rows);
             if !schema.cluster_by.is_empty() {
                 sort_rows_by_cluster(&schema, &mut to_flush);
             }
             let full_len = (to_flush.len() / page_rows) * page_rows;
             let remainder = to_flush.split_off(full_len);
-            *buf = remainder;
 
             let chunks: Vec<&[Row]> = to_flush.chunks(page_rows).collect();
-            if chunks.len() >= 2 && self.pool.worker_count() > 1 {
-                let encoded_pages: Vec<Result<_>> = self
-                    .pool
-                    .execute_indexed(&chunks, |_, chunk| encode_pax_page(&schema, chunk, profile));
-                for (chunk, enc_res) in chunks.into_iter().zip(encoded_pages) {
-                    let meta = self.storage.write_encoded_pax_page(enc_res?)?;
-                    let pid = meta.page_id;
-                    self.catalog.tables[idx].pages.push(meta);
-                    self.update_indexes_for_new_page(&schema, pid, chunk);
+            let write_res: Result<()> = (|| {
+                if chunks.len() >= 2 && self.pool.worker_count() > 1 {
+                    let encoded_pages: Vec<Result<_>> = self
+                        .pool
+                        .execute_indexed(&chunks, |_, chunk| encode_pax_page(&schema, chunk, profile));
+                    for (chunk, enc_res) in chunks.into_iter().zip(encoded_pages) {
+                        let meta = self.storage.write_encoded_pax_page(enc_res?)?;
+                        let pid = meta.page_id;
+                        self.catalog.tables[idx].pages.push(meta);
+                        self.update_indexes_for_new_page_unsorted(&schema, pid, chunk);
+                    }
+                } else {
+                    for chunk in chunks {
+                        let meta = self.storage.write_pax_page(&schema, chunk, profile)?;
+                        let pid = meta.page_id;
+                        self.catalog.tables[idx].pages.push(meta);
+                        self.update_indexes_for_new_page_unsorted(&schema, pid, chunk);
+                    }
                 }
-            } else {
-                for chunk in chunks {
-                    let meta = self.storage.write_pax_page(&schema, chunk, profile)?;
-                    let pid = meta.page_id;
-                    self.catalog.tables[idx].pages.push(meta);
-                    self.update_indexes_for_new_page(&schema, pid, chunk);
+                self.sort_pending_indexes_for_table(&schema.name);
+                Ok(())
+            })();
+
+            if let Err(e) = write_res {
+                // Restore table pages, next_rowid, and pre-existing hot rows on flush failure.
+                self.catalog.tables[idx].pages.truncate(saved_pages_len);
+                self.catalog.tables[idx].schema.next_rowid = saved_next_rowid;
+                to_flush.extend(remainder);
+                to_flush.truncate(prev_hot_len);
+                if !to_flush.is_empty() {
+                    self.hot_buffers.insert(key, to_flush);
                 }
+                return Err(e);
             }
+            if !remainder.is_empty() {
+                self.hot_buffers.insert(key, remainder);
+            }
+        } else {
+            self.hot_buffers.entry(key).or_default().extend(rows);
         }
         self.dirty = true;
         Ok(count)
@@ -3690,36 +4032,32 @@ impl Database {
         let filter_ck = col_key_for(Some(filter_col_idx));
 
         for (pid, slot) in matched_locs {
-            let p_pos = match self.catalog.tables[t_idx]
-                .pages
-                .iter()
-                .position(|p| p.page_id == pid)
-            {
-                Some(p) => p,
-                None => continue,
+            let pages = &self.catalog.tables[t_idx].pages;
+            let p_pos = match pages.binary_search_by_key(&pid, |p| p.page_id) {
+                Ok(p) => p,
+                Err(_) => match pages.iter().position(|p| p.page_id == pid) {
+                    Some(p) => p,
+                    None => continue,
+                },
             };
             if self.catalog.tables[t_idx].pages[p_pos].is_deleted(slot) {
                 continue;
             }
 
             if needs_hash_recheck {
-                let filter_hit = self.cache.get_col(pid, filter_ck).is_some();
-                if filter_hit {
-                    metrics.cache_hits += 1;
-                } else {
-                    let cv = self.storage.read_pax_column(
-                        &self.catalog.tables[t_idx].schema,
-                        &self.catalog.tables[t_idx].pages[p_pos],
-                        Some(filter_col_idx),
-                    )?;
-                    self.cache.insert_col(pid, filter_ck, cv);
-                }
-
+                let prev_hits = self.cache.hits;
+                let storage = &mut self.storage;
+                let schema_ref = &self.catalog.tables[t_idx].schema;
+                let page_meta = &self.catalog.tables[t_idx].pages[p_pos];
                 let matched = self
                     .cache
-                    .get_col(pid, filter_ck)
-                    .map(|cv| cv.eq_value_at(slot as usize, target_val))
-                    .unwrap_or(false);
+                    .get_or_load_col(pid, filter_ck, || {
+                        storage.read_pax_column(schema_ref, page_meta, Some(filter_col_idx))
+                    })?
+                    .eq_value_at(slot as usize, target_val);
+                if self.cache.hits > prev_hits {
+                    metrics.cache_hits += 1;
+                }
                 if !matched {
                     continue;
                 }
@@ -3729,24 +4067,20 @@ impl Database {
             let mut counted_hit = false;
             for &pc in proj_cols {
                 let ck = col_key_for(pc);
-                if self.cache.get_col(pid, ck).is_some() {
-                    if !needs_hash_recheck && !counted_hit {
-                        metrics.cache_hits += 1;
-                        counted_hit = true;
-                    }
-                } else {
-                    let cv = self.storage.read_pax_column(
-                        &self.catalog.tables[t_idx].schema,
-                        &self.catalog.tables[t_idx].pages[p_pos],
-                        pc,
-                    )?;
-                    self.cache.insert_col(pid, ck, cv);
-                }
+                let prev_hits = self.cache.hits;
+                let storage = &mut self.storage;
+                let schema_ref = &self.catalog.tables[t_idx].schema;
+                let page_meta = &self.catalog.tables[t_idx].pages[p_pos];
                 let v = self
                     .cache
-                    .get_col(pid, ck)
-                    .unwrap()
+                    .get_or_load_col(pid, ck, || {
+                        storage.read_pax_column(schema_ref, page_meta, pc)
+                    })?
                     .get_value(slot as usize);
+                if self.cache.hits > prev_hits && !needs_hash_recheck && !counted_hit {
+                    metrics.cache_hits += 1;
+                    counted_hit = true;
+                }
                 row_vals.push(v);
             }
             out_rows.push(row_vals);
@@ -4021,7 +4355,6 @@ impl Database {
             deleted_count += before - hot.len();
         }
 
-        let no_cols = vec![false; schema.columns.len()];
         let num_pages = self.catalog.tables[idx].pages.len();
         for p_idx in 0..num_pages {
             let p_meta = self.catalog.tables[idx].pages[p_idx].clone();
@@ -4034,13 +4367,14 @@ impl Database {
             if !any_in_range {
                 continue;
             }
-            let rows = self
-                .storage
-                .read_pax_page(&schema, &p_meta, Some(&no_cols))?;
-            let pm = &mut self.catalog.tables[idx].pages[p_idx];
-            for (slot, r) in rows.iter().enumerate() {
-                if target_rowids.contains(&r.rowid) && pm.mark_deleted(slot as u32) {
-                    deleted_count += 1;
+            // Read ONLY the rowids column chunk instead of reading & CRC-hashing the whole page!
+            let rowids_cv = self.storage.read_pax_column(&schema, &p_meta, None)?;
+            if let ColumnVector::Int64 { data: rowids, .. } = rowids_cv {
+                let pm = &mut self.catalog.tables[idx].pages[p_idx];
+                for (slot, &rid) in rowids.iter().enumerate() {
+                    if target_rowids.contains(&rid) && pm.mark_deleted(slot as u32) {
+                        deleted_count += 1;
+                    }
                 }
             }
         }
@@ -4173,7 +4507,18 @@ impl Database {
         self.check_unique_constraints(&canonical, &schema, &updated_rows, Some(&old_ids))?;
         self.check_foreign_keys_on_write(&schema, &updated_rows)?;
 
-        let has_refs = self.foreign_keys_enabled && !self.find_referencing_fks(&canonical).is_empty();
+        let ref_fks = if self.foreign_keys_enabled {
+            self.find_referencing_fks(&canonical)
+        } else {
+            Vec::new()
+        };
+        let has_refs = ref_fks.iter().any(|(_, fk)| {
+            fk.ref_columns.iter().any(|rc| {
+                schema
+                    .col_index(rc)
+                    .is_some_and(|rci| assign_indices.iter().any(|&(aci, _)| aci == rci))
+            })
+        });
         if has_refs {
             let sp_name = self.alloc_internal_savepoint("fk_upd");
             self.savepoint(&sp_name)?;
@@ -4281,6 +4626,22 @@ impl Database {
                 "Cannot checkpoint while a transaction is active".into(),
             ));
         }
+        let saved_catalog = self.catalog.clone();
+        let saved_hot = self.hot_buffers.clone();
+        let saved_sb = self.storage.superblock.clone();
+        let res = self.checkpoint_inner();
+        if let Err(e) = res {
+            self.catalog = saved_catalog;
+            self.hot_buffers = saved_hot;
+            self.storage.superblock = saved_sb;
+            self.cache.clear();
+            self.index_cache.clear();
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    fn checkpoint_inner(&mut self) -> Result<()> {
         let page_rows = self.options.page_rows;
         let profile = self.options.compression;
 
@@ -4342,14 +4703,14 @@ impl Database {
                         let meta = self.storage.write_encoded_pax_page(enc_res?)?;
                         let pid = meta.page_id;
                         self.catalog.tables[t_idx].pages.push(meta);
-                        self.update_indexes_for_new_page(&schema, pid, chunk);
+                        self.update_indexes_for_new_page_unsorted(&schema, pid, chunk);
                     }
                 } else {
                     for chunk in chunks {
                         let meta = self.storage.write_pax_page(&schema, chunk, profile)?;
                         let pid = meta.page_id;
                         self.catalog.tables[t_idx].pages.push(meta);
-                        self.update_indexes_for_new_page(&schema, pid, chunk);
+                        self.update_indexes_for_new_page_unsorted(&schema, pid, chunk);
                     }
                 }
             }
@@ -4425,7 +4786,7 @@ impl Database {
                                     .iter()
                                     .map(|r| cis.iter().map(|&ci| r.values[ci].clone()).collect())
                                     .collect();
-                                ix.index_page_tuples(pid, tuples);
+                                ix.index_page_tuples_unsorted(pid, tuples);
                             }
                         }
                     }
@@ -4444,7 +4805,7 @@ impl Database {
                                     .iter()
                                     .map(|r| cis.iter().map(|&ci| r.values[ci].clone()).collect())
                                     .collect();
-                                ix.index_page_tuples(pid, tuples);
+                                ix.index_page_tuples_unsorted(pid, tuples);
                             }
                         }
                     }
@@ -4458,8 +4819,9 @@ impl Database {
             });
         }
 
-        // Write clean sorted on-disk index leaf blocks into the fresh compacted file
+        // Sort each rebuilt index ONCE (O(N log N) instead of O(P^2 R log(PR))) and write blocks.
         for ix in &mut new_indexes {
+            ix.sort_pending();
             match ix.kind {
                 IndexKind::Hash => {
                     let entries = std::mem::take(&mut ix.pending_entries);
