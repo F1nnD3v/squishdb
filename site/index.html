@@ -1,0 +1,315 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SquishDB, a single-file SQL database with compressed columns</title>
+  <meta name="description" content="SquishDB is a single-file embedded SQL database in pure Rust. 150,000 IoT rows take 0.40 MB, against 7.82 MB in a vacuumed SQLite file.">
+  <link rel="canonical" href="https://f1nnd3v.github.io/squishdb/">
+  <meta name="theme-color" content="#0d1117">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="SquishDB">
+  <meta property="og:title" content="SquishDB, a single-file SQL database with compressed columns">
+  <meta property="og:description" content="An embedded SQL database in pure Rust. 150,000 IoT rows take 0.40 MB, against 7.82 MB in a vacuumed SQLite file.">
+  <meta property="og:url" content="https://f1nnd3v.github.io/squishdb/">
+  <meta property="og:image" content="https://f1nnd3v.github.io/squishdb/assets/social-preview.png">
+  <meta property="og:image:width" content="1280">
+  <meta property="og:image:height" content="640">
+  <meta property="og:image:alt" content="SquishDB, a single-file embedded SQL database written in Rust">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="SquishDB, a single-file SQL database with compressed columns">
+  <meta name="twitter:description" content="An embedded SQL database in pure Rust. 150,000 IoT rows take 0.40 MB, against 7.82 MB in a vacuumed SQLite file.">
+  <meta name="twitter:image" content="https://f1nnd3v.github.io/squishdb/assets/social-preview.png">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%230d1117'/%3E%3Crect x='3' y='3' width='10' height='3' fill='%236e7681'/%3E%3Crect x='3' y='8' width='4' height='5' fill='%232ea043'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="styles.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="site-header">
+    <div class="wrap">
+      <a class="brand" href="./" aria-current="page">SquishDB</a>
+      <nav aria-label="Main">
+        <a href="how-it-works.html">How it works</a>
+        <a href="https://github.com/F1nnD3v/squishdb/blob/main/docs/GUIDE.md">Guide</a>
+        <a href="https://github.com/F1nnD3v/squishdb/blob/main/docs/BINDINGS.md">Bindings</a>
+        <a href="https://github.com/F1nnD3v/squishdb">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main" class="wrap">
+    <div class="hero">
+      <div class="title-row">
+        <h1>SquishDB</h1>
+        <span class="badge">v0.5.0-alpha.2</span>
+      </div>
+      <p class="lede">SquishDB is a single-file embedded SQL database written in pure Rust. It stores rows in 4,096-row columnar pages and compresses each column with a lossless codec chosen for its data.</p>
+      <div class="actions">
+        <a class="button primary" href="https://github.com/F1nnD3v/squishdb">View on GitHub</a>
+        <a class="button" href="https://github.com/F1nnD3v/squishdb/releases">Download binary</a>
+        <a class="button" href="how-it-works.html">Read how it works</a>
+      </div>
+
+      <figure class="scale">
+        <figcaption>The same 150,000 IoT sensor rows on disk, drawn to scale</figcaption>
+        <dl>
+          <div>
+            <dt>SQLite, vacuumed</dt>
+            <dd style="--share: 1; --bar: var(--gray)">7.82 MB</dd>
+          </div>
+          <div>
+            <dt>Parquet, Zstd level 9</dt>
+            <dd style="--share: 0.1923; --bar: var(--amber)">1.50 MB</dd>
+          </div>
+          <div>
+            <dt>SquishDB, clustered by device and time</dt>
+            <dd style="--share: 0.0514; --bar: var(--green)">0.40 MB</dd>
+          </div>
+        </dl>
+      </figure>
+    </div>
+
+    <dl class="metrics">
+      <div>
+        <dt>smaller than vacuumed SQLite on 150,000 clustered IoT rows</dt>
+        <dd>19.4x</dd>
+      </div>
+      <div>
+        <dt>faster than SQLite on a filtered GROUP BY over 100,000 rows</dt>
+        <dd>9.47x</dd>
+      </div>
+      <div>
+        <dt>rows per second in a 50,000-row bulk load with checkpoint</dt>
+        <dd>2.28M</dd>
+      </div>
+      <div>
+        <dt>Linux x86_64 download, which unpacks to one 3.4 MB pure-Rust binary</dt>
+        <dd>~1.5 MB</dd>
+      </div>
+    </dl>
+
+    <section id="benchmarks" aria-labelledby="benchmarks-title">
+      <h2 id="benchmarks-title">Benchmarks</h2>
+      <p>Repetitive structured data shrinks the most. Random UUIDs shrink by 1.9x, and random bytes barely shrink at all. All datasets are synthetic, and the generators are in the <a href="https://github.com/F1nnD3v/squishdb/tree/main/benchmarks">benchmarks folder</a>.</p>
+
+      <div class="charts">
+        <div class="scroll" tabindex="0" role="region" aria-label="Storage chart">
+          <img src="assets/storage-comparison.svg" width="760" height="400" alt="Bar chart of disk size for SQLite, Parquet and SquishDB on five datasets. The table below lists the sizes.">
+        </div>
+        <div class="scroll" tabindex="0" role="region" aria-label="Speed chart">
+          <img src="assets/speed-comparison.svg" width="760" height="355" alt="Bar chart of query latency for SQLite and SquishDB, and of SquishDB insert throughput. The table below lists the timings.">
+        </div>
+      </div>
+
+      <div class="scroll" tabindex="0" role="region" aria-label="File size results">
+        <table class="wide">
+          <caption><span>File size with the balanced profile, where 1 MB is 1,048,576 bytes</span></caption>
+          <thead>
+            <tr><th scope="col">Dataset</th><th scope="col" class="num">SQLite</th><th scope="col" class="num">Parquet Zstd 9</th><th scope="col" class="num">SquishDB</th><th scope="col" class="num">vs SQLite</th></tr>
+          </thead>
+          <tbody>
+            <tr><th scope="row">IoT sensors, clustered, 150,000 rows</th><td class="num">7.82 MB</td><td class="num">1.50 MB</td><td class="num">0.40 MB</td><td class="num win">19.4x smaller</td></tr>
+            <tr><th scope="row">JSON logs, 80,000 rows</th><td class="num">14.81 MB</td><td class="num">1.47 MB</td><td class="num">1.05 MB</td><td class="num win">14.1x smaller</td></tr>
+            <tr><th scope="row">E-commerce orders, 100,000 rows</th><td class="num">9.21 MB</td><td class="num">1.90 MB</td><td class="num">1.29 MB</td><td class="num win">7.1x smaller</td></tr>
+            <tr><th scope="row">Article text, 15,000 rows</th><td class="num">13.31 MB</td><td class="num">2.46 MB</td><td class="num">2.47 MB</td><td class="num win">5.4x smaller</td></tr>
+            <tr><th scope="row">UUIDs and floats, 40,000 rows</th><td class="num">2.93 MB</td><td class="num">1.99 MB</td><td class="num">1.52 MB</td><td class="num win">1.9x smaller</td></tr>
+            <tr><th scope="row">Random 4 KB blobs, 2,000 rows</th><td class="num">8.80 MB</td><td class="num">7.85 MB</td><td class="num">7.81 MB</td><td class="num win">1.1x smaller</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="scroll" tabindex="0" role="region" aria-label="Query and index results">
+        <table class="wide">
+          <caption><span>Queries and indexes</span></caption>
+          <thead>
+            <tr><th scope="col">Test</th><th scope="col" class="num">SQLite</th><th scope="col" class="num">SquishDB</th><th scope="col" class="num">Difference</th></tr>
+          </thead>
+          <tbody>
+            <tr><th scope="row">GROUP BY with COUNT, SUM and AVG, 100,000 rows</th><td class="num">15.68 ms</td><td class="num">1.66 ms</td><td class="num win">9.47x faster</td></tr>
+            <tr><th scope="row">200 indexed UUID lookups, 40,000 rows</th><td class="num">13.95 ms</td><td class="num">12.33 ms</td><td class="num win">1.13x faster</td></tr>
+            <tr><th scope="row">Disk space for the UUID index</th><td class="num">1,752 KB</td><td class="num">948 KB</td><td class="num win">1.85x smaller</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="scroll" tabindex="0" role="region" aria-label="Insert throughput results">
+        <table>
+          <caption><span>SquishDB insert throughput</span></caption>
+          <thead>
+            <tr><th scope="col">Write path</th><th scope="col" class="num">Rows per second</th></tr>
+          </thead>
+          <tbody>
+            <tr><th scope="row">One row per commit, fsync on every commit</th><td class="num">1,260</td></tr>
+            <tr><th scope="row">One row per commit, no fsync (the default)</th><td class="num">234,039</td></tr>
+            <tr><th scope="row">1,000 rows per commit, fsync on every commit</th><td class="num">464,071</td></tr>
+            <tr><th scope="row">Bulk load into PAX pages, then a checkpoint</th><td class="num">2,279,743</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="note">Each query timing is a single run on one machine. Python's <code>sqlite3</code> module timed SQLite, and the SquishDB binary timed itself. SQLite ran the GROUP BY on one thread, while SquishDB can use up to eight by default. Run <code>benchmarks/bench_v2.py</code> to get numbers for your hardware.</p>
+    </section>
+
+    <section id="quick-start" aria-labelledby="quick-start-title">
+      <h2 id="quick-start-title">Quick start</h2>
+      <div data-tabs>
+        <div id="cli" data-tab="CLI">
+          <h3>CLI</h3>
+          <p>Download the prebuilt binary on Linux or macOS. Windows builds are zip files on the <a href="https://github.com/F1nnD3v/squishdb/releases">releases page</a>.</p>
+          <div class="code"><pre tabindex="0"><code># On macOS use aarch64-apple-darwin or x86_64-apple-darwin
+TARGET=x86_64-unknown-linux-gnu
+VERSION=v0.5.0-alpha.2
+curl -fLO "https://github.com/F1nnD3v/squishdb/releases/download/$VERSION/squishdb-$VERSION-$TARGET.tar.gz"
+tar xzf "squishdb-$VERSION-$TARGET.tar.gz"
+cd "squishdb-$VERSION-$TARGET"</code></pre></div>
+          <p>Create a table and query it.</p>
+          <div class="code"><pre tabindex="0"><code>./squishdb sensors.sqdb -c "
+  CREATE TABLE readings (
+    id INTEGER PRIMARY KEY,
+    device_id INTEGER NOT NULL,
+    ts INTEGER NOT NULL,
+    temp REAL
+  ) CLUSTER BY (device_id, ts);
+  INSERT INTO readings VALUES
+    (1, 1, 1700000000, 21.5),
+    (2, 1, 1700000060, 21.7);
+  SELECT device_id, COUNT(*), AVG(temp)
+  FROM readings GROUP BY device_id;
+"</code></pre></div>
+          <p>With Rust 1.75 or newer, you can also run <code>cargo install --git https://github.com/F1nnD3v/squishdb</code>.</p>
+        </div>
+
+        <div id="rust" data-tab="Rust">
+          <h3>Rust</h3>
+          <p>Add the crate from Git.</p>
+          <div class="code"><pre tabindex="0"><code>cargo add squishdb --git https://github.com/F1nnD3v/squishdb</code></pre></div>
+          <div class="code"><pre tabindex="0"><code>use squishdb::{Database, QueryResult};
+
+fn main() -&gt; squishdb::types::Result&lt;()&gt; {
+    let mut db = Database::open("app.sqdb")?;
+    db.execute(
+        "CREATE TABLE IF NOT EXISTS events (
+            id INTEGER PRIMARY KEY,
+            kind TEXT NOT NULL,
+            amount REAL
+         ) CLUSTER BY (kind);
+         INSERT INTO events (kind, amount)
+         VALUES ('signup', 0.0), ('purchase', 49.99);",
+    )?;
+
+    for res in db.execute("SELECT kind, SUM(amount) FROM events GROUP BY kind;")? {
+        if let QueryResult::Rows { columns, rows } = res {
+            println!("{columns:?} {rows:?}");
+        }
+    }
+    Ok(())
+}</code></pre></div>
+        </div>
+
+        <div id="python" data-tab="Python">
+          <h3>Python</h3>
+          <p>The package loads the native library through <code>ctypes</code>, so build that first.</p>
+          <div class="code"><pre tabindex="0"><code>git clone https://github.com/F1nnD3v/squishdb.git
+cd squishdb
+cargo build --release
+pip install -e bindings/python</code></pre></div>
+          <div class="code"><pre tabindex="0"><code>import squishdb
+
+with squishdb.connect("sensors.sqdb") as conn:
+    conn.execute("""
+        CREATE TABLE readings (
+            id INTEGER PRIMARY KEY,
+            device TEXT NOT NULL,
+            temp REAL
+        ) CLUSTER BY (device);
+    """)
+    conn.bulk_insert("readings", [
+        (1, "dev-01", 21.5),
+        (2, "dev-01", 22.1),
+        (3, "dev-02", 19.4),
+    ])
+    for row in conn.query(
+        "SELECT device, AVG(temp) AS avg_temp FROM readings GROUP BY device;"
+    ):
+        print(row)</code></pre></div>
+        </div>
+
+        <div id="typescript" data-tab="TypeScript">
+          <h3>TypeScript</h3>
+          <p>The client starts <code>squishdb rpc</code> and talks to it over stdio. Import it from a clone of the repository.</p>
+          <div class="code"><pre tabindex="0"><code>git clone https://github.com/F1nnD3v/squishdb.git
+cd squishdb
+cargo build --release</code></pre></div>
+          <div class="code"><pre tabindex="0"><code>import { Database } from "./bindings/typescript/src/index.mjs";
+
+const db = await Database.open("events.sqdb");
+await db.execute(`
+  CREATE TABLE events (
+    id INTEGER PRIMARY KEY,
+    kind TEXT NOT NULL,
+    amount REAL
+  ) CLUSTER BY (kind);
+`);
+await db.bulkInsert("events", [
+  [1, "purchase", 49.99],
+  [2, "purchase", 19.5],
+  [3, "signup", 0.0],
+]);
+console.log(await db.query(
+  "SELECT kind, COUNT(*) AS n, SUM(amount) AS total FROM events GROUP BY kind;",
+));
+await db.close();</code></pre></div>
+          <p>Set <code>SQUISHDB_BIN</code> to use a prebuilt binary instead of building one.</p>
+        </div>
+
+        <div id="migrate" data-tab="Migrate SQLite">
+          <h3>Migrate SQLite</h3>
+          <p>Stop any program that writes to the SQLite file, then convert it. The command replaces the <code>.sqdb</code> file if it already exists.</p>
+          <div class="code"><pre tabindex="0"><code>squishdb migrate legacy.sqlite migrated.sqdb --cluster readings:device_id,ts
+squishdb stats migrated.sqdb</code></pre></div>
+          <p>Columns in SquishDB have fixed types. If an INTEGER column in your SQLite file holds text that isn't a number, that value becomes NULL. Views, triggers, partial indexes and expression indexes don't carry over, so keep the original file until you have checked the result.</p>
+        </div>
+      </div>
+    </section>
+
+    <section id="compare" aria-labelledby="compare-title">
+      <h2 id="compare-title">SQLite, DuckDB or SquishDB</h2>
+      <p>The benchmark suite doesn't cover DuckDB, so this page makes no size or speed claim against it.</p>
+      <div class="scroll" tabindex="0" role="region" aria-label="Database comparison">
+        <table class="compare">
+          <thead>
+            <tr><th scope="col">Property</th><th scope="col">SQLite</th><th scope="col">DuckDB</th><th scope="col">SquishDB</th></tr>
+          </thead>
+          <tbody>
+            <tr><th scope="row">Storage</th><td>Row-oriented B-tree pages, 4 KB by default</td><td>Columnar row groups of 122,880 rows</td><td>Columnar pages of 4,096 rows</td></tr>
+            <tr><th scope="row">Library or binary size</th><td>About 1 MB C library</td><td>About 40 to 60 MB C++ library</td><td>3.0 to 3.4 MB Rust binary</td></tr>
+            <tr><th scope="row">Reads SQLite files</th><td>Native</td><td>Through an extension</td><td>One-time import with <code>squishdb migrate</code></td></tr>
+            <tr><th scope="row">Concurrent writes</th><td>One writer at a time</td><td>Many threads in one process</td><td>Many threads and processes, where the first commit wins a conflict</td></tr>
+            <tr><th scope="row">Maturity</th><td>In production since 2000</td><td>Stable since version 1.0 in 2024</td><td>Alpha</td></tr>
+            <tr><th scope="row">Pick it for</th><td>Frequent small updates, production durability, extensions</td><td>Large analytical queries, Parquet and CSV files, full window frames</td><td>Telemetry, market data, logs and archives where file size matters</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section id="limitations" aria-labelledby="limitations-title">
+      <h2 id="limitations-title">Alpha limitations</h2>
+      <p>Keep a separate copy of any data you put in this release.</p>
+      <ul class="limits">
+        <li><strong>Updates and deletes leave dead rows.</strong> SquishDB marks the old slot as deleted and writes a new row. The space comes back when you run <code>VACUUM</code>, which loads each table into memory to rebuild it.</li>
+        <li><strong>Commits don't fsync by default.</strong> A power cut can lose the latest commits. Set <code>sync_wal</code> to <code>true</code> to fsync each one.</li>
+        <li><strong>Crash testing has gaps.</strong> Tests cut and corrupt the write-ahead log byte by byte. Nobody has run multi-day fuzzing or power-loss tests against it yet.</li>
+        <li><strong>SQL support is partial.</strong> Triggers, views, virtual tables, full-text search, JSON functions and recursive CTEs are missing.</li>
+        <li><strong>Local disks only.</strong> File locks are not safe over NFS, SMB or synced folders.</li>
+        <li><strong>Some bindings have only been tested on Linux.</strong> CI runs the Rust, Python and Node.js tests on Linux, Windows and macOS. It runs the C, C++, Java, C# and Go tests on Linux.</li>
+      </ul>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="wrap">
+      <p>SquishDB is open source under the <a href="https://github.com/F1nnD3v/squishdb/blob/main/LICENSE">MIT license</a>. Report bugs in <a href="https://github.com/F1nnD3v/squishdb/issues">GitHub issues</a>.</p>
+    </div>
+  </footer>
+</body>
+</html>

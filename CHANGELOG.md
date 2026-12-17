@@ -1,0 +1,68 @@
+# Changelog
+
+All notable changes to SquishDB are listed here. The format follows Keep a Changelog, and versions follow Semantic Versioning with alpha pre-release tags. The file format is `SQSHDB05`. Databases in `SQSHDB04` migrate forward on open.
+
+## [0.5.0-alpha.2] - 2026-12-17
+
+### Fixed
+
+- Fixed `IN` lists with more than 256 entries on an indexed column, which dropped the entries past 256.
+- Fixed foreign key cascades on `INTEGER PRIMARY KEY` parents.
+- Fixed the duplicate check for a primary key of `i64::MAX`.
+- Fixed MVCC foreign key rechecks when two transactions update the same parent row, and added read-only guards on MVCC handles.
+- Fixed `CHECK` constraint text for unary negation.
+- Fixed integer overflow in `LIMIT` plus `OFFSET`.
+- Fixed vectorized comparisons between `REAL` columns and `i64` values.
+- Replaced the O(N^2) JSON string parser in JSON-RPC mode. The parser now rejects numbers, nesting depth, and lines beyond fixed limits.
+- Wrapped each `SquishDb` handle in a `Mutex` so concurrent FFI calls no longer race.
+
+### Changed
+
+- Storage now keeps two superblocks (A and B) and fails over to the other when it finds a corrupt catalog.
+- `VACUUM` on Windows replaces the database file atomically.
+- Opening a database falls back to read-only when the lock file cannot be written.
+- SQLite import streams WAL frames and B-tree rows, applies `DEFAULT` backfill, and enforces size bounds on untrusted input.
+- Varint, RLE, and bit-pack decoders validate their lengths before allocating.
+- The page cache uses an O(1) slab-backed LRU. PAX decompression and column encoding borrow buffers instead of copying them. Bulk index builds sort in a single pass.
+- Hardened the C, C++, C#, Go, Java, Python, and TypeScript bindings and the C headers.
+- Regenerated the README benchmark charts and numbers from release builds.
+- The C# package version now matches the other bindings. It was still `0.4.0-alpha.1`.
+
+### Added
+
+- `tests/audit_round4_regressions.rs` covers the fixes above.
+- Static landing page, storage format article (`site/`), and GitHub Pages deploy workflow (`.github/workflows/pages.yml`).
+- Reproducible PNG social preview and 2x chart generator (`benchmarks/generate_social_assets.py`).
+
+## [0.5.0-alpha.1] - 2026-11-27
+
+### Added
+
+- Foreign keys with cascades, `CHECK` constraints, and savepoints.
+- MVCC across processes.
+- Parallel workers.
+- B-tree indexes.
+- Cost-based joins.
+- Multi-column `GROUP BY`.
+- `ALTER TABLE ... DROP COLUMN` and `RENAME COLUMN`.
+- `WITHOUT ROWID` tables.
+- SQLite import and migration (`SQSHDB05` format, with forward migration from `SQSHDB04`).
+- C ABI (`libsquishdb`), JSON-RPC stdio mode (`squishdb rpc`), and parameterized SQL.
+- Bindings for C, C++, C#, Go, Java, Python (DB-API 2.0), and TypeScript (Node.js, Bun, and Deno).
+- CI that tests the Python and Node.js bindings on Linux, Windows, and macOS.
+- Tagged release archives for Linux, Windows, and macOS with a `SHA256SUMS.txt` file.
+- `benchmarks/verify_real_dataset.py` and crash durability tests.
+- Storage and speed comparison charts in the README.
+
+### Fixed
+
+- Fixed a second round of audit bugs in MVCC, SQLite import, storage, and constraints.
+
+## [0.4.0-alpha.1] - 2026-11-21
+
+### Added
+
+- First public commit. Single-file embedded SQL database with PAX-v4 columnar pages, per-column lossless compression, and a write-ahead log.
+
+[0.5.0-alpha.2]: https://github.com/F1nnD3v/squishdb/compare/v0.5.0-alpha.1...v0.5.0-alpha.2
+[0.5.0-alpha.1]: https://github.com/F1nnD3v/squishdb/releases/tag/v0.5.0-alpha.1

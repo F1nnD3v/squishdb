@@ -1,13 +1,15 @@
 [package]
 name = "squishdb"
-version = "0.5.0-alpha.1"
+version = "0.5.0-alpha.2"
 edition = "2021"
 license = "MIT"
 description = "Single-file embedded SQL database with PAX-v4 columnar pages and lossless per-column compression."
 repository = "https://github.com/F1nnD3v/squishdb"
+homepage = "https://f1nnd3v.github.io/squishdb/"
 readme = "README.md"
 keywords = ["database", "embedded", "sql", "compression", "columnar"]
 categories = ["database-implementations", "compression"]
+exclude = ["site/", "docs/assets/", "docs/launch/"]
 
 [lib]
 name = "squishdb"

@@ -5,11 +5,17 @@
 
 SquishDB is a single-file embedded SQL database written in Rust. It stores rows in 4,096-row columnar pages and picks the smallest lossless codec for each column on each page. On our benchmark suite, database files come out 6x to 19.4x smaller than vacuumed SQLite files, and smaller than Parquet at Zstd level 9, with bit-exact round-trips for integers, IEEE-754 floats, text, and blobs.
 
-This release is `v0.5.0-alpha.1` (`SQSHDB05`). Existing `SQSHDB04` databases migrate forward automatically on open. Keep separate backups if you put production data in an alpha release.
+This release is `v0.5.0-alpha.2` (`SQSHDB05`). Existing `SQSHDB04` databases migrate forward automatically on open. Keep separate backups if you put production data in an alpha release. Read the [documentation](https://f1nnd3v.github.io/squishdb/) and [CHANGELOG.md](CHANGELOG.md).
 
 For full CLI flags, Rust API examples, SQL syntax, and tuning notes, read [docs/GUIDE.md](docs/GUIDE.md). For Python, TypeScript/JavaScript, Java/Kotlin, C#/.NET, Go, C, and C++ bindings, read [docs/BINDINGS.md](docs/BINDINGS.md).
 
 ## Quick start
+
+### Prebuilt binaries
+
+Download an archive from [GitHub Releases](https://github.com/F1nnD3v/squishdb/releases). Releases include `x86_64-unknown-linux-gnu.tar.gz`, `aarch64-apple-darwin.tar.gz`, `x86_64-apple-darwin.tar.gz`, `x86_64-pc-windows-msvc.zip`, and `SHA256SUMS.txt`.
+
+### Install with Cargo
 
 Install the CLI with Rust 1.75 or newer:
 
@@ -137,7 +143,7 @@ See [docs/BINDINGS.md](docs/BINDINGS.md) for install commands, full CI status ma
 
 | Dimension | SQLite | DuckDB | SquishDB |
 |---|---|---|---|
-| Typical binary size | ~1 MB C library | ~40 to 60 MB C++ library | ~1.5 MB pure-Rust binary (no C toolchain) |
+| Typical binary size | ~1 MB C library | ~40 to 60 MB C++ library | ~3 MB pure-Rust binary (~1.5 MB compressed download, no C toolchain) |
 | Storage layout | 4 KB row-oriented B-tree pages | Columnar row groups (~122,880 rows) | Hybrid 4,096-row PAX-v4 columnar pages + compressed B-tree secondary indexes |
 | Disk footprint on structured data | Baseline (uncompressed pages) | Compact columnar files | 6x to 19.4x smaller than vacuumed SQLite on our benchmark suite |
 | Direct SQLite migration | Native | Via SQLite scanner extension | Built-in `squishdb migrate` in pure Rust (no `libsqlite3`) |
@@ -192,10 +198,10 @@ Measured against vacuumed SQLite C and Apache Parquet with Zstd level 9 on the s
 
 Measured in release mode:
 
-- Single-row auto-commit with `sync_wal = true` (fsync per row): 1,260 rows/sec.
-- Single-row auto-commit with `sync_wal = false` (buffered WAL): 234,039 rows/sec.
-- Batched WAL transaction at 1,000 rows per `COMMIT` with `sync_wal = true`: 464,071 rows/sec.
-- Direct bulk PAX-v4 load plus parallel Brotli checkpoint over 50,000 rows: 2,279,743 rows/sec.
+- Single-row auto-commit with `sync_wal = true` (fsync per row) measured 1,260 rows/sec.
+- Single-row auto-commit with `sync_wal = false` (buffered WAL) measured 234,039 rows/sec.
+- Batched WAL transaction at 1,000 rows per `COMMIT` with `sync_wal = true` measured 464,071 rows/sec.
+- Direct bulk PAX-v4 load plus parallel Brotli checkpoint over 50,000 rows measured 2,279,743 rows/sec.
 
 Single-row fsynced writes are bound by disk fsync latency, so wrap bulk writes in `BEGIN` / `COMMIT` or call `insert_batch` or `bulk_insert`.
 
@@ -211,19 +217,7 @@ python3 benchmarks/verify_real_dataset.py \
   --sample-size 1000
 ```
 
-<!-- Paste output from verify_real_dataset.py below -->
-
-| Metric | Value |
-|---|---:|
-| Dataset | TBD (real OHLCV / tick market data) |
-| Rows verified (`COUNT(*)`) | TBD (bit-exact sample: TBD / 1,000) |
-| Original source size | TBD |
-| SQLite size (after `VACUUM`) | TBD |
-| SquishDB `.sqdb` size | TBD |
-| Compression ratio | TBD |
-| `GROUP BY` by symbol / year | TBD |
-| `AVG` / `MIN` / `MAX` aggregation | TBD |
-| Timestamp range scan | TBD |
+Use your own CSV or SQLite dataset with the verifier. It checks the row count and a random bit-exact sample, then reports file sizes and query latencies. For a CSV source, add `--build-sqlite` to create a temporary vacuumed SQLite comparison file.
 
 ## Backups
 

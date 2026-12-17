@@ -1,0 +1,209 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>How SquishDB shrinks SQLite files 6x to 19.4x in pure Rust</title>
+  <meta name="description" content="Where the bytes go in a SQLite row, and how 4,096-row columnar pages and per-column codecs cut 54.7 bytes per row to 2.8.">
+  <link rel="canonical" href="https://f1nnd3v.github.io/squishdb/how-it-works.html">
+  <meta name="theme-color" content="#0d1117">
+  <meta property="og:type" content="article">
+  <meta property="og:site_name" content="SquishDB">
+  <meta property="og:title" content="How SquishDB shrinks SQLite files 6x to 19.4x in pure Rust">
+  <meta property="og:description" content="Where the bytes go in a SQLite row, and how 4,096-row columnar pages and per-column codecs cut 54.7 bytes per row to 2.8.">
+  <meta property="og:url" content="https://f1nnd3v.github.io/squishdb/how-it-works.html">
+  <meta property="og:image" content="https://f1nnd3v.github.io/squishdb/assets/social-preview.png">
+  <meta property="og:image:width" content="1280">
+  <meta property="og:image:height" content="640">
+  <meta property="og:image:alt" content="SquishDB, a single-file embedded SQL database written in Rust">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="How SquishDB shrinks SQLite files 6x to 19.4x in pure Rust">
+  <meta name="twitter:description" content="Where the bytes go in a SQLite row, and how 4,096-row columnar pages and per-column codecs cut 54.7 bytes per row to 2.8.">
+  <meta name="twitter:image" content="https://f1nnd3v.github.io/squishdb/assets/social-preview.png">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%230d1117'/%3E%3Crect x='3' y='3' width='10' height='3' fill='%236e7681'/%3E%3Crect x='3' y='8' width='4' height='5' fill='%232ea043'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="site-header">
+    <div class="wrap">
+      <a class="brand" href="./">SquishDB</a>
+      <nav aria-label="Main">
+        <a href="how-it-works.html" aria-current="page">How it works</a>
+        <a href="https://github.com/F1nnD3v/squishdb/blob/main/docs/GUIDE.md">Guide</a>
+        <a href="https://github.com/F1nnD3v/squishdb/blob/main/docs/BINDINGS.md">Bindings</a>
+        <a href="https://github.com/F1nnD3v/squishdb">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main" class="wrap">
+    <article class="article">
+      <h1>How SquishDB shrinks SQLite files 6x to 19.4x in pure Rust</h1>
+      <p class="byline">Written for v0.5.0-alpha.2. File paths link to the source on GitHub.</p>
+
+      <p>Take 150,000 sensor readings from 64 devices. In a vacuumed SQLite file they use 7.82 MB, or 54.7 bytes per row. In SquishDB they use 0.40 MB, or 2.8 bytes per row, and every value comes back bit for bit.</p>
+      <p>SquishDB is an embedded SQL database that keeps everything in one file, like SQLite. The difference in size comes from how it lays out a page and how it encodes each column.</p>
+      <p>The 6x to 19.4x range covers three structured datasets, which are orders, JSON logs and IoT readings. Article text shrinks by 5.4x, random UUIDs by 1.9x, and random blobs by 1.1x. The full table is <a href="#results">further down</a>.</p>
+
+      <h2 id="row-pages">Where a SQLite row spends its bytes</h2>
+      <p>SQLite stores a table as a B-tree of pages, 4 KB each by default. A leaf page holds whole rows, one after another. That suits an application that reads or updates one row at a time, because the row is in one place.</p>
+      <p>The cost is repetition. Each row carries its own header with a type code for every column, and each row stores its values in full. Here is the average row from the IoT dataset, worked out from the SQLite file format.</p>
+
+      <div class="scroll" tabindex="0" role="region" aria-label="Bytes per SQLite row">
+        <table>
+          <thead><tr><th scope="col">Part of the row</th><th scope="col" class="num">Bytes</th><th scope="col">What repeats</th></tr></thead>
+          <tbody>
+            <tr><th scope="row">Temperature, humidity, pressure</th><td class="num">23.8</td><td>8-byte doubles for values with two decimals</td></tr>
+            <tr><th scope="row">Row header</th><td class="num">9.0</td><td>The same column types on nearly every row</td></tr>
+            <tr><th scope="row">Firmware version</th><td class="num">7.3</td><td>One of three strings</td></tr>
+            <tr><th scope="row">Row ID, length, cell pointer</th><td class="num">5.9</td><td>Row IDs that count up by one</td></tr>
+            <tr><th scope="row">Timestamp</th><td class="num">4.0</td><td>Values that rise by a fixed step</td></tr>
+            <tr><th scope="row">Device ID and battery level</th><td class="num">4.0</td><td>One pair of values per device</td></tr>
+            <tr><th scope="row">Total</th><td class="num">54.0</td><td>The file measures 54.7, including page overhead</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <p>A general compressor over a 4 KB page has trouble with this, because similar values sit about 54 bytes apart and the page ends after about 75 rows.</p>
+
+      <h2 id="pax">Pages of 4,096 rows, stored by column</h2>
+      <p>SquishDB uses a layout called PAX. A page still holds a group of complete rows, but inside the page the values of each column sit together. The code is in <a href="https://github.com/F1nnD3v/squishdb/blob/main/src/pax.rs"><code>src/pax.rs</code></a>.</p>
+
+      <figure>
+        <div class="page-map">
+          <div>
+            <h3>SQLite leaf page</h3>
+            <div class="cells" aria-hidden="true">
+              <span class="a">id</span><span class="b">dev</span><span class="c">ts</span><span class="d">temp</span>
+              <span class="a">id</span><span class="b">dev</span><span class="c">ts</span><span class="d">temp</span>
+              <span class="a">id</span><span class="b">dev</span><span class="c">ts</span><span class="d">temp</span>
+              <span class="a">id</span><span class="b">dev</span><span class="c">ts</span><span class="d">temp</span>
+            </div>
+          </div>
+          <div>
+            <h3>SquishDB PAX page</h3>
+            <div class="cells" aria-hidden="true">
+              <span class="a">id</span><span class="a">id</span><span class="a">id</span><span class="a">id</span>
+              <span class="b">dev</span><span class="b">dev</span><span class="b">dev</span><span class="b">dev</span>
+              <span class="c">ts</span><span class="c">ts</span><span class="c">ts</span><span class="c">ts</span>
+              <span class="d">temp</span><span class="d">temp</span><span class="d">temp</span><span class="d">temp</span>
+            </div>
+          </div>
+        </div>
+        <figcaption>Both pages hold the same four rows. SQLite stores them row by row, and SquishDB stores them column by column.</figcaption>
+      </figure>
+
+      <p>A page on disk starts with a header and then has one chunk for the row IDs and one chunk per column.</p>
+      <pre tabindex="0"><code>[header_len: u32][header_crc32: u32][header][row IDs][column 0][column 1]...</code></pre>
+      <p>The header records the compression method, lengths and CRC32 of every chunk. SquishDB compresses each chunk on its own, so a query that needs two columns out of eleven reads and decompresses two chunks. It checks the CRC32 of each chunk before decoding, and a mismatch returns an error instead of wrong data.</p>
+      <p>An <code>INTEGER PRIMARY KEY</code> is the row ID, as in SQLite, so its column chunk is empty.</p>
+
+      <h2 id="codecs">A codec for each column</h2>
+      <p>Before any general compression, <a href="https://github.com/F1nnD3v/squishdb/blob/main/src/encoding.rs"><code>src/encoding.rs</code></a> rewrites each chunk in a smaller form. The choice happens per column and per page, so one column can use different codecs in different pages.</p>
+
+      <h3>Integers</h3>
+      <p>If all values in the chunk are equal, SquishDB stores one value and stops. Otherwise it tries the codecs below and keeps the smallest result. It skips the dictionary when another codec already got below about 2 bits per value.</p>
+      <div class="scroll" tabindex="0" role="region" aria-label="Integer codecs">
+        <table>
+          <thead><tr><th scope="col">Codec</th><th scope="col">What it stores</th><th scope="col">Good for</th></tr></thead>
+          <tbody>
+            <tr><th scope="row">FOR + Bitpack</th><td>The minimum, then each offset in the fewest bits that fit</td><td>Values in a narrow range</td></tr>
+            <tr><th scope="row">Delta + ZigZag + Bitpack</th><td>The first value, then packed differences</td><td>Timestamps and counters</td></tr>
+            <tr><th scope="row">Delta + ZigZag + Varint</th><td>The same differences in 1 to 10 bytes each</td><td>Steady steps with a few big jumps</td></tr>
+            <tr><th scope="row">RLE</th><td>Pairs of value and run length</td><td>Sorted or clustered keys</td></tr>
+            <tr><th scope="row">Dictionary + Bitpack</th><td>The distinct values, up to half the row count, then packed positions</td><td>Status codes and IDs that repeat</td></tr>
+            <tr><th scope="row">Raw</th><td>8 bytes per value</td><td>Random 64-bit numbers</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>In the IoT data, one device reports every 320 seconds. ZigZag maps negative differences to positive numbers, so 320 becomes 640, which fits in 10 bits. SQLite spends 32 bits on the same timestamp.</p>
+
+      <h3>Floats</h3>
+      <p>A temperature such as 21.57 has no exact binary form, so the low bytes of its double look random. SquishDB multiplies the column by powers of ten up to 1,000,000 and checks if every value comes back with the same bits after division. This is the check from <code>try_scaled_decimal</code>.</p>
+      <pre tabindex="0"><code>let iv = scaled_f as i64;
+let roundtrip = (iv as f64) / scale;
+if roundtrip.to_bits() != v.to_bits() {
+    all_exact = false;
+    break;
+}</code></pre>
+      <p>Comparing <code>.to_bits()</code> catches cases that <code>==</code> would miss, such as negative zero. If every value passes, 21.57 becomes the integer 2157 and goes through the integer codecs above. Temperatures in this dataset move by at most 0.08 between readings, so a difference fits in 5 bits instead of 64.</p>
+      <p>One failing value rejects the whole chunk at that scale. If no scale works, SquishDB splits the doubles into 8 byte lanes, with all the first bytes together, then all the second bytes, and so on. This ByteShuffle step saves nothing by itself. It puts the similar sign and exponent bytes side by side, where the compressor can find them.</p>
+
+      <h3>Text and blobs</h3>
+      <p>For repeated strings, SquishDB builds a sorted dictionary. Sorting puts strings with a common start next to each other, and front coding then stores only the part that differs. After <code>/api/v2/orders/create</code>, the entry <code>/api/v2/orders/list</code> needs a shared length of 15 and the 4 bytes of <code>list</code>. Each row becomes a position in the dictionary, and those positions go through the integer codecs.</p>
+      <p>If more than three quarters of the strings in a page are distinct, SquishDB drops the dictionary. It writes the lengths with an integer codec, followed by the text.</p>
+
+      <h3>Then Brotli</h3>
+      <p>Each encoded chunk goes through Brotli at quality 4 in the default profile. The <code>max</code> profile uses quality 6 and <code>fast</code> uses Deflate. SquishDB keeps the uncompressed chunk when compression would not make it smaller. That is why 2,000 random 4 KB blobs cost only 0.58 extra bytes per row.</p>
+
+      <h2 id="clustering">Row order matters</h2>
+      <p>The sensors report in turn, so neighboring rows come from different devices. <code>CLUSTER BY (device_id, ts)</code> sorts the rows before they go into pages. Each page then covers a few devices, and the differences between neighbors become small. On this dataset it cut the file from 0.79 MB to 0.40 MB.</p>
+      <p>Clustering can also make a file bigger. Sorting the orders by country, status and category grew that file from 1.29 MB to 1.52 MB, and sorting the JSON logs by service grew that file from 1.05 MB to 1.18 MB. Both datasets arrive in time order, and sorting by another column breaks up the steady steps in their row IDs and timestamps. Try both layouts on your own data and compare the output of <code>squishdb stats</code>.</p>
+
+      <h2 id="results">Measured sizes</h2>
+      <div class="scroll" tabindex="0" role="region" aria-label="File size results">
+        <table class="wide">
+          <caption><span>Default balanced profile, where 1 MB is 1,048,576 bytes. Only the IoT row uses clustering.</span></caption>
+          <thead>
+            <tr><th scope="col">Dataset</th><th scope="col" class="num">SQLite</th><th scope="col" class="num">Parquet Zstd 9</th><th scope="col" class="num">SquishDB</th><th scope="col" class="num">vs SQLite</th></tr>
+          </thead>
+          <tbody>
+            <tr><th scope="row">IoT, 150,000 rows</th><td class="num">7.82 MB</td><td class="num">1.50 MB</td><td class="num">0.40 MB</td><td class="num win">19.4x</td></tr>
+            <tr><th scope="row">JSON logs, 80,000</th><td class="num">14.81 MB</td><td class="num">1.47 MB</td><td class="num">1.05 MB</td><td class="num win">14.1x</td></tr>
+            <tr><th scope="row">Orders, 100,000</th><td class="num">9.21 MB</td><td class="num">1.90 MB</td><td class="num">1.29 MB</td><td class="num win">7.1x</td></tr>
+            <tr><th scope="row">Article text, 15,000</th><td class="num">13.31 MB</td><td class="num">2.46 MB</td><td class="num">2.47 MB</td><td class="num win">5.4x</td></tr>
+            <tr><th scope="row">UUIDs, floats, 40,000</th><td class="num">2.93 MB</td><td class="num">1.99 MB</td><td class="num">1.52 MB</td><td class="num win">1.9x</td></tr>
+            <tr><th scope="row">Random blobs, 2,000</th><td class="num">8.80 MB</td><td class="num">7.85 MB</td><td class="num">7.81 MB</td><td class="num win">1.1x</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>The low end of the range, 6x, is the clustered version of the orders table. Parquet wins on article text by 0.4%. All six datasets are synthetic, so your ratio will differ.</p>
+
+      <h2 id="sqlite-reader">Reading SQLite files without libsqlite3</h2>
+      <p><code>squishdb migrate</code> converts an existing SQLite file. It doesn't link SQLite. <a href="https://github.com/F1nnD3v/squishdb/blob/main/src/sqlite_import.rs"><code>src/sqlite_import.rs</code></a> reads the file format directly, which keeps the build free of a C compiler.</p>
+      <p>The reader starts at page 1, where SQLite keeps the schema, and walks each table's B-tree from its root page. It follows overflow pages for rows too long for one page, and it reads the index B-trees that hold <code>WITHOUT ROWID</code> tables. It stops with an error if it finds a loop in the page links or a tree deeper than 64 levels, because a damaged file could otherwise keep it running forever.</p>
+      <p>A database in WAL mode can have recent commits in a separate <code>-wal</code> file. The reader checks the salts and the running checksum of every frame, and uses only frames up to the last complete commit.</p>
+      <p>Rows go into PAX pages in batches of 4,096. Two things can surprise you:</p>
+      <ul>
+        <li>SQLite lets you store text in an INTEGER column, and SquishDB doesn't. Text that isn't a number becomes NULL there.</li>
+        <li>The reader takes no SQLite locks. Stop any program that writes to the file before you migrate it.</li>
+      </ul>
+
+      <h2 id="queries">Finding rows in compressed pages</h2>
+      <p>Reading one row means decompressing a chunk of up to 4,096 values, so SquishDB tries to skip pages first.</p>
+      <p><strong>Minimum and maximum values.</strong> The catalog keeps the range of each column in each page. A filter on a time range skips pages outside it without reading them.</p>
+      <p><strong>Bloom filters.</strong> For integer and text columns that aren't sorted, each page usually gets a filter with 6 bits per distinct value and 4 hash probes. By the standard formula it lets through about 5.6% of the pages that don't contain the value. Without an index, 200 UUID lookups took 145.14 ms, against 569.67 ms for a SQLite table scan.</p>
+      <p><strong>Secondary indexes.</strong> <a href="https://github.com/F1nnD3v/squishdb/blob/main/src/index.rs"><code>src/index.rs</code></a> stores sorted keys in leaf blocks of up to 4,096 entries. It front-codes text keys, stores integer keys as differences, and compresses the block. The catalog holds the first and last key of every block, so a lookup finds the right block with a binary search in memory. On 40,000 UUIDs the index takes 948 KB, against 1,752 KB in SQLite. The same 200 lookups took 12.33 ms with the index and 13.95 ms in SQLite.</p>
+
+      <h2 id="group-by">GROUP BY on columns</h2>
+      <p>A GROUP BY over plain columns runs on decoded column arrays instead of rows. Text columns stay as dictionary positions, so SquishDB doesn't allocate a string for every row.</p>
+      <p>When at least 4 pages survive the filter, the worker pool in <a href="https://github.com/F1nnD3v/squishdb/blob/main/src/parallel.rs"><code>src/parallel.rs</code></a> splits them between threads. Each thread opens its own file handle, reads only the chunks it needs and builds a partial result. The calling thread merges the partial results at the end. The default is one thread per CPU core, up to 8.</p>
+      <p>A filtered GROUP BY with COUNT, SUM and AVG over 100,000 orders took 1.66 ms, against 15.68 ms in SQLite. That is 9.47x faster, but the test was one run, and SQLite used one thread. Queries with joins take a separate path that works row by row.</p>
+
+      <h2 id="mvcc">Writers in several processes</h2>
+      <p>SQLite allows one writer at a time. <code>SharedDatabase</code> in <a href="https://github.com/F1nnD3v/squishdb/blob/main/src/mvcc.rs"><code>src/mvcc.rs</code></a> lets several threads and processes run write transactions together. Each transaction works on its own snapshot and records which row IDs it changed.</p>
+      <p>At commit, the transaction takes a file lock, loads the commits made since its snapshot and compares row IDs. If another transaction already changed one of the same rows, the commit fails with <code>Error::Busy</code> and your code has to retry. Otherwise it appends to the write-ahead log and releases the lock. Only this last step runs one transaction at a time.</p>
+      <p>This is snapshot isolation, not serializable isolation. Two transactions can each read a row that the other one changes, and both will commit.</p>
+
+      <h2 id="trade-offs">What you give up</h2>
+      <p>Small pages of whole rows make updates cheap, and SquishDB gave that up. An update marks the old slot as deleted and writes the new row elsewhere. The dead slot keeps its space until the whole page is empty or you run <code>VACUUM</code>. <code>VACUUM</code> loads each table into memory, so a table larger than your RAM is a problem today.</p>
+      <p>Single-row commits with fsync reach 1,260 rows per second, so batch your writes. SquishDB leaves fsync off by default, and a power cut can then lose the latest commits. Turn on <code>sync_wal</code> if you need each commit on disk.</p>
+      <p>Stay with SQLite if you update single rows all day, need triggers, views or extensions, or can't risk an alpha file format. Use DuckDB for large analytical queries, for data bigger than memory, or to query Parquet and CSV files directly.</p>
+      <p>SquishDB fits data that you append and then query, such as telemetry, market data and logs, when the file has to stay small and the database has to ship inside your program.</p>
+
+      <h2 id="try-it">Try it on your own file</h2>
+      <p>Run the migration on a copy of a SQLite database. The command prints both file sizes and the ratio.</p>
+      <pre tabindex="0"><code>cargo install --git https://github.com/F1nnD3v/squishdb
+squishdb migrate copy.sqlite copy.sqdb</code></pre>
+      <p>The <a href="https://github.com/F1nnD3v/squishdb/releases">releases page</a> has prebuilt binaries for Linux, Windows and macOS. If your ratio is poor or a value comes back wrong, open a <a href="https://github.com/F1nnD3v/squishdb/issues">GitHub issue</a> with the table schema.</p>
+    </article>
+  </main>
+
+  <footer class="site-footer">
+    <div class="wrap">
+      <p>SquishDB is open source under the <a href="https://github.com/F1nnD3v/squishdb/blob/main/LICENSE">MIT license</a>. Back to the <a href="./">project page</a>.</p>
+    </div>
+  </footer>
+</body>
+</html>
