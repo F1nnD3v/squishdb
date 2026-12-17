@@ -1,6 +1,7 @@
 # SquishDB
 
 [![CI](https://github.com/F1nnD3v/squishdb/actions/workflows/ci.yml/badge.svg)](https://github.com/F1nnD3v/squishdb/actions/workflows/ci.yml)
+[![Crates.io](https://img.shields.io/crates/v/squishdb?include_prereleases)](https://crates.io/crates/squishdb)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 SquishDB is a single-file embedded SQL database written in Rust. It stores rows in 4,096-row columnar pages and picks the smallest lossless codec for each column on each page. On our benchmark suite, database files come out 6x to 19.4x smaller than vacuumed SQLite files, and smaller than Parquet at Zstd level 9, with bit-exact round-trips for integers, IEEE-754 floats, text, and blobs.
@@ -29,10 +30,16 @@ You can also download archives directly from [GitHub Releases](https://github.co
 
 ### Install with Cargo
 
-Install the CLI with Rust 1.75 or newer:
+Install from [crates.io](https://crates.io/crates/squishdb) with Rust 1.75 or newer:
 
 ```bash
-cargo install --git https://github.com/F1nnD3v/squishdb
+cargo install squishdb --version 0.5.0-alpha.2
+```
+
+If you use `cargo-binstall`, download the prebuilt binary directly:
+
+```bash
+cargo binstall squishdb@0.5.0-alpha.2
 ```
 
 Or build from source:
@@ -76,7 +83,7 @@ Add the crate to `Cargo.toml`:
 
 ```toml
 [dependencies]
-squishdb = { git = "https://github.com/F1nnD3v/squishdb" }
+squishdb = "0.5.0-alpha.2"
 ```
 
 Single-handle usage:
