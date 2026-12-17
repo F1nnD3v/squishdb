@@ -68,10 +68,15 @@ Query and write highlights on the same benchmark suite:
 
 ### Try it on a copy of your own SQLite file
 
-Prebuilt binaries for Linux, macOS, and Windows are on GitHub Releases, or install with Cargo:
+Install or upgrade the prebuilt CLI in one command (SHA-256 verified), or install with Cargo:
 
 ```bash
-cargo install --git https://github.com/F1nnD3v/squishdb
+# Linux and macOS
+curl -fsSL https://f1nnd3v.github.io/squishdb/install.sh | sh
+
+# Windows (PowerShell)
+irm https://f1nnd3v.github.io/squishdb/install.ps1 | iex
+
 squishdb migrate copy.sqlite copy.sqdb
 squishdb stats copy.sqdb
 ```
@@ -162,7 +167,12 @@ Outros números medidos na mesma suite:
 ### Testar numa cópia de um ficheiro SQLite
 
 ```bash
-cargo install --git https://github.com/F1nnD3v/squishdb
+# Linux e macOS (instala ou atualiza com verificação SHA-256)
+curl -fsSL https://f1nnd3v.github.io/squishdb/install.sh | sh
+
+# Windows (PowerShell)
+irm https://f1nnd3v.github.io/squishdb/install.ps1 | iex
+
 squishdb migrate copia.sqlite copia.sqdb
 squishdb stats copia.sqdb
 ```

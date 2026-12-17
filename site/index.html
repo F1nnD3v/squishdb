@@ -155,15 +155,14 @@
       <div data-tabs>
         <div id="cli" data-tab="CLI">
           <h3>CLI</h3>
-          <p>Download the prebuilt binary on Linux or macOS. Windows builds are zip files on the <a href="https://github.com/F1nnD3v/squishdb/releases">releases page</a>.</p>
-          <div class="code"><pre tabindex="0"><code># On macOS use aarch64-apple-darwin or x86_64-apple-darwin
-TARGET=x86_64-unknown-linux-gnu
-VERSION=v0.5.0-alpha.2
-curl -fLO "https://github.com/F1nnD3v/squishdb/releases/download/$VERSION/squishdb-$VERSION-$TARGET.tar.gz"
-tar xzf "squishdb-$VERSION-$TARGET.tar.gz"
-cd "squishdb-$VERSION-$TARGET"</code></pre></div>
+          <p>Install or upgrade the prebuilt binary with SHA-256 verification. Re-run the same command anytime to update, or download archives directly from the <a href="https://github.com/F1nnD3v/squishdb/releases">releases page</a>.</p>
+          <div class="code"><pre tabindex="0"><code># Linux and macOS
+curl -fsSL https://f1nnd3v.github.io/squishdb/install.sh | sh
+
+# Windows (PowerShell)
+irm https://f1nnd3v.github.io/squishdb/install.ps1 | iex</code></pre></div>
           <p>Create a table and query it.</p>
-          <div class="code"><pre tabindex="0"><code>./squishdb sensors.sqdb -c "
+          <div class="code"><pre tabindex="0"><code>squishdb sensors.sqdb -c "
   CREATE TABLE readings (
     id INTEGER PRIMARY KEY,
     device_id INTEGER NOT NULL,

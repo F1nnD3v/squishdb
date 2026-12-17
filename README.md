@@ -11,9 +11,21 @@ For full CLI flags, Rust API examples, SQL syntax, and tuning notes, read [docs/
 
 ## Quick start
 
-### Prebuilt binaries
+### Prebuilt binaries (install or upgrade)
 
-Download an archive from [GitHub Releases](https://github.com/F1nnD3v/squishdb/releases). Releases include `x86_64-unknown-linux-gnu.tar.gz`, `aarch64-apple-darwin.tar.gz`, `x86_64-apple-darwin.tar.gz`, `x86_64-pc-windows-msvc.zip`, and `SHA256SUMS.txt`.
+Install or upgrade the latest CLI release with SHA-256 verification. Re-run the same command anytime to update:
+
+```bash
+# Linux and macOS
+curl -fsSL https://f1nnd3v.github.io/squishdb/install.sh | sh
+```
+
+```powershell
+# Windows (PowerShell)
+irm https://f1nnd3v.github.io/squishdb/install.ps1 | iex
+```
+
+You can also download archives directly from [GitHub Releases](https://github.com/F1nnD3v/squishdb/releases) (`x86_64-unknown-linux-gnu.tar.gz`, `aarch64-apple-darwin.tar.gz`, `x86_64-apple-darwin.tar.gz`, `x86_64-pc-windows-msvc.zip`, and `SHA256SUMS.txt`).
 
 ### Install with Cargo
 

@@ -193,10 +193,15 @@ if roundtrip.to_bits() != v.to_bits() {
       <p>SquishDB fits data that you append and then query, such as telemetry, market data and logs, when the file has to stay small and the database has to ship inside your program.</p>
 
       <h2 id="try-it">Try it on your own file</h2>
-      <p>Run the migration on a copy of a SQLite database. The command prints both file sizes and the ratio.</p>
-      <pre tabindex="0"><code>cargo install --git https://github.com/F1nnD3v/squishdb
+      <p>Install the prebuilt binary and run the migration on a copy of a SQLite database. The command prints both file sizes and the ratio.</p>
+      <pre tabindex="0"><code># Linux and macOS (re-run anytime to upgrade)
+curl -fsSL https://f1nnd3v.github.io/squishdb/install.sh | sh
+
+# Windows PowerShell
+irm https://f1nnd3v.github.io/squishdb/install.ps1 | iex
+
 squishdb migrate copy.sqlite copy.sqdb</code></pre>
-      <p>The <a href="https://github.com/F1nnD3v/squishdb/releases">releases page</a> has prebuilt binaries for Linux, Windows and macOS. If your ratio is poor or a value comes back wrong, open a <a href="https://github.com/F1nnD3v/squishdb/issues">GitHub issue</a> with the table schema.</p>
+      <p>You can also install from source with <code>cargo install --git https://github.com/F1nnD3v/squishdb</code> or download archives from the <a href="https://github.com/F1nnD3v/squishdb/releases">releases page</a>. If your ratio is poor or a value comes back wrong, open a <a href="https://github.com/F1nnD3v/squishdb/issues">GitHub issue</a> with the table schema.</p>
     </article>
   </main>
 
