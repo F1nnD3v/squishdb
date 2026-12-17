@@ -220,9 +220,10 @@ jobs:
       - name: Pack npm tarball
         run: |
           set -euo pipefail
-          mkdir -p dist/npm
+          OUT_DIR="$PWD/dist/npm"
+          mkdir -p "$OUT_DIR"
           cp README.md LICENSE bindings/typescript/
-          npm --prefix bindings/typescript pack --pack-destination "$PWD/dist/npm"
+          (cd bindings/typescript && npm pack --pack-destination "$OUT_DIR")
 
       - name: Upload binding packages
         uses: actions/upload-artifact@v4
@@ -366,7 +367,7 @@ jobs:
           if [[ "${GITHUB_REF_NAME}" == *-* ]]; then
             TAG_FLAG="--tag alpha"
           fi
-          npm --prefix bindings/typescript publish --access public ${TAG_FLAG}
+          (cd bindings/typescript && npm publish --access public ${TAG_FLAG})
 
   publish-nuget:
     name: Publish C# package to NuGet
