@@ -1,12 +1,12 @@
-# daily.dev launch kit for SquishDB v0.5.0-alpha.2
+# daily.dev launch kit for SquishDB v0.5.0-alpha.3
 
-Everything in this file is ready to copy and paste into daily.dev once `main` and the `v0.5.0-alpha.2` tag are pushed to GitHub.
+Everything in this file is ready to copy and paste into daily.dev once `main` and the `v0.5.0-alpha.3` tag are pushed to GitHub.
 
 ## Pre-post checklist
 
 1. Confirm GitHub Pages deployed `https://f1nnd3v.github.io/squishdb/` and `https://f1nnd3v.github.io/squishdb/assets/social-preview.png` returns HTTP 200.
 2. Upload `docs/assets/social-preview.png` (1280x640 px, 174 KB) in GitHub repository Settings -> General -> Social preview.
-3. Confirm the `v0.5.0-alpha.2` GitHub Release finished building the Linux, macOS, and Windows archives.
+3. Confirm the `v0.5.0-alpha.3` GitHub Release finished building the Linux, macOS, and Windows archives.
 
 ## Visual assets (PNG, ready for daily.dev upload)
 
@@ -36,7 +36,7 @@ Upload `docs/assets/social-preview.png`.
 ### Body (copy and paste everything below)
 
 ```markdown
-I have been building **SquishDB**, an open-source (MIT), single-file embedded SQL database written in pure Rust (`v0.5.0-alpha.2`, 3 crate dependencies, no C toolchain).
+I have been building **SquishDB**, an open-source (MIT), single-file embedded SQL database written in pure Rust (`v0.5.0-alpha.3`, 3 crate dependencies, no C toolchain).
 
 It stores tables in 4,096-row PAX columnar pages and selects the smallest lossless codec per column on each page. Every integer, IEEE-754 float, string, and blob round-trips bit for bit.
 
@@ -95,7 +95,7 @@ SquishDB is not a drop-in replacement for SQLite or DuckDB.
 - Deep-dive article on the format and codecs: https://f1nnd3v.github.io/squishdb/how-it-works.html
 - Project page and quick start: https://f1nnd3v.github.io/squishdb/
 - Source code and benchmarks (MIT): https://github.com/F1nnD3v/squishdb
-- Crates.io package (`cargo install squishdb --version 0.5.0-alpha.2`): https://crates.io/crates/squishdb
+- Crates.io package (`cargo install squishdb --version 0.5.0-alpha.3`): https://crates.io/crates/squishdb
 - Prebuilt binaries: https://github.com/F1nnD3v/squishdb/releases
 
 If you test `squishdb migrate` on a real dataset and hit a weak ratio or a bug, let me know what schema you ran it on.
@@ -135,7 +135,7 @@ Carregar `docs/assets/social-preview.png`.
 ### Texto (copiar e colar)
 
 ```markdown
-Tenho estado a construir a **SquishDB**, uma base de dados SQL embutida num único ficheiro, open source (MIT) e escrita em Rust puro (`v0.5.0-alpha.2`, 3 dependências de crates, sem toolchain C).
+Tenho estado a construir a **SquishDB**, uma base de dados SQL embutida num único ficheiro, open source (MIT) e escrita em Rust puro (`v0.5.0-alpha.3`, 3 dependências de crates, sem toolchain C).
 
 A ideia é guardar linhas em páginas colunares PAX de 4,096 linhas e escolher automaticamente o codec sem perdas mais pequeno para cada coluna em cada página. Inteiros, floats IEEE-754, texto e blobs voltam sempre iguais bit a bit.
 
@@ -191,7 +191,7 @@ Também existem binários pré-compilados para Linux, macOS e Windows nas GitHub
 - Artigo técnico sobre o formato e os codecs: https://f1nnd3v.github.io/squishdb/how-it-works.html
 - Site do projeto: https://f1nnd3v.github.io/squishdb/
 - Repositório GitHub (MIT): https://github.com/F1nnD3v/squishdb
-- Pacote crates.io (`cargo install squishdb --version 0.5.0-alpha.2`): https://crates.io/crates/squishdb
+- Pacote crates.io (`cargo install squishdb --version 0.5.0-alpha.3`): https://crates.io/crates/squishdb
 - Binários pré-compilados: https://github.com/F1nnD3v/squishdb/releases
 
 Feedback técnico e testes em datasets reais são bem-vindos.

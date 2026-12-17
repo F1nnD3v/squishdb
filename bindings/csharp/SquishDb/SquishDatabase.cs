@@ -96,6 +96,12 @@ internal static class NativeMethods
 
         string baseDir = AppContext.BaseDirectory;
         candidates.Add(Path.Combine(baseDir, fileName));
+        string rid = RuntimeInformation.IsOSPlatform(OSPlatform.Windows)
+            ? "win-x64"
+            : RuntimeInformation.IsOSPlatform(OSPlatform.OSX)
+                ? (RuntimeInformation.OSArchitecture == Architecture.Arm64 ? "osx-arm64" : "osx-x64")
+                : "linux-x64";
+        candidates.Add(Path.Combine(baseDir, "runtimes", rid, "native", fileName));
 
         // Walk upward to locate repo target/release or target/debug
         var dir = new DirectoryInfo(Directory.GetCurrentDirectory());

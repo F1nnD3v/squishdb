@@ -6,7 +6,7 @@
 
 SquishDB is a single-file embedded SQL database written in Rust. It stores rows in 4,096-row columnar pages and picks the smallest lossless codec for each column on each page. On our benchmark suite, database files come out 6x to 19.4x smaller than vacuumed SQLite files, and smaller than Parquet at Zstd level 9, with bit-exact round-trips for integers, IEEE-754 floats, text, and blobs.
 
-This release is `v0.5.0-alpha.2` (`SQSHDB05`). Existing `SQSHDB04` databases migrate forward automatically on open. Keep separate backups if you put production data in an alpha release. Read the [documentation](https://f1nnd3v.github.io/squishdb/) and [CHANGELOG.md](CHANGELOG.md).
+This release is `v0.5.0-alpha.3` (`SQSHDB05`). Existing `SQSHDB04` databases migrate forward automatically on open. Keep separate backups if you put production data in an alpha release. Read the [documentation](https://f1nnd3v.github.io/squishdb/) and [CHANGELOG.md](CHANGELOG.md).
 
 For full CLI flags, Rust API examples, SQL syntax, and tuning notes, read [docs/GUIDE.md](docs/GUIDE.md). For Python, TypeScript/JavaScript, Java/Kotlin, C#/.NET, Go, C, and C++ bindings, read [docs/BINDINGS.md](docs/BINDINGS.md).
 
@@ -26,20 +26,20 @@ curl -fsSL https://f1nnd3v.github.io/squishdb/install.sh | sh
 irm https://f1nnd3v.github.io/squishdb/install.ps1 | iex
 ```
 
-You can also download archives directly from [GitHub Releases](https://github.com/F1nnD3v/squishdb/releases) (`x86_64-unknown-linux-gnu.tar.gz`, `aarch64-apple-darwin.tar.gz`, `x86_64-apple-darwin.tar.gz`, `x86_64-pc-windows-msvc.zip`, and `SHA256SUMS.txt`).
+You can also download release archives (CLI, `libsquishdb`, headers, Python `.whl`, npm `.tgz`, NuGet `.nupkg`, and Java `.jar`) directly from [GitHub Releases](https://github.com/F1nnD3v/squishdb/releases) with `SHA256SUMS.txt`.
 
 ### Install with Cargo
 
 Install from [crates.io](https://crates.io/crates/squishdb) with Rust 1.75 or newer:
 
 ```bash
-cargo install squishdb --version 0.5.0-alpha.2
+cargo install squishdb --version 0.5.0-alpha.3
 ```
 
 If you use `cargo-binstall`, download the prebuilt binary directly:
 
 ```bash
-cargo binstall squishdb@0.5.0-alpha.2
+cargo binstall squishdb@0.5.0-alpha.3
 ```
 
 Or build from source:
@@ -83,7 +83,7 @@ Add the crate to `Cargo.toml`:
 
 ```toml
 [dependencies]
-squishdb = "0.5.0-alpha.2"
+squishdb = "0.5.0-alpha.3"
 ```
 
 Single-handle usage:

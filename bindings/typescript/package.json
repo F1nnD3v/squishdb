@@ -1,6 +1,6 @@
 {
   "name": "squishdb",
-  "version": "0.5.0-alpha.2",
+  "version": "0.5.0-alpha.3",
   "description": "TypeScript and JavaScript bindings for SquishDB (Node.js, Bun, and Deno).",
   "type": "module",
   "main": "./src/index.mjs",
@@ -11,11 +11,24 @@
       "import": "./src/index.mjs"
     }
   },
+  "files": [
+    "src/",
+    "scripts/",
+    "README.md",
+    "LICENSE"
+  ],
   "scripts": {
+    "postinstall": "node ./scripts/postinstall.mjs",
     "test": "node --test test/squishdb.test.mjs"
   },
-  "optionalDependencies": {
-    "koffi": "^2.9.0"
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/F1nnD3v/squishdb.git",
+    "directory": "bindings/typescript"
+  },
+  "homepage": "https://f1nnd3v.github.io/squishdb/",
+  "bugs": {
+    "url": "https://github.com/F1nnD3v/squishdb/issues"
   },
   "keywords": [
     "database",

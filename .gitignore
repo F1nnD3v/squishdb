@@ -24,7 +24,10 @@ Thumbs.db
 
 # Language binding build artifacts
 *.egg-info/
+dist/
 bindings/typescript/node_modules/
+bindings/typescript/bin/
+bindings/csharp/SquishDb/runtimes/
 bindings/java/out/
 *.class
 bindings/csharp/*/bin/

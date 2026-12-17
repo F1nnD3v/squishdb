@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from importlib import metadata as _metadata
 import json
 from pathlib import Path
 import threading
@@ -23,6 +24,11 @@ from ._ffi import (
 apilevel = "2.0"
 threadsafety = 1
 paramstyle = "qmark"
+
+try:
+    __version__ = _metadata.version("squishdb")
+except _metadata.PackageNotFoundError:
+    __version__ = "0.5.0a3"
 
 
 class Error(Exception):
@@ -386,6 +392,7 @@ def connect(path: Union[str, Path], **kwargs: Any) -> Connection:
 
 
 __all__ = [
+    "__version__",
     "apilevel",
     "threadsafety",
     "paramstyle",

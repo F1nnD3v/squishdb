@@ -7,6 +7,7 @@ on:
 
 permissions:
   contents: write
+  id-token: write
 
 env:
   CARGO_TERM_COLOR: always
@@ -19,24 +20,40 @@ jobs:
       matrix:
         include:
           - target: x86_64-unknown-linux-gnu
-            os: ubuntu-latest
+            os: ubuntu-22.04
             archive: tar.gz
             bin: squishdb
+            lib: libsquishdb.so
+            static_lib: libsquishdb.a
+            rid: linux-x64
+            wheel_plat: linux-auto
             cross: false
           - target: x86_64-pc-windows-msvc
             os: windows-latest
             archive: zip
             bin: squishdb.exe
+            lib: squishdb.dll
+            static_lib: squishdb.dll.lib
+            rid: win-x64
+            wheel_plat: win_amd64
             cross: false
           - target: aarch64-apple-darwin
             os: macos-latest
             archive: tar.gz
             bin: squishdb
+            lib: libsquishdb.dylib
+            static_lib: libsquishdb.a
+            rid: osx-arm64
+            wheel_plat: macosx_11_0_arm64
             cross: false
           - target: x86_64-apple-darwin
             os: macos-latest
             archive: tar.gz
             bin: squishdb
+            lib: libsquishdb.dylib
+            static_lib: libsquishdb.a
+            rid: osx-x64
+            wheel_plat: macosx_10_12_x86_64
             cross: true
     runs-on: ${{ matrix.os }}
     steps:
@@ -48,13 +65,20 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
-      - name: Build release CLI binary
-        run: cargo build --release --locked --target ${{ matrix.target }} --bin squishdb
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build release CLI binary and native library
+        run: cargo build --release --locked --target ${{ matrix.target }}
 
       - name: Smoke test native CLI binary
         if: ${{ !matrix.cross }}
         shell: bash
-        run: ./target/${{ matrix.target }}/release/${{ matrix.bin }} --help
+        run: |
+          ./target/${{ matrix.target }}/release/${{ matrix.bin }} --version
+          ./target/${{ matrix.target }}/release/${{ matrix.bin }} --help
 
       - name: Package tar.gz archive (Unix)
         if: ${{ matrix.archive == 'tar.gz' }}
@@ -62,8 +86,11 @@ jobs:
         run: |
           set -euo pipefail
           STAGE="squishdb-${GITHUB_REF_NAME}-${{ matrix.target }}"
-          mkdir -p "dist/${STAGE}"
+          mkdir -p "dist/${STAGE}/lib" "dist/${STAGE}/include"
           cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/${STAGE}/"
+          cp "target/${{ matrix.target }}/release/${{ matrix.lib }}" "dist/${STAGE}/lib/"
+          cp "target/${{ matrix.target }}/release/${{ matrix.static_lib }}" "dist/${STAGE}/lib/"
+          cp include/squishdb.h include/squishdb.hpp "dist/${STAGE}/include/"
           cp LICENSE README.md "dist/${STAGE}/"
           tar -C dist -czf "dist/${STAGE}.tar.gz" "${STAGE}"
           rm -rf "dist/${STAGE}"
@@ -73,11 +100,56 @@ jobs:
         shell: pwsh
         run: |
           $stage = "squishdb-$($env:GITHUB_REF_NAME)-${{ matrix.target }}"
-          New-Item -ItemType Directory -Force -Path "dist/$stage" | Out-Null
+          New-Item -ItemType Directory -Force -Path "dist/$stage/lib", "dist/$stage/include" | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/$stage/"
+          Copy-Item "target/${{ matrix.target }}/release/${{ matrix.lib }}" "dist/$stage/lib/"
+          Copy-Item "target/${{ matrix.target }}/release/${{ matrix.static_lib }}" "dist/$stage/lib/"
+          Copy-Item include/squishdb.h, include/squishdb.hpp "dist/$stage/include/"
           Copy-Item LICENSE, README.md "dist/$stage/"
           Compress-Archive -Path "dist/$stage" -DestinationPath "dist/$stage.zip" -Force
           Remove-Item -Recurse -Force "dist/$stage"
+
+      - name: Build platform Python wheel
+        shell: bash
+        run: |
+          set -euo pipefail
+          PLAT="${{ matrix.wheel_plat }}"
+          if [ "$PLAT" = "linux-auto" ]; then
+            GLIBC_VER="$(ldd --version | head -n 1 | grep -oE '[0-9]+\.[0-9]+$' | tr '.' '_')"
+            PLAT="manylinux_${GLIBC_VER}_x86_64"
+          fi
+          python3 scripts/build_python_wheel.py \
+            --version "${GITHUB_REF_NAME}" \
+            --platform-tag "${PLAT}" \
+            --lib "target/${{ matrix.target }}/release/${{ matrix.lib }}" \
+            --out-dir dist/wheels
+
+      - name: Smoke test standalone Python wheel
+        if: ${{ !matrix.cross }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          WHEEL="$(ls "$PWD"/dist/wheels/*.whl | head -n 1)"
+          TMP_VENV="$(mktemp -d)"
+          python3 -m venv "$TMP_VENV"
+          if [ -x "$TMP_VENV/Scripts/python.exe" ]; then
+            PY="$TMP_VENV/Scripts/python.exe"
+          else
+            PY="$TMP_VENV/bin/python"
+          fi
+          "$PY" -m pip install --no-deps --force-reinstall "$WHEEL"
+          (
+            cd "$TMP_VENV"
+            "$PY" -c "import squishdb; c = squishdb.connect('smoke.sqdb'); c.execute('CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT);'); c.execute('INSERT INTO t VALUES (?, ?);', (1, 'ok')); rows = list(c.query('SELECT * FROM t;')); assert rows == [{'id': 1, 'v': 'ok'}], rows; c.close(); print('wheel smoke ok:', squishdb.__version__, squishdb.version())"
+          )
+          rm -rf "$TMP_VENV"
+
+      - name: Stage native shared library for NuGet
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "dist/nativelibs/${{ matrix.rid }}/native"
+          cp "target/${{ matrix.target }}/release/${{ matrix.lib }}" "dist/nativelibs/${{ matrix.rid }}/native/"
 
       - name: Upload release archive
         uses: actions/upload-artifact@v4
@@ -86,30 +158,242 @@ jobs:
           path: dist/squishdb-*
           if-no-files-found: error
 
-  publish:
-    name: Publish GitHub Release
+      - name: Upload Python wheel
+        uses: actions/upload-artifact@v4
+        with:
+          name: wheel-${{ matrix.target }}
+          path: dist/wheels/*.whl
+          if-no-files-found: error
+
+      - name: Upload native shared library
+        uses: actions/upload-artifact@v4
+        with:
+          name: nativelib-${{ matrix.rid }}
+          path: dist/nativelibs/
+          if-no-files-found: error
+
+  package-bindings:
+    name: Package NuGet, npm, and Java bindings
     needs: build
     runs-on: ubuntu-latest
     steps:
-      - name: Download all release archives
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up .NET 8
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Set up Java 25
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "25"
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Download native libraries
+        uses: actions/download-artifact@v4
+        with:
+          pattern: nativelib-*
+          path: bindings/csharp/SquishDb/runtimes
+          merge-multiple: true
+
+      - name: Pack NuGet package
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          mkdir -p dist/nuget
+          dotnet pack bindings/csharp/SquishDb/SquishDb.csproj -c Release -p:Version="${VERSION}" -o dist/nuget
+
+      - name: Build Java JAR
+        run: |
+          set -euo pipefail
+          mkdir -p dist/java /tmp/squishdb-java-classes
+          javac -d /tmp/squishdb-java-classes bindings/java/src/com/squishdb/SquishDb.java
+          jar --create --file "dist/java/squishdb-${GITHUB_REF_NAME}.jar" -C /tmp/squishdb-java-classes .
+
+      - name: Pack npm tarball
+        run: |
+          set -euo pipefail
+          mkdir -p dist/npm
+          cp README.md LICENSE bindings/typescript/
+          npm --prefix bindings/typescript pack --pack-destination "$PWD/dist/npm"
+
+      - name: Upload binding packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: binding-packages
+          path: |
+            dist/nuget/*.nupkg
+            dist/java/*.jar
+            dist/npm/*.tgz
+          if-no-files-found: error
+
+  publish-github-release:
+    name: Publish GitHub Release
+    needs: [build, package-bindings]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download release archives
         uses: actions/download-artifact@v4
         with:
           pattern: release-*
           path: dist
           merge-multiple: true
 
-      - name: Generate SHA256SUMS.txt
-        working-directory: dist
+      - name: Download Python wheels
+        uses: actions/download-artifact@v4
+        with:
+          pattern: wheel-*
+          path: dist
+          merge-multiple: true
+
+      - name: Download binding packages
+        uses: actions/download-artifact@v4
+        with:
+          name: binding-packages
+          path: dist-bindings
+
+      - name: Flatten release artifacts and generate SHA256SUMS.txt
         run: |
           set -euo pipefail
-          LC_ALL=C sha256sum squishdb-* > SHA256SUMS.txt
+          find dist-bindings -type f -exec cp {} dist/ \;
+          cd dist
+          LC_ALL=C sha256sum * > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          files: |
-            dist/squishdb-*
-            dist/SHA256SUMS.txt
+          files: dist/*
           generate_release_notes: true
           prerelease: ${{ contains(github.ref_name, '-') }}
+
+  publish-crates:
+    name: Publish to crates.io
+    needs: publish-github-release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Publish crate
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${CARGO_REGISTRY_TOKEN}" ]; then
+            echo "CARGO_REGISTRY_TOKEN secret not configured; skipping crates.io publish."
+            exit 0
+          fi
+          cargo publish --locked
+
+  publish-pypi:
+    name: Publish Python wheels to PyPI
+    needs: publish-github-release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download Python wheels
+        uses: actions/download-artifact@v4
+        with:
+          pattern: wheel-*
+          path: dist/wheels
+          merge-multiple: true
+
+      - name: Check PyPI configuration
+        id: check
+        env:
+          PYPI_API_TOKEN: ${{ secrets.PYPI_API_TOKEN }}
+          PYPI_TRUSTED_PUBLISHING: ${{ vars.PYPI_TRUSTED_PUBLISHING }}
+        run: |
+          if [ -n "${PYPI_API_TOKEN}" ]; then
+            echo "mode=token" >> "$GITHUB_OUTPUT"
+          elif [ "${PYPI_TRUSTED_PUBLISHING}" = "true" ]; then
+            echo "mode=oidc" >> "$GITHUB_OUTPUT"
+          else
+            echo "mode=skip" >> "$GITHUB_OUTPUT"
+            echo "Neither PYPI_API_TOKEN secret nor PYPI_TRUSTED_PUBLISHING=true variable is configured; skipping PyPI publish."
+          fi
+
+      - name: Publish to PyPI (token)
+        if: steps.check.outputs.mode == 'token'
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          password: ${{ secrets.PYPI_API_TOKEN }}
+          packages-dir: dist/wheels
+          skip-existing: true
+
+      - name: Publish to PyPI (Trusted Publishing OIDC)
+        if: steps.check.outputs.mode == 'oidc'
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/wheels
+          skip-existing: true
+
+  publish-npm:
+    name: Publish TypeScript package to npm
+    needs: publish-github-release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Publish to npm
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${NODE_AUTH_TOKEN}" ]; then
+            echo "NPM_TOKEN secret not configured; skipping npm publish."
+            exit 0
+          fi
+          cp README.md LICENSE bindings/typescript/
+          TAG_FLAG=""
+          if [[ "${GITHUB_REF_NAME}" == *-* ]]; then
+            TAG_FLAG="--tag alpha"
+          fi
+          npm --prefix bindings/typescript publish --access public ${TAG_FLAG}
+
+  publish-nuget:
+    name: Publish C# package to NuGet
+    needs: publish-github-release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Set up .NET 8
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Download binding packages
+        uses: actions/download-artifact@v4
+        with:
+          name: binding-packages
+          path: dist-bindings
+
+      - name: Push to NuGet
+        env:
+          NUGET_API_KEY: ${{ secrets.NUGET_API_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${NUGET_API_KEY}" ]; then
+            echo "NUGET_API_KEY secret not configured; skipping NuGet publish."
+            exit 0
+          fi
+          dotnet nuget push dist-bindings/nuget/*.nupkg \
+            --api-key "${NUGET_API_KEY}" \
+            --source https://api.nuget.org/v3/index.json \
+            --skip-duplicate

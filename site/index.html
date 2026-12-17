@@ -42,7 +42,7 @@
     <div class="hero">
       <div class="title-row">
         <h1>SquishDB</h1>
-        <span class="badge">v0.5.0-alpha.2</span>
+        <span class="badge">v0.5.0-alpha.3</span>
       </div>
       <p class="lede">SquishDB is a single-file embedded SQL database written in pure Rust. It stores rows in 4,096-row columnar pages and compresses each column with a lossless codec chosen for its data.</p>
       <div class="actions">
@@ -175,13 +175,13 @@ irm https://f1nnd3v.github.io/squishdb/install.ps1 | iex</code></pre></div>
   SELECT device_id, COUNT(*), AVG(temp)
   FROM readings GROUP BY device_id;
 "</code></pre></div>
-          <p>With Rust 1.75 or newer, you can also run <code>cargo install squishdb --version 0.5.0-alpha.2</code> or <code>cargo binstall squishdb@0.5.0-alpha.2</code>.</p>
+          <p>With Rust 1.75 or newer, you can also run <code>cargo install squishdb --version 0.5.0-alpha.3</code> or <code>cargo binstall squishdb@0.5.0-alpha.3</code>.</p>
         </div>
 
         <div id="rust" data-tab="Rust">
           <h3>Rust</h3>
           <p>Add the crate from <a href="https://crates.io/crates/squishdb">crates.io</a>.</p>
-          <div class="code"><pre tabindex="0"><code>cargo add squishdb@0.5.0-alpha.2</code></pre></div>
+          <div class="code"><pre tabindex="0"><code>cargo add squishdb@0.5.0-alpha.3</code></pre></div>
           <div class="code"><pre tabindex="0"><code>use squishdb::{Database, QueryResult};
 
 fn main() -&gt; squishdb::types::Result&lt;()&gt; {

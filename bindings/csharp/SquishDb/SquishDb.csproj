@@ -7,7 +7,17 @@
     <AssemblyName>SquishDb.Net</AssemblyName>
     <RootNamespace>SquishDb</RootNamespace>
     <PackageId>SquishDb</PackageId>
-    <Version>0.5.0-alpha.2</Version>
-    <Description>C# / .NET bindings for SquishDB via P/Invoke.</Description>
+    <Version>0.5.0-alpha.3</Version>
+    <Authors>F1nnD3v</Authors>
+    <Description>Embedded single-file SQL database in Rust with PAX-v4 columnar compression via P/Invoke.</Description>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageProjectUrl>https://f1nnd3v.github.io/squishdb/</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/F1nnD3v/squishdb.git</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <PackageTags>database;embedded;sql;compression;columnar;squishdb</PackageTags>
   </PropertyGroup>
+
+  <ItemGroup Condition="Exists('runtimes')">
+    <None Include="runtimes\**\*" Pack="true" PackagePath="runtimes" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
 </Project>

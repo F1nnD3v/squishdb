@@ -627,6 +627,10 @@ fn main() {
             print_usage();
             Ok(())
         }
+        "-V" | "--version" | "version" => {
+            println!("squishdb {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
         db_file => {
             if args.get(2).map(|s| s.as_str()) == Some("-c") {
                 if args.len() < 4 {

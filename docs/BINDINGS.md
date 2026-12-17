@@ -10,7 +10,17 @@ All bindings support:
 - Shared read-only concurrent connections (`open_readonly`)
 - `checkpoint`, `vacuum`, `backup_to`, and structured JSON `stats`
 
-## Build the native library once
+## Prebuilt libraries and packages (no Rust required)
+
+Each [GitHub Release](https://github.com/F1nnD3v/squishdb/releases) bundles both the CLI binary and the native shared/static libraries plus C/C++ headers (`lib/` and `include/`) for Linux x86_64, Windows x86_64, macOS arm64, and macOS x86_64, along with standalone packages:
+
+- **Python.** Download the `.whl` matching your platform from GitHub Releases and run `pip install squishdb-*.whl` (or `pip install --pre squishdb` once published to PyPI). The wheel bundles `libsquishdb` inside the package so no Rust toolchain is required.
+- **TypeScript / JavaScript.** Install from the release `.tgz` or `npm install squishdb@alpha` (once published to npm). The postinstall script downloads the matching CLI binary with SHA-256 verification.
+- **C# / .NET.** Install `SquishDb.<version>.nupkg` from GitHub Releases or `dotnet add package SquishDb --prerelease` (once published to NuGet). Native libraries for all four targets live under `runtimes/<rid>/native/`.
+- **Java / Kotlin.** Download `squishdb-v<version>.jar` and extract `lib/libsquishdb.*` from your platform archive, then pass `-DSQUISHDB_LIB_PATH` or set `SQUISHDB_LIB_PATH`.
+- **C and C++17.** Extract `include/squishdb.h`, `include/squishdb.hpp`, and `lib/` from your platform archive.
+
+## Build the native library from source
 
 ```bash
 cargo build --release

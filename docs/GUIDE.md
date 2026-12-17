@@ -1,6 +1,6 @@
 # SquishDB installation and usage guide
 
-Version `v0.5.0-alpha.2` (`SQSHDB05` PAX-v4 format with automatic forward migration from `SQSHDB04`).
+Version `v0.5.0-alpha.3` (`SQSHDB05` PAX-v4 format with automatic forward migration from `SQSHDB04`).
 
 ## Prerequisites and installation
 

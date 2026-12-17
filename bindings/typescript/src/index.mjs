@@ -24,8 +24,10 @@ function findBinary(explicitPath) {
     return process.env.SQUISHDB_BIN;
   }
   const exe = process.platform === "win32" ? "squishdb.exe" : "squishdb";
+  const bundled = path.resolve(__dirname, "..", "bin", exe);
   const repoRoot = path.resolve(__dirname, "..", "..", "..");
   const candidates = [
+    bundled,
     path.join(repoRoot, "target", "release", exe),
     path.join(repoRoot, "target", "debug", exe),
     path.join(process.cwd(), "target", "release", exe),

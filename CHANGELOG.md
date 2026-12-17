@@ -2,6 +2,18 @@
 
 All notable changes to SquishDB are listed here. The format follows Keep a Changelog, and versions follow Semantic Versioning with alpha pre-release tags. The file format is `SQSHDB05`. Databases in `SQSHDB04` migrate forward on open.
 
+## [0.5.0-alpha.3] - 2026-12-17
+
+### Added
+
+- CLI `-V` / `--version` flag printing `squishdb <version>`.
+- One-line SHA-256 verified install and upgrade scripts (`site/install.sh` and `site/install.ps1`) plus `cargo-binstall` metadata in `Cargo.toml`.
+- Prebuilt native shared libraries (`libsquishdb.so`, `libsquishdb.dylib`, `squishdb.dll`) and C/C++ headers (`include/squishdb.h`, `include/squishdb.hpp`) inside GitHub Release archives.
+- Standalone PEP 427 Python wheel builder (`scripts/build_python_wheel.py`) bundling `libsquishdb` for Linux, macOS, and Windows.
+- Zero-dependency npm postinstall downloader (`bindings/typescript/scripts/postinstall.mjs`) with SHA-256 verification and bundled `bin/` lookup.
+- Multi-RID NuGet packaging (`runtimes/{linux-x64,win-x64,osx-arm64,osx-x64}/native/`), Java JAR artifact, and automated registry publish jobs in `.github/workflows/release.yml` for crates.io, PyPI, npm, and NuGet.
+- Exported `squishdb.__version__` in the Python package.
+
 ## [0.5.0-alpha.2] - 2026-12-17
 
 ### Fixed
@@ -64,5 +76,6 @@ All notable changes to SquishDB are listed here. The format follows Keep a Chang
 
 - First public commit. Single-file embedded SQL database with PAX-v4 columnar pages, per-column lossless compression, and a write-ahead log.
 
+[0.5.0-alpha.3]: https://github.com/F1nnD3v/squishdb/compare/v0.5.0-alpha.2...v0.5.0-alpha.3
 [0.5.0-alpha.2]: https://github.com/F1nnD3v/squishdb/compare/v0.5.0-alpha.1...v0.5.0-alpha.2
 [0.5.0-alpha.1]: https://github.com/F1nnD3v/squishdb/releases/tag/v0.5.0-alpha.1
