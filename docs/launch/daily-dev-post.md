@@ -25,9 +25,9 @@ Everything in this file is ready to copy and paste into daily.dev once `main` an
 
 ### Title (pick one)
 
-- `I built a single-file embedded SQL database in pure Rust that shrinks SQLite files up to 19.4x`
+- `I built a single-file embedded SQL database in pure Rust, up to 19.4x smaller than SQLite`
 - `SquishDB: a single-file SQL database in pure Rust with 4,096-row PAX columnar pages`
-- `How SquishDB shrinks SQLite files 6x to 19.4x on structured data without linking libsqlite3`
+- `How SquishDB stores SQL databases 6x to 19.4x smaller than SQLite in pure Rust`
 
 ### Cover image
 
@@ -126,7 +126,7 @@ Repo (MIT): https://github.com/F1nnD3v/squishdb
 
 ### Título
 
-`Criei uma base de dados SQL embutida num único ficheiro em Rust puro que reduz ficheiros SQLite até 19.4x`
+`Criei uma base de dados SQL embutida num único ficheiro em Rust puro, até 19.4x mais pequena que SQLite`
 
 ### Imagem de capa
 

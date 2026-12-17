@@ -3,13 +3,13 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>How SquishDB shrinks SQLite files 6x to 19.4x in pure Rust</title>
+  <title>How SquishDB stores SQL databases 6x to 19.4x smaller than SQLite in pure Rust</title>
   <meta name="description" content="Where the bytes go in a SQLite row, and how 4,096-row columnar pages and per-column codecs cut 54.7 bytes per row to 2.8.">
   <link rel="canonical" href="https://f1nnd3v.github.io/squishdb/how-it-works.html">
   <meta name="theme-color" content="#0d1117">
   <meta property="og:type" content="article">
   <meta property="og:site_name" content="SquishDB">
-  <meta property="og:title" content="How SquishDB shrinks SQLite files 6x to 19.4x in pure Rust">
+  <meta property="og:title" content="How SquishDB stores SQL databases 6x to 19.4x smaller than SQLite in pure Rust">
   <meta property="og:description" content="Where the bytes go in a SQLite row, and how 4,096-row columnar pages and per-column codecs cut 54.7 bytes per row to 2.8.">
   <meta property="og:url" content="https://f1nnd3v.github.io/squishdb/how-it-works.html">
   <meta property="og:image" content="https://f1nnd3v.github.io/squishdb/assets/social-preview.png">
@@ -17,7 +17,7 @@
   <meta property="og:image:height" content="640">
   <meta property="og:image:alt" content="SquishDB, a single-file embedded SQL database written in Rust">
   <meta name="twitter:card" content="summary_large_image">
-  <meta name="twitter:title" content="How SquishDB shrinks SQLite files 6x to 19.4x in pure Rust">
+  <meta name="twitter:title" content="How SquishDB stores SQL databases 6x to 19.4x smaller than SQLite in pure Rust">
   <meta name="twitter:description" content="Where the bytes go in a SQLite row, and how 4,096-row columnar pages and per-column codecs cut 54.7 bytes per row to 2.8.">
   <meta name="twitter:image" content="https://f1nnd3v.github.io/squishdb/assets/social-preview.png">
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%230d1117'/%3E%3Crect x='3' y='3' width='10' height='3' fill='%236e7681'/%3E%3Crect x='3' y='8' width='4' height='5' fill='%232ea043'/%3E%3C/svg%3E">
@@ -39,7 +39,7 @@
 
   <main id="main" class="wrap">
     <article class="article">
-      <h1>How SquishDB shrinks SQLite files 6x to 19.4x in pure Rust</h1>
+      <h1>How SquishDB stores SQL databases 6x to 19.4x smaller than SQLite in pure Rust</h1>
       <p class="byline">Written for v0.5.0-alpha.3. File paths link to the source on GitHub.</p>
 
       <p>Take 150,000 sensor readings from 64 devices. In a vacuumed SQLite file they use 7.82 MB, or 54.7 bytes per row. In SquishDB they use 0.40 MB, or 2.8 bytes per row, and every value comes back bit for bit.</p>
