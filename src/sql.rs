@@ -525,12 +525,14 @@ const CLAUSE_KEYWORDS: &[&str] = &[
 
 /// Deepest nesting of expressions and subqueries the parser accepts.
 ///
-/// The parser is recursive descent, so every nested parenthesis, NOT, unary
-/// minus, CASE or subquery costs several stack frames. Without a limit, about
-/// 800 levels overflow a 2 MiB thread stack in a release build (under 100 in a
+/// The parser uses recursive descent, so every nested parenthesis, NOT, unary
+/// minus, CASE, or subquery adds stack frames. Without a limit, about 800
+/// levels overflow a 2 MiB thread stack in a release build (under 100 in a
 /// debug build), and a stack overflow aborts the whole process because Rust
-/// can't catch it. Past this depth the statement fails with a normal SQL
-/// error instead. The value keeps debug builds on a 2 MiB stack safe.
+/// cannot catch it. Queries (`SELECT` and `WITH`) count as 2 levels each
+/// because executing nested queries recurses through `execute_select_with_ctes`,
+/// whose debug stack frames are larger than expression frames. Past this limit
+/// the statement fails with a normal SQL error instead.
 pub const MAX_EXPR_DEPTH: usize = 64;
 
 struct Parser<'a> {
@@ -555,18 +557,23 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Runs `f` one nesting level deeper, failing once MAX_EXPR_DEPTH is passed.
-    fn nested<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
-        if self.depth >= MAX_EXPR_DEPTH {
+    /// Runs `f` with `cost` added to the nesting depth. Returns an error past MAX_EXPR_DEPTH.
+    fn nested_by<T>(&mut self, cost: usize, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        if self.depth + cost > MAX_EXPR_DEPTH {
             return Err(Error::Sql(format!(
-                "Expression nested too deeply (limit is {} levels)",
+                "Expression or subquery nested too deeply (limit is {} levels)",
                 MAX_EXPR_DEPTH
             )));
         }
-        self.depth += 1;
+        self.depth += cost;
         let out = f(self);
-        self.depth -= 1;
+        self.depth -= cost;
         out
+    }
+
+    /// Runs `f` one nesting level deeper. Returns an error past MAX_EXPR_DEPTH.
+    fn nested<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        self.nested_by(1, f)
     }
 
     fn bind_next_param(&mut self) -> Result<Value> {
@@ -1326,7 +1333,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_query(&mut self) -> Result<SelectStmt> {
-        self.nested(|p| p.parse_query_inner())
+        self.nested_by(2, |p| p.parse_query_inner())
     }
 
     fn parse_query_inner(&mut self) -> Result<SelectStmt> {
