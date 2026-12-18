@@ -523,12 +523,25 @@ const CLAUSE_KEYWORDS: &[&str] = &[
     "WITH",
 ];
 
+/// Deepest nesting of expressions and subqueries the parser accepts.
+///
+/// The parser uses recursive descent, so every nested parenthesis, NOT, unary
+/// minus, CASE, or subquery adds stack frames. Without a limit, about 800
+/// levels overflow a 2 MiB thread stack in a release build (under 100 in a
+/// debug build), and a stack overflow aborts the whole process because Rust
+/// cannot catch it. Queries (`SELECT` and `WITH`) count as 2 levels each
+/// because executing nested queries recurses through `execute_select_with_ctes`,
+/// whose debug stack frames are larger than expression frames. Past this limit
+/// the statement fails with a normal SQL error instead.
+pub const MAX_EXPR_DEPTH: usize = 64;
+
 struct Parser<'a> {
     tokens: Vec<Token>,
     pos: usize,
     params: &'a [Value],
     next_param: usize,
     used_params: Vec<bool>,
+    depth: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -540,7 +553,27 @@ impl<'a> Parser<'a> {
             params,
             next_param: 0,
             used_params: vec![false; n],
+            depth: 0,
         }
+    }
+
+    /// Runs `f` with `cost` added to the nesting depth. Returns an error past MAX_EXPR_DEPTH.
+    fn nested_by<T>(&mut self, cost: usize, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        if self.depth + cost > MAX_EXPR_DEPTH {
+            return Err(Error::Sql(format!(
+                "Expression or subquery nested too deeply (limit is {} levels)",
+                MAX_EXPR_DEPTH
+            )));
+        }
+        self.depth += cost;
+        let out = f(self);
+        self.depth -= cost;
+        out
+    }
+
+    /// Runs `f` one nesting level deeper. Returns an error past MAX_EXPR_DEPTH.
+    fn nested<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        self.nested_by(1, f)
     }
 
     fn bind_next_param(&mut self) -> Result<Value> {
@@ -1300,6 +1333,10 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_query(&mut self) -> Result<SelectStmt> {
+        self.nested_by(2, |p| p.parse_query_inner())
+    }
+
+    fn parse_query_inner(&mut self) -> Result<SelectStmt> {
         let mut ctes = Vec::new();
         if self.eat_kw("WITH") {
             loop {
@@ -1563,7 +1600,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_expr(&mut self) -> Result<Expr> {
-        self.parse_or()
+        self.nested(|p| p.parse_or())
     }
 
     fn parse_or(&mut self) -> Result<Expr> {
@@ -1594,7 +1631,8 @@ impl<'a> Parser<'a> {
 
     fn parse_not(&mut self) -> Result<Expr> {
         if self.eat_kw("NOT") {
-            return Ok(Expr::UnaryNot(Box::new(self.parse_not()?)));
+            let inner = self.nested(|p| p.parse_not())?;
+            return Ok(Expr::UnaryNot(Box::new(inner)));
         }
         self.parse_comparison()
     }
@@ -1754,7 +1792,8 @@ impl<'a> Parser<'a> {
                     }
                     _ => {}
                 }
-                Ok(Expr::UnaryNeg(Box::new(self.parse_primary()?)))
+                let inner = self.nested(|p| p.parse_primary())?;
+                Ok(Expr::UnaryNeg(Box::new(inner)))
             }
             Token::LParen => {
                 let e = self.parse_expr()?;
