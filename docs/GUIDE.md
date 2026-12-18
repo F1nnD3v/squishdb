@@ -41,6 +41,10 @@ squishdb <file.sqdb> -c "<SQL>"                       Execute SQL statement(s)
 squishdb stats <file.sqdb>                            Show storage, index & cache stats
 squishdb migrate <src.sqlite> <dst.sqdb> [--profile P] [--cluster tbl:c1,c2] [--threads N]
                                                       Migrate SQLite 3 database directly to .sqdb
+squishdb import <file.sqdb> <src> --table T [--format F] [--delimiter C] [--no-header]
+                [--cluster c1,c2] [--profile P]       Import CSV, TSV, Parquet or Arrow IPC
+squishdb export <file.sqdb> <table> <dst> [--format F] [--delimiter C] [--no-header]
+                                                      Export a table to CSV, TSV, Parquet or Arrow IPC
 squishdb import-bin <file.sqdb> [profile] [col1,col2] Bulk import (+ optional cluster keys)
 squishdb export-bin <file.sqdb> <table>               Exact lossless binary export
 squishdb bench-lookup <file.sqdb> < queries.sql       Measure query latency from stdin
@@ -102,6 +106,29 @@ Benchmark newline-delimited queries in a single process without startup overhead
 
 ```bash
 squishdb bench-lookup demo.sqdb < queries.sql
+```
+
+### Importing and exporting files
+
+Load CSV, TSV, Parquet, or Arrow IPC files into a new or existing table with `squishdb import`, and write any table back out with `squishdb export`:
+
+```bash
+squishdb import market.sqdb quotes.csv --table quotes --cluster symbol,ts
+squishdb import market.sqdb fills.tsv --table fills --no-header --profile max
+squishdb export market.sqdb quotes quotes-copy.csv
+squishdb export market.sqdb quotes quotes.parquet
+```
+
+SquishDB picks the format from the file extension (`.csv`, `.tsv`, `.parquet`, `.pq`, `.arrow`, `.feather`, `.ipc`). Pass `--format csv|tsv|parquet|arrow` to override the extension. Use `--delimiter <char>` (or `--delimiter tab`) to set a custom field separator and `--no-header` for headerless CSV or TSV files.
+
+When importing into a new table from CSV or TSV, SquishDB infers `INTEGER`, `REAL`, or `TEXT` per column and keeps zero-padded strings (`01234`) and leading-plus strings (`+14155550199`) as `TEXT`. Create the table first to enforce your own schema. Empty unquoted fields import as `NULL`, quoted empty strings (`""`) import as empty `TEXT`, and `BLOB` values use the `\x` hex form.
+
+CSV and TSV work in the default build with no extra crates. Parquet and Arrow IPC require optional Cargo features:
+
+```bash
+cargo build --release --features arrow         # Arrow IPC only
+cargo build --release --features parquet       # Parquet and Arrow IPC
+cargo build --release --features parquet-zstd  # adds Zstd Parquet pages (needs a C compiler)
 ```
 
 ## Using SquishDB in Rust
