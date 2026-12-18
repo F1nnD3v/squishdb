@@ -38,6 +38,9 @@ jobs:
       - name: Run unit, integration, fuzz & crash tests (debug)
         run: cargo test --all-targets
 
+      - name: Run Parquet and Arrow IPC tests (optional features)
+        run: cargo test --features parquet --test file_formats
+
       - name: Run release test suite & throughput checks
         run: cargo test --release --all-targets
 

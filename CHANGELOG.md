@@ -2,6 +2,14 @@
 
 All notable changes to SquishDB are listed here. The format follows Keep a Changelog, and versions follow Semantic Versioning with alpha pre-release tags. The file format is `SQSHDB05`. Databases in `SQSHDB04` migrate forward on open.
 
+## [Unreleased]
+
+### Added
+
+- `squishdb import` and `squishdb export` CLI commands for CSV, TSV, Parquet, and Arrow IPC files.
+- `import_csv`, `export_csv`, and `export_csv_file` in the library. CSV support uses `std` only. Import checks the whole file before it writes a row, and infers INTEGER, REAL, or TEXT for new tables.
+- Optional `arrow` and `parquet` Cargo features with `squishdb::arrow_io::{import_arrow, export_arrow, import_parquet, export_parquet}`. Parquet reads Snappy, LZ4, gzip, and Brotli pages in pure Rust. The `parquet-zstd` feature adds Zstd pages and needs a C compiler.
+
 ## [0.5.0-alpha.3] - 2026-12-17
 
 ### Added

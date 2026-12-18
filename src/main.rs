@@ -24,6 +24,10 @@ fn print_usage() {
     eprintln!("  squishdb stats <file.sqdb>                            Show storage, index & cache stats");
     eprintln!("  squishdb migrate <src.sqlite> <dst.sqdb> [--profile P] [--cluster tbl:c1,c2] [--threads N]");
     eprintln!("                                                        Migrate SQLite 3 file directly to .sqdb");
+    eprintln!("  squishdb import <file.sqdb> <src> --table T [--format F] [--delimiter C] [--no-header]");
+    eprintln!("                  [--cluster c1,c2] [--profile P]       Import CSV, TSV, Parquet or Arrow IPC");
+    eprintln!("  squishdb export <file.sqdb> <table> <dst> [--format F] [--delimiter C] [--no-header]");
+    eprintln!("                                                        Export a table to CSV, TSV, Parquet or Arrow IPC");
     eprintln!("  squishdb import-bin <file.sqdb> [profile] [col1,col2] Bulk import (+ optional cluster keys)");
     eprintln!("  squishdb export-bin <file.sqdb> <table>               Exact lossless binary export");
     eprintln!("  squishdb bench-lookup <file.sqdb> < queries.sql       Measure query latency from stdin");
@@ -31,6 +35,217 @@ fn print_usage() {
     eprintln!("                                                        Persistent JSON-RPC over stdio");
     eprintln!();
     eprintln!("Profiles: fast | balanced (default) | max | none");
+    eprintln!("Formats: csv | tsv | parquet | arrow (picked from the file extension unless --format is set)");
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum FileFormat {
+    Csv,
+    Tsv,
+    Parquet,
+    Arrow,
+}
+
+fn parse_format(s: &str) -> Result<FileFormat> {
+    match s.to_ascii_lowercase().as_str() {
+        "csv" => Ok(FileFormat::Csv),
+        "tsv" | "tab" => Ok(FileFormat::Tsv),
+        "parquet" | "pq" => Ok(FileFormat::Parquet),
+        "arrow" | "ipc" | "feather" | "arrows" => Ok(FileFormat::Arrow),
+        other => Err(Error::InvalidData(format!(
+            "Unknown format '{}' (expected: csv, tsv, parquet, arrow)",
+            other
+        ))),
+    }
+}
+
+fn format_from_path(path: &Path) -> Result<FileFormat> {
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+    parse_format(ext).map_err(|_| {
+        Error::InvalidData(format!(
+            "Cannot tell the format of '{}' from its extension, pass --format",
+            path.display()
+        ))
+    })
+}
+
+fn parse_delimiter(s: &str) -> Result<u8> {
+    match s {
+        "\\t" | "tab" => Ok(b'\t'),
+        _ if s.len() == 1 && s.is_ascii() => Ok(s.as_bytes()[0]),
+        _ => Err(Error::InvalidData(format!(
+            "Invalid --delimiter '{}' (expected one ASCII character or 'tab')",
+            s
+        ))),
+    }
+}
+
+#[allow(dead_code)] // unused when every optional format is built in
+fn feature_missing(name: &str) -> Error {
+    Error::InvalidData(format!(
+        "This squishdb build has no {} support, rebuild with `cargo build --release --features {}`",
+        name,
+        name.to_ascii_lowercase()
+    ))
+}
+
+/// Options shared by `import` and `export`, parsed from `args[start..]`.
+struct FileOpts {
+    table: Option<String>,
+    format: Option<FileFormat>,
+    csv: squishdb::CsvOptions,
+    delimiter_set: bool,
+    profile: CompressionProfile,
+}
+
+fn parse_file_opts(args: &[String], allow_import_only: bool) -> Result<FileOpts> {
+    let mut o = FileOpts {
+        table: None,
+        format: None,
+        csv: squishdb::CsvOptions::default(),
+        delimiter_set: false,
+        profile: CompressionProfile::Balanced,
+    };
+    let mut i = 0;
+    while i < args.len() {
+        let flag = args[i].as_str();
+        let takes_value = matches!(
+            flag,
+            "--table" | "--format" | "--delimiter" | "--cluster" | "--profile"
+        );
+        let value = if takes_value {
+            i += 1;
+            Some(args.get(i).ok_or_else(|| {
+                Error::InvalidData(format!("Missing value for {}", flag))
+            })?)
+        } else {
+            None
+        };
+        let import_only = matches!(flag, "--table" | "--cluster" | "--profile");
+        if import_only && !allow_import_only {
+            return Err(Error::InvalidData(format!("Unknown export option: '{}'", flag)));
+        }
+        match (flag, value) {
+            ("--table", Some(v)) => o.table = Some(v.clone()),
+            ("--format", Some(v)) => o.format = Some(parse_format(v)?),
+            ("--delimiter", Some(v)) => {
+                o.csv.delimiter = parse_delimiter(v)?;
+                o.delimiter_set = true;
+            }
+            ("--cluster", Some(v)) => {
+                o.csv.cluster_by = v
+                    .split(',')
+                    .map(|c| c.trim().to_string())
+                    .filter(|c| !c.is_empty())
+                    .collect()
+            }
+            ("--profile", Some(v)) => o.profile = parse_profile(v)?,
+            ("--no-header", None) => o.csv.has_header = false,
+            _ => {
+                return Err(Error::InvalidData(format!(
+                    "Unknown {} option: '{}'",
+                    if allow_import_only { "import" } else { "export" },
+                    flag
+                )))
+            }
+        }
+        i += 1;
+    }
+    Ok(o)
+}
+
+fn resolve_format(o: &mut FileOpts, path: &Path) -> Result<FileFormat> {
+    let fmt = match o.format {
+        Some(f) => f,
+        None => format_from_path(path)?,
+    };
+    if fmt == FileFormat::Tsv && !o.delimiter_set {
+        o.csv.delimiter = b'\t';
+    }
+    Ok(fmt)
+}
+
+fn run_import(db_path: &Path, src: &Path, args: &[String]) -> Result<()> {
+    let mut o = parse_file_opts(args, true)?;
+    let table = o
+        .table
+        .clone()
+        .ok_or_else(|| Error::InvalidData("import needs --table <name>".into()))?;
+    let fmt = resolve_format(&mut o, src)?;
+    let opts = DbOptions {
+        compression: o.profile,
+        ..DbOptions::default()
+    };
+    let mut db = Database::open_with_options(db_path, opts)?;
+    let t0 = Instant::now();
+    let report = match fmt {
+        FileFormat::Csv | FileFormat::Tsv => squishdb::import_csv(&mut db, src, &table, &o.csv)?,
+        #[cfg(feature = "arrow")]
+        FileFormat::Arrow => squishdb::arrow_io::import_arrow(&mut db, src, &table, &o.csv.cluster_by)?,
+        #[cfg(not(feature = "arrow"))]
+        FileFormat::Arrow => return Err(feature_missing("Arrow")),
+        #[cfg(feature = "parquet")]
+        FileFormat::Parquet => {
+            squishdb::arrow_io::import_parquet(&mut db, src, &table, &o.csv.cluster_by)?
+        }
+        #[cfg(not(feature = "parquet"))]
+        FileFormat::Parquet => return Err(feature_missing("Parquet")),
+    };
+    if !o.csv.cluster_by.is_empty() && report.created_table {
+        db.vacuum()?;
+    }
+    let src_bytes = std::fs::metadata(src)?.len();
+    let db_bytes = db.stats()?.db_file_bytes;
+    let cols: Vec<String> = report
+        .columns
+        .iter()
+        .map(|c| format!("{} {}", c.name, c.col_type.as_str()))
+        .collect();
+    println!(
+        "Imported {} rows into '{}' ({}) in {:.2}s: source {} bytes, database {} bytes",
+        report.rows,
+        table,
+        if report.created_table { "new table" } else { "existing table" },
+        t0.elapsed().as_secs_f64(),
+        src_bytes,
+        db_bytes
+    );
+    println!("Columns: {}", cols.join(", "));
+    Ok(())
+}
+
+fn run_export(db_path: &Path, table: &str, dst: &Path, args: &[String]) -> Result<()> {
+    let mut o = parse_file_opts(args, false)?;
+    let fmt = resolve_format(&mut o, dst)?;
+    let mut db = Database::open_readonly(db_path)?;
+    if db.table_schema(table).is_none() {
+        return Err(Error::Schema(format!("No such table: '{}'", table)));
+    }
+    let t0 = Instant::now();
+    let rows = match fmt {
+        FileFormat::Csv | FileFormat::Tsv => squishdb::export_csv_file(&mut db, table, dst, &o.csv)?,
+        #[cfg(feature = "arrow")]
+        FileFormat::Arrow => {
+            squishdb::arrow_io::export_arrow(&mut db, table, std::fs::File::create(dst)?)?
+        }
+        #[cfg(not(feature = "arrow"))]
+        FileFormat::Arrow => return Err(feature_missing("Arrow")),
+        #[cfg(feature = "parquet")]
+        FileFormat::Parquet => {
+            squishdb::arrow_io::export_parquet(&mut db, table, std::fs::File::create(dst)?)?
+        }
+        #[cfg(not(feature = "parquet"))]
+        FileFormat::Parquet => return Err(feature_missing("Parquet")),
+    };
+    println!(
+        "Exported {} rows from '{}' to '{}' in {:.2}s ({} bytes)",
+        rows,
+        table,
+        dst.display(),
+        t0.elapsed().as_secs_f64(),
+        std::fs::metadata(dst)?.len()
+    );
+    Ok(())
 }
 
 /// Returns true if `sql` has a top-level terminating `;` outside quotes and `--` / `/* ... */` comments.
@@ -539,6 +754,20 @@ fn main() {
                     );
                 })
             }
+        }
+        "import" => {
+            if args.len() < 4 {
+                print_usage();
+                std::process::exit(1);
+            }
+            run_import(Path::new(&args[2]), Path::new(&args[3]), &args[4..])
+        }
+        "export" => {
+            if args.len() < 5 {
+                print_usage();
+                std::process::exit(1);
+            }
+            run_export(Path::new(&args[2]), &args[3], Path::new(&args[4]), &args[5..])
         }
         "import-bin" => {
             if args.len() < 3 || args.len() > 5 {
