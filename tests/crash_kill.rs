@@ -186,8 +186,8 @@ fn child_main(db_path: &Path, ack_path: &Path, w: i64, mvcc: bool, sync: bool) {
     // a round may be missing from the ack file. This process just reopened
     // the database and saw k - 1, so record it as acknowledged. Otherwise two
     // such rounds in a row leave the ack file two transactions behind.
-    writeln!(ack, "{}", k - 1).unwrap();
-    ack.flush().unwrap();
+    // The leading newline ends any line a kill left half written.
+    ack.write_all(format!("\n{}\n", k - 1).as_bytes()).unwrap();
     loop {
         let sql = tx_sql(w, k);
         loop {
@@ -203,16 +203,22 @@ fn child_main(db_path: &Path, ack_path: &Path, w: i64, mvcc: bool, sync: bool) {
                 }
             }
         }
-        writeln!(ack, "{}", k).unwrap();
-        ack.flush().unwrap();
+        // One write per line: writeln! can split the number and the newline
+        // into two writes, and a kill between them leaves a torn line.
+        ack.write_all(format!("{}\n", k).as_bytes()).unwrap();
         conn.maintenance(k).unwrap();
         k += 1;
     }
 }
 
 fn last_ack(ack_path: &Path) -> i64 {
-    std::fs::read_to_string(ack_path)
-        .unwrap_or_default()
+    let text = std::fs::read_to_string(ack_path).unwrap_or_default();
+    // Only count lines that end in a newline. A kill can cut the last one short.
+    let complete = match text.rfind('\n') {
+        Some(i) => &text[..i],
+        None => "",
+    };
+    complete
         .lines()
         .filter_map(|l| l.trim().parse::<i64>().ok())
         .last()
