@@ -1,0 +1,86 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SquishDB in the browser</title>
+  <style>
+    :root { color-scheme: dark; --bg: #0d1117; --panel: #161b22; --line: #30363d; --text: #e6edf3; --muted: #8b949e; --green: #2ea043; }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+    main { max-width: 900px; margin: 0 auto; padding: 32px 20px 64px; }
+    h1 { font-size: 26px; margin: 0 0 4px; }
+    h2 { font-size: 17px; margin: 28px 0 10px; }
+    p { margin: 6px 0; }
+    .muted, .note { color: var(--muted); }
+    .note { font-size: 13px; }
+    #drop { border: 2px dashed var(--line); border-radius: 8px; padding: 28px; text-align: center; margin: 18px 0 10px; }
+    #drop.over { border-color: var(--green); }
+    .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+    button, select, input[type=file]::file-selector-button { background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 6px; padding: 6px 12px; font: inherit; cursor: pointer; }
+    button:disabled { opacity: 0.5; cursor: default; }
+    button.primary { background: var(--green); border-color: var(--green); color: #fff; }
+    #status { color: var(--muted); min-height: 1.5em; margin-top: 10px; }
+    .bar-row { display: grid; grid-template-columns: 90px 1fr 90px; gap: 10px; align-items: center; margin: 6px 0; }
+    .bar-track { background: var(--panel); border-radius: 4px; height: 22px; overflow: hidden; }
+    .bar { display: block; height: 100%; border-radius: 4px; }
+    .bar.csv { background: #6e7681; } .bar.gzip { background: #8b949e; } .bar.sqlite { background: #388bfd; } .bar.sqdb { background: var(--green); }
+    .bar-value { text-align: right; font-variant-numeric: tabular-nums; }
+    #ratio { font-size: 18px; margin-top: 12px; }
+    textarea { width: 100%; min-height: 70px; background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 6px; padding: 8px; font: 14px ui-monospace, monospace; }
+    .scroll { overflow-x: auto; }
+    table { border-collapse: collapse; font-size: 13px; margin-top: 8px; }
+    th, td { border: 1px solid var(--line); padding: 3px 8px; text-align: left; white-space: nowrap; }
+    th { background: var(--panel); }
+    .null { color: var(--muted); }
+    .error { color: #f85149; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>SquishDB in the browser</h1>
+    <p class="muted">Load a CSV into a SquishDB file and compare its size with the CSV. The engine runs as WebAssembly in this tab, and your file stays on your machine. <span id="version"></span></p>
+
+    <div id="controls" hidden>
+      <div id="drop">
+        <p>Drop a CSV file here, or</p>
+        <div class="row" style="justify-content:center">
+          <input type="file" id="file" accept=".csv,.tsv,.txt,text/csv">
+          <button id="sample" class="primary">Use sample data (100,000 rows)</button>
+        </div>
+      </div>
+      <div class="row">
+        <label for="profile">Compression profile</label>
+        <select id="profile">
+          <option value="fast">fast</option>
+          <option value="balanced" selected>balanced</option>
+          <option value="max">max</option>
+        </select>
+      </div>
+    </div>
+    <p id="status">Loading...</p>
+
+    <section id="results" hidden>
+      <h2>File size</h2>
+      <p id="summary" class="muted"></p>
+      <div id="bars"></div>
+      <p id="ratio"></p>
+      <div class="row">
+        <button id="sqlite-btn">Compare with SQLite</button>
+        <button id="download">Download .sqdb</button>
+      </div>
+      <p class="note">Compare with SQLite downloads sql.js 1.17.0 from cdn.jsdelivr.net and builds the same table there, then runs VACUUM.</p>
+
+      <h2>Schema</h2>
+      <p class="note">Column types come from the CSV values. Columns with leading zeros stay TEXT.</p>
+      <div id="schema" class="scroll"></div>
+
+      <h2>Query</h2>
+      <textarea id="sql" spellcheck="false"></textarea>
+      <div class="row"><button id="run" class="primary">Run (Ctrl+Enter)</button><span id="query-time" class="muted"></span></div>
+      <div id="query-out" class="scroll"></div>
+    </section>
+  </main>
+  <script type="module" src="app.js"></script>
+</body>
+</html>
