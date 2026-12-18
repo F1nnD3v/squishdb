@@ -118,6 +118,102 @@ pub enum Expr {
     },
 }
 
+impl Expr {
+    #[inline]
+    fn is_drop_leaf(&self) -> bool {
+        matches!(self, Expr::Literal(_) | Expr::Column { .. })
+    }
+
+    fn take_drop_children(&mut self, stack: &mut Vec<Expr>) {
+        fn push_box(stack: &mut Vec<Expr>, child: &mut Box<Expr>) {
+            if !child.is_drop_leaf() {
+                stack.push(std::mem::replace(
+                    child.as_mut(),
+                    Expr::Literal(Value::Null),
+                ));
+            }
+        }
+        match self {
+            Expr::Literal(_) | Expr::Column { .. } => {}
+            Expr::UnaryNot(e) | Expr::UnaryNeg(e) | Expr::IsNull { expr: e, .. } => {
+                push_box(stack, e);
+            }
+            Expr::Binary { left, right, .. } => {
+                push_box(stack, left);
+                push_box(stack, right);
+            }
+            Expr::Between {
+                expr, low, high, ..
+            } => {
+                push_box(stack, expr);
+                push_box(stack, low);
+                push_box(stack, high);
+            }
+            Expr::InList { expr, list, .. } => {
+                push_box(stack, expr);
+                for item in std::mem::take(list) {
+                    if !item.is_drop_leaf() {
+                        stack.push(item);
+                    }
+                }
+            }
+            Expr::InSubquery { expr, .. } => {
+                push_box(stack, expr);
+            }
+            Expr::Case { whens, else_expr } => {
+                for (c, v) in std::mem::take(whens) {
+                    if !c.is_drop_leaf() {
+                        stack.push(c);
+                    }
+                    if !v.is_drop_leaf() {
+                        stack.push(v);
+                    }
+                }
+                if let Some(e) = else_expr.as_mut() {
+                    push_box(stack, e);
+                }
+            }
+            Expr::Aggregate(agg) => match agg {
+                AggFunc::CountStar => {}
+                AggFunc::Count(e, _)
+                | AggFunc::Sum(e)
+                | AggFunc::Avg(e)
+                | AggFunc::Min(e)
+                | AggFunc::Max(e) => push_box(stack, e),
+            },
+            Expr::Window { func, over } => {
+                match func {
+                    WindowFunc::RowNumber | WindowFunc::Rank | WindowFunc::CountStar => {}
+                    WindowFunc::Sum(e) | WindowFunc::Avg(e) => push_box(stack, e),
+                }
+                for e in std::mem::take(&mut over.partition_by) {
+                    if !e.is_drop_leaf() {
+                        stack.push(e);
+                    }
+                }
+                for (e, _) in std::mem::take(&mut over.order_by) {
+                    if !e.is_drop_leaf() {
+                        stack.push(e);
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Drop for Expr {
+    fn drop(&mut self) {
+        if self.is_drop_leaf() {
+            return;
+        }
+        let mut stack = Vec::new();
+        self.take_drop_children(&mut stack);
+        while let Some(mut node) = stack.pop() {
+            node.take_drop_children(&mut stack);
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BinOp {
     Eq,
@@ -563,16 +659,17 @@ const CLAUSE_KEYWORDS: &[&str] = &[
     "WITH",
 ];
 
-/// Deepest nesting of expressions and subqueries the parser accepts.
+/// Deepest expression tree or subquery nesting the parser accepts.
 ///
-/// The parser uses recursive descent, so every nested parenthesis, NOT, unary
-/// minus, CASE, or subquery adds stack frames. Without a limit, about 800
-/// levels overflow a 2 MiB thread stack in a release build (under 100 in a
-/// debug build), and a stack overflow aborts the whole process because Rust
-/// cannot catch it. Queries (`SELECT` and `WITH`) count as 2 levels each
-/// because executing nested queries recurses through `execute_select_with_ctes`,
-/// whose debug stack frames are larger than expression frames. Past this limit
-/// the statement fails with a normal SQL error instead.
+/// Both recursive descent and recursive expression evaluation (`eval_expr_ctx`,
+/// `resolve_subqueries_in_expr`, `format_expr`, and filter planners) add stack
+/// frames per level. Without a limit, nested expressions or long flat binary
+/// chains (`OR`, `AND`, `+`, `-`, `*`, `/`) overflow a 2 MiB thread stack
+/// (around 235 chained terms in Windows debug builds, and 79 inside deeply
+/// nested queries) and abort the process. Queries (`SELECT` and `WITH`) count
+/// as 2 levels each because `execute_select_with_ctes` uses larger debug
+/// stack frames. Flat lists such as `x IN (1, 2, ...)` add only one tree level.
+/// Past this limit the statement fails with a normal SQL error instead.
 pub const MAX_EXPR_DEPTH: usize = 64;
 
 struct Parser<'a> {
@@ -614,6 +711,28 @@ impl<'a> Parser<'a> {
     /// Runs `f` one nesting level deeper. Returns an error past MAX_EXPR_DEPTH.
     fn nested<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
         self.nested_by(1, f)
+    }
+
+    /// Checks that the current parser depth plus an AST subtree height fits in MAX_EXPR_DEPTH.
+    fn check_expr_depth(&self, tree_depth: usize) -> Result<usize> {
+        if self.depth + tree_depth > MAX_EXPR_DEPTH {
+            return Err(Error::Sql(format!(
+                "Expression or subquery nested too deeply (limit is {} levels)",
+                MAX_EXPR_DEPTH
+            )));
+        }
+        Ok(tree_depth)
+    }
+
+    /// Checks depth for a binary operator node and suggests `IN (...)` for long OR chains.
+    fn check_binary_depth(&self, tree_depth: usize) -> Result<usize> {
+        if self.depth + tree_depth > MAX_EXPR_DEPTH {
+            return Err(Error::Sql(format!(
+                "Expression nested too deeply (limit is {} levels; use IN (...) instead of long OR chains)",
+                MAX_EXPR_DEPTH
+            )));
+        }
+        Ok(tree_depth)
     }
 
     fn bind_next_param(&mut self) -> Result<Value> {
@@ -1427,9 +1546,15 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_order_by_list(&mut self) -> Result<Vec<(Expr, bool)>> {
+        self.parse_order_by_list_with_depth().map(|(list, _)| list)
+    }
+
+    fn parse_order_by_list_with_depth(&mut self) -> Result<(Vec<(Expr, bool)>, usize)> {
         let mut order_by = Vec::new();
+        let mut max_depth = 0usize;
         loop {
-            let e = self.parse_expr()?;
+            let (e, h) = self.parse_expr_with_depth()?;
+            max_depth = max_depth.max(h);
             let asc = if self.eat_kw("DESC") {
                 false
             } else {
@@ -1443,7 +1568,7 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
-        Ok(order_by)
+        Ok((order_by, max_depth))
     }
 
     fn parse_select_after_kw(&mut self) -> Result<SelectStmt> {
@@ -1620,13 +1745,16 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn parse_window_over(&mut self) -> Result<WindowSpec> {
+    fn parse_window_over(&mut self) -> Result<(WindowSpec, usize)> {
         self.expect_tok(Token::LParen)?;
         let mut partition_by = Vec::new();
+        let mut max_depth = 0usize;
         if self.eat_kw("PARTITION") {
             self.expect_kw("BY")?;
             loop {
-                partition_by.push(self.parse_expr()?);
+                let (e, h) = self.parse_expr_with_depth()?;
+                max_depth = max_depth.max(h);
+                partition_by.push(e);
                 if matches!(self.peek(), Token::Comma) {
                     self.next();
                 } else {
@@ -1636,91 +1764,120 @@ impl<'a> Parser<'a> {
         }
         let order_by = if self.eat_kw("ORDER") {
             self.expect_kw("BY")?;
-            self.parse_order_by_list()?
+            let (list, h) = self.parse_order_by_list_with_depth()?;
+            max_depth = max_depth.max(h);
+            list
         } else {
             Vec::new()
         };
         self.expect_tok(Token::RParen)?;
-        Ok(WindowSpec {
-            partition_by,
-            order_by,
-        })
+        Ok((
+            WindowSpec {
+                partition_by,
+                order_by,
+            },
+            max_depth,
+        ))
     }
 
     fn parse_expr(&mut self) -> Result<Expr> {
+        self.parse_expr_with_depth().map(|(e, _)| e)
+    }
+
+    fn parse_expr_with_depth(&mut self) -> Result<(Expr, usize)> {
         self.nested(|p| p.parse_or())
     }
 
-    fn parse_or(&mut self) -> Result<Expr> {
-        let mut left = self.parse_and()?;
+    fn parse_or(&mut self) -> Result<(Expr, usize)> {
+        let (mut left, mut left_h) = self.parse_and()?;
         while self.eat_kw("OR") {
-            let right = self.parse_and()?;
+            let (right, right_h) = self.parse_and()?;
+            let h = self.check_binary_depth(left_h.max(right_h) + 1)?;
             left = Expr::Binary {
                 left: Box::new(left),
                 op: BinOp::Or,
                 right: Box::new(right),
             };
+            left_h = h;
         }
-        Ok(left)
+        Ok((left, left_h))
     }
 
-    fn parse_and(&mut self) -> Result<Expr> {
-        let mut left = self.parse_not()?;
+    fn parse_and(&mut self) -> Result<(Expr, usize)> {
+        let (mut left, mut left_h) = self.parse_not()?;
         while self.eat_kw("AND") {
-            let right = self.parse_not()?;
+            let (right, right_h) = self.parse_not()?;
+            let h = self.check_binary_depth(left_h.max(right_h) + 1)?;
             left = Expr::Binary {
                 left: Box::new(left),
                 op: BinOp::And,
                 right: Box::new(right),
             };
+            left_h = h;
         }
-        Ok(left)
+        Ok((left, left_h))
     }
 
-    fn parse_not(&mut self) -> Result<Expr> {
+    fn parse_not(&mut self) -> Result<(Expr, usize)> {
         if self.eat_kw("NOT") {
-            let inner = self.nested(|p| p.parse_not())?;
-            return Ok(Expr::UnaryNot(Box::new(inner)));
+            let (inner, h) = self.nested(|p| p.parse_not())?;
+            let depth = self.check_expr_depth(h + 1)?;
+            return Ok((Expr::UnaryNot(Box::new(inner)), depth));
         }
         self.parse_comparison()
     }
 
-    fn parse_comparison(&mut self) -> Result<Expr> {
-        let left = self.parse_additive()?;
+    fn parse_comparison(&mut self) -> Result<(Expr, usize)> {
+        let (left, left_h) = self.parse_additive()?;
         if self.eat_kw("IS") {
             let negated = self.eat_kw("NOT");
             self.expect_kw("NULL")?;
-            return Ok(Expr::IsNull {
-                expr: Box::new(left),
-                negated,
-            });
+            let h = self.check_expr_depth(left_h + 1)?;
+            return Ok((
+                Expr::IsNull {
+                    expr: Box::new(left),
+                    negated,
+                },
+                h,
+            ));
         }
         let not_prefix = self.eat_kw("NOT");
         if self.eat_kw("BETWEEN") {
-            let low = self.parse_additive()?;
+            let (low, low_h) = self.parse_additive()?;
             self.expect_kw("AND")?;
-            let high = self.parse_additive()?;
-            return Ok(Expr::Between {
-                expr: Box::new(left),
-                low: Box::new(low),
-                high: Box::new(high),
-                negated: not_prefix,
-            });
+            let (high, high_h) = self.parse_additive()?;
+            let h = self.check_expr_depth(left_h.max(low_h).max(high_h) + 1)?;
+            return Ok((
+                Expr::Between {
+                    expr: Box::new(left),
+                    low: Box::new(low),
+                    high: Box::new(high),
+                    negated: not_prefix,
+                },
+                h,
+            ));
         }
         if self.eat_kw("IN") {
             self.expect_tok(Token::LParen)?;
             if self.is_kw("SELECT") || self.is_kw("WITH") {
                 let sub = self.parse_query()?;
                 self.expect_tok(Token::RParen)?;
-                return Ok(Expr::InSubquery {
-                    expr: Box::new(left),
-                    subquery: Box::new(sub),
-                    negated: not_prefix,
-                });
+                let h = self.check_expr_depth(left_h + 1)?;
+                return Ok((
+                    Expr::InSubquery {
+                        expr: Box::new(left),
+                        subquery: Box::new(sub),
+                        negated: not_prefix,
+                    },
+                    h,
+                ));
             }
             let mut list = Vec::new();
+            let mut max_item_h = 0usize;
             loop {
-                list.push(self.parse_expr()?);
+                let (item, item_h) = self.parse_expr_with_depth()?;
+                max_item_h = max_item_h.max(item_h);
+                list.push(item);
                 if matches!(self.peek(), Token::Comma) {
                     self.next();
                 } else {
@@ -1728,24 +1885,30 @@ impl<'a> Parser<'a> {
                 }
             }
             self.expect_tok(Token::RParen)?;
-            return Ok(Expr::InList {
-                expr: Box::new(left),
-                list,
-                negated: not_prefix,
-            });
+            let h = self.check_expr_depth(left_h.max(max_item_h) + 1)?;
+            return Ok((
+                Expr::InList {
+                    expr: Box::new(left),
+                    list,
+                    negated: not_prefix,
+                },
+                h,
+            ));
         }
         if self.eat_kw("LIKE") {
-            let right = self.parse_additive()?;
+            let (right, right_h) = self.parse_additive()?;
+            let h = self.check_binary_depth(left_h.max(right_h) + 1)?;
             let e = Expr::Binary {
                 left: Box::new(left),
                 op: BinOp::Like,
                 right: Box::new(right),
             };
-            return Ok(if not_prefix {
-                Expr::UnaryNot(Box::new(e))
+            return if not_prefix {
+                let nh = self.check_expr_depth(h + 1)?;
+                Ok((Expr::UnaryNot(Box::new(e)), nh))
             } else {
-                e
-            });
+                Ok((e, h))
+            };
         }
         if not_prefix {
             return Err(Error::Sql("Unexpected NOT in expression".into()));
@@ -1762,18 +1925,22 @@ impl<'a> Parser<'a> {
         };
         if let Some(op) = op {
             self.next();
-            let right = self.parse_additive()?;
-            return Ok(Expr::Binary {
-                left: Box::new(left),
-                op,
-                right: Box::new(right),
-            });
+            let (right, right_h) = self.parse_additive()?;
+            let h = self.check_binary_depth(left_h.max(right_h) + 1)?;
+            return Ok((
+                Expr::Binary {
+                    left: Box::new(left),
+                    op,
+                    right: Box::new(right),
+                },
+                h,
+            ));
         }
-        Ok(left)
+        Ok((left, left_h))
     }
 
-    fn parse_additive(&mut self) -> Result<Expr> {
-        let mut left = self.parse_multiplicative()?;
+    fn parse_additive(&mut self) -> Result<(Expr, usize)> {
+        let (mut left, mut left_h) = self.parse_multiplicative()?;
         loop {
             let op = match self.peek() {
                 Token::Plus => BinOp::Add,
@@ -1781,18 +1948,20 @@ impl<'a> Parser<'a> {
                 _ => break,
             };
             self.next();
-            let right = self.parse_multiplicative()?;
+            let (right, right_h) = self.parse_multiplicative()?;
+            let h = self.check_binary_depth(left_h.max(right_h) + 1)?;
             left = Expr::Binary {
                 left: Box::new(left),
                 op,
                 right: Box::new(right),
             };
+            left_h = h;
         }
-        Ok(left)
+        Ok((left, left_h))
     }
 
-    fn parse_multiplicative(&mut self) -> Result<Expr> {
-        let mut left = self.parse_primary()?;
+    fn parse_multiplicative(&mut self) -> Result<(Expr, usize)> {
+        let (mut left, mut left_h) = self.parse_primary()?;
         loop {
             let op = match self.peek() {
                 Token::Star => BinOp::Mul,
@@ -1800,93 +1969,108 @@ impl<'a> Parser<'a> {
                 _ => break,
             };
             self.next();
-            let right = self.parse_primary()?;
+            let (right, right_h) = self.parse_primary()?;
+            let h = self.check_binary_depth(left_h.max(right_h) + 1)?;
             left = Expr::Binary {
                 left: Box::new(left),
                 op,
                 right: Box::new(right),
             };
+            left_h = h;
         }
-        Ok(left)
+        Ok((left, left_h))
     }
 
-    fn parse_primary(&mut self) -> Result<Expr> {
+    fn parse_primary(&mut self) -> Result<(Expr, usize)> {
         match self.next() {
             Token::UInt(v) => {
                 let iv = i64::try_from(v)
                     .map_err(|_| Error::Sql(format!("Integer literal out of range: {}", v)))?;
-                Ok(Expr::Literal(Value::Integer(iv)))
+                Ok((Expr::Literal(Value::Integer(iv)), 0))
             }
-            Token::Float(v) => Ok(Expr::Literal(Value::Real(v))),
-            Token::Str(s) => Ok(Expr::Literal(Value::Text(s))),
-            Token::Blob(b) => Ok(Expr::Literal(Value::Blob(b))),
-            Token::Question => Ok(Expr::Literal(self.bind_next_param()?)),
-            Token::DollarParam(idx) => Ok(Expr::Literal(self.bind_numbered_param(idx)?)),
+            Token::Float(v) => Ok((Expr::Literal(Value::Real(v)), 0)),
+            Token::Str(s) => Ok((Expr::Literal(Value::Text(s)), 0)),
+            Token::Blob(b) => Ok((Expr::Literal(Value::Blob(b)), 0)),
+            Token::Question => Ok((Expr::Literal(self.bind_next_param()?), 0)),
+            Token::DollarParam(idx) => Ok((Expr::Literal(self.bind_numbered_param(idx)?), 0)),
             Token::Minus => {
                 match self.peek().clone() {
                     Token::UInt(v) => {
                         self.next();
                         if v == (i64::MAX as u64) + 1 {
-                            return Ok(Expr::Literal(Value::Integer(i64::MIN)));
+                            return Ok((Expr::Literal(Value::Integer(i64::MIN)), 0));
                         }
                         let iv = i64::try_from(v).map_err(|_| {
                             Error::Sql(format!("Integer literal out of range: -{}", v))
                         })?;
-                        return Ok(Expr::Literal(Value::Integer(-iv)));
+                        return Ok((Expr::Literal(Value::Integer(-iv)), 0));
                     }
                     Token::Float(v) => {
                         self.next();
-                        return Ok(Expr::Literal(Value::Real(-v)));
+                        return Ok((Expr::Literal(Value::Real(-v)), 0));
                     }
                     _ => {}
                 }
-                let inner = self.nested(|p| p.parse_primary())?;
-                Ok(Expr::UnaryNeg(Box::new(inner)))
+                let (inner, h) = self.nested(|p| p.parse_primary())?;
+                let depth = self.check_expr_depth(h + 1)?;
+                Ok((Expr::UnaryNeg(Box::new(inner)), depth))
             }
             Token::LParen => {
-                let e = self.parse_expr()?;
+                let (e, h) = self.parse_expr_with_depth()?;
                 self.expect_tok(Token::RParen)?;
-                Ok(e)
+                Ok((e, h))
             }
             Token::QuotedIdent(s) => {
                 if matches!(self.peek(), Token::Dot) {
                     self.next();
                     let col = self.expect_ident()?;
-                    return Ok(Expr::Column {
-                        table: Some(s),
-                        name: col,
-                    });
+                    return Ok((
+                        Expr::Column {
+                            table: Some(s),
+                            name: col,
+                        },
+                        0,
+                    ));
                 }
-                Ok(Expr::Column {
-                    table: None,
-                    name: s,
-                })
+                Ok((
+                    Expr::Column {
+                        table: None,
+                        name: s,
+                    },
+                    0,
+                ))
             }
             Token::Ident(s) => {
                 if s.eq_ignore_ascii_case("NULL") {
-                    return Ok(Expr::Literal(Value::Null));
+                    return Ok((Expr::Literal(Value::Null), 0));
                 }
                 if s.eq_ignore_ascii_case("TRUE") {
-                    return Ok(Expr::Literal(Value::Integer(1)));
+                    return Ok((Expr::Literal(Value::Integer(1)), 0));
                 }
                 if s.eq_ignore_ascii_case("FALSE") {
-                    return Ok(Expr::Literal(Value::Integer(0)));
+                    return Ok((Expr::Literal(Value::Integer(0)), 0));
                 }
                 if s.eq_ignore_ascii_case("CASE") {
                     let mut whens = Vec::new();
+                    let mut max_child = 0usize;
                     while self.eat_kw("WHEN") {
-                        let cond = self.parse_expr()?;
+                        let (cond, ch) = self.parse_expr_with_depth()?;
+                        max_child = max_child.max(ch);
                         self.expect_kw("THEN")?;
-                        let val = self.parse_expr()?;
+                        let (val, vh) = self.parse_expr_with_depth()?;
+                        max_child = max_child.max(vh);
                         whens.push((cond, val));
                     }
                     let else_expr = if self.eat_kw("ELSE") {
-                        Some(Box::new(self.parse_expr()?))
+                        let (e, eh) = self.parse_expr_with_depth()?;
+                        max_child = max_child.max(eh);
+                        Some(Box::new(e))
                     } else {
                         None
                     };
                     self.expect_kw("END")?;
-                    return Ok(Expr::Case { whens, else_expr });
+                    let h = self.check_expr_depth(max_child + 1)?;
+                    return Ok((Expr::Case { whens, else_expr }, h));
                 }
                 // Window & Aggregate functions
                 if matches!(self.peek(), Token::LParen) {
@@ -1895,13 +2079,14 @@ impl<'a> Parser<'a> {
                         self.next();
                         self.expect_tok(Token::RParen)?;
                         self.expect_kw("OVER")?;
-                        let over = self.parse_window_over()?;
+                        let (over, over_h) = self.parse_window_over()?;
                         let func = if upper == "ROW_NUMBER" {
                             WindowFunc::RowNumber
                         } else {
                             WindowFunc::Rank
                         };
-                        return Ok(Expr::Window { func, over });
+                        let h = self.check_expr_depth(over_h + 1)?;
+                        return Ok((Expr::Window { func, over }, h));
                     }
                     if matches!(upper.as_str(), "FIRST" | "LAST") {
                         self.next(); // (
@@ -1947,26 +2132,38 @@ impl<'a> Parser<'a> {
                     }
                     if matches!(upper.as_str(), "COUNT" | "SUM" | "AVG" | "MIN" | "MAX") {
                         self.next(); // (
-                        let agg = match upper.as_str() {
+                        let (agg, arg_h) = match upper.as_str() {
                             "COUNT" => {
                                 if matches!(self.peek(), Token::Star) {
                                     self.next();
-                                    AggFunc::CountStar
+                                    (AggFunc::CountStar, 0)
                                 } else {
                                     let distinct = self.eat_kw("DISTINCT");
-                                    let arg = self.parse_expr()?;
-                                    AggFunc::Count(Box::new(arg), distinct)
+                                    let (arg, h) = self.parse_expr_with_depth()?;
+                                    (AggFunc::Count(Box::new(arg), distinct), h)
                                 }
                             }
-                            "SUM" => AggFunc::Sum(Box::new(self.parse_expr()?)),
-                            "AVG" => AggFunc::Avg(Box::new(self.parse_expr()?)),
-                            "MIN" => AggFunc::Min(Box::new(self.parse_expr()?)),
-                            "MAX" => AggFunc::Max(Box::new(self.parse_expr()?)),
+                            "SUM" => {
+                                let (arg, h) = self.parse_expr_with_depth()?;
+                                (AggFunc::Sum(Box::new(arg)), h)
+                            }
+                            "AVG" => {
+                                let (arg, h) = self.parse_expr_with_depth()?;
+                                (AggFunc::Avg(Box::new(arg)), h)
+                            }
+                            "MIN" => {
+                                let (arg, h) = self.parse_expr_with_depth()?;
+                                (AggFunc::Min(Box::new(arg)), h)
+                            }
+                            "MAX" => {
+                                let (arg, h) = self.parse_expr_with_depth()?;
+                                (AggFunc::Max(Box::new(arg)), h)
+                            }
                             _ => unreachable!(),
                         };
                         self.expect_tok(Token::RParen)?;
                         if self.eat_kw("OVER") {
-                            let over = self.parse_window_over()?;
+                            let (over, over_h) = self.parse_window_over()?;
                             let wf = match agg {
                                 AggFunc::CountStar => WindowFunc::CountStar,
                                 AggFunc::Sum(e) => WindowFunc::Sum(e),
@@ -1977,23 +2174,35 @@ impl<'a> Parser<'a> {
                                     ))
                                 }
                             };
-                            return Ok(Expr::Window { func: wf, over });
+                            let h = self.check_expr_depth(arg_h.max(over_h) + 1)?;
+                            return Ok((Expr::Window { func: wf, over }, h));
                         }
-                        return Ok(Expr::Aggregate(agg));
+                        let h = if matches!(agg, AggFunc::CountStar) {
+                            0
+                        } else {
+                            self.check_expr_depth(arg_h + 1)?
+                        };
+                        return Ok((Expr::Aggregate(agg), h));
                     }
                 }
                 if matches!(self.peek(), Token::Dot) {
                     self.next();
                     let col = self.expect_ident()?;
-                    return Ok(Expr::Column {
-                        table: Some(s),
-                        name: col,
-                    });
+                    return Ok((
+                        Expr::Column {
+                            table: Some(s),
+                            name: col,
+                        },
+                        0,
+                    ));
                 }
-                Ok(Expr::Column {
-                    table: None,
-                    name: s,
-                })
+                Ok((
+                    Expr::Column {
+                        table: None,
+                        name: s,
+                    },
+                    0,
+                ))
             }
             other => Err(Error::Sql(format!(
                 "Unexpected token in expression: {:?}",
@@ -4600,13 +4809,28 @@ fn split_and_conjuncts<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
 }
 
 fn combine_and_exprs(mut exprs: Vec<Expr>) -> Option<Expr> {
-    let mut it = exprs.drain(..);
-    let first = it.next()?;
-    Some(it.fold(first, |acc, e| Expr::Binary {
-        left: Box::new(acc),
-        op: BinOp::And,
-        right: Box::new(e),
-    }))
+    if exprs.is_empty() {
+        return None;
+    }
+    // Pairwise reduction keeps tree depth logarithmic when many AND conjuncts
+    // are flattened and recombined.
+    while exprs.len() > 1 {
+        let mut next = Vec::with_capacity((exprs.len() + 1) / 2);
+        let mut it = exprs.into_iter();
+        while let Some(left) = it.next() {
+            if let Some(right) = it.next() {
+                next.push(Expr::Binary {
+                    left: Box::new(left),
+                    op: BinOp::And,
+                    right: Box::new(right),
+                });
+            } else {
+                next.push(left);
+            }
+        }
+        exprs = next;
+    }
+    exprs.pop()
 }
 
 struct RelMeta {
