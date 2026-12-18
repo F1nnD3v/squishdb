@@ -17,6 +17,14 @@ const tick = () => new Promise((r) => setTimeout(r, 0));
 let engine = null;
 let db = null;
 let loaded = null; // { name, csvBytes, names, types, body }
+let loading = false;
+
+function setLoading(active) {
+  loading = active;
+  $("file").disabled = active;
+  $("sample").disabled = active;
+  $("profile").disabled = active;
+}
 
 function fmtBytes(n) {
   if (n < 1024) return `${n} B`;
@@ -83,45 +91,55 @@ function showSizes() {
   $("ratio").textContent = `${ratio}.`;
 }
 
-async function loadCSV(name, text) {
-  $("results").hidden = true;
-  status(`Parsing ${name}...`);
-  await tick();
-  const t0 = performance.now();
-  const delim = sniffDelimiter(text);
-  const rows = parseCSV(text, delim);
-  if (rows.length < 2) throw new Error("The CSV needs a header row and at least one data row.");
-  const [header, ...body] = rows;
-  const names = columnNames(header);
-  const types = inferTypes(body, names.length);
-  const csvBytes = new TextEncoder().encode(text);
-
-  if (db) db.close();
-  for (const f of engine.fs.list()) engine.fs.remove(f.name);
-  db = engine.open(DB_PATH, { profile: $("profile").value });
-  db.exec(`CREATE TABLE ${TABLE} (${names.map((n, i) => `"${n}" ${types[i]}`).join(", ")})`);
-  for (let i = 0; i < body.length; i += CHUNK_ROWS) {
-    status(`Loading rows ${i + 1} to ${Math.min(body.length, i + CHUNK_ROWS)} of ${body.length}...`);
+async function loadCSV(name, textOrFile) {
+  if (loading) return;
+  setLoading(true);
+  try {
+    $("results").hidden = true;
+    status(`Parsing ${name}...`);
     await tick();
-    db.bulkInsert(TABLE, types, typedRows(body.slice(i, i + CHUNK_ROWS), types));
+    const text = typeof textOrFile === "string" ? textOrFile : await textOrFile.text();
+    const t0 = performance.now();
+    const delim = sniffDelimiter(text);
+    const rows = parseCSV(text, delim);
+    if (rows.length < 2) throw new Error("The CSV needs a header row and at least one data row.");
+    const [header, ...body] = rows;
+    const names = columnNames(header);
+    const types = inferTypes(body, names.length);
+    const csvBytes = new TextEncoder().encode(text);
+
+    if (db) {
+      db.close();
+      db = null;
+    }
+    for (const f of engine.fs.list()) engine.fs.remove(f.name);
+    db = engine.open(DB_PATH, { profile: $("profile").value });
+    db.exec(`CREATE TABLE ${TABLE} (${names.map((n, i) => `"${n}" ${types[i]}`).join(", ")})`);
+    for (let i = 0; i < body.length; i += CHUNK_ROWS) {
+      status(`Loading rows ${i + 1} to ${Math.min(body.length, i + CHUNK_ROWS)} of ${body.length}...`);
+      await tick();
+      db.bulkInsert(TABLE, types, typedRows(body.slice(i, i + CHUNK_ROWS), types));
+    }
+    db.checkpoint();
+    const ms = performance.now() - t0;
+
+    loaded = { name, names, types, body };
+    sizes.csv = csvBytes.length;
+    sizes.sqdb = engine.fs.list().filter((f) => f.name.startsWith("demo.sqdb") && !f.name.endsWith(".lock")).reduce((s, f) => s + f.size, 0);
+    sizes.sqlite = null;
+    sizes.gzip = await gzipSize(csvBytes);
+    showSizes();
+
+    $("summary").textContent = `${name}: ${body.length} rows, ${names.length} columns, loaded in ${(ms / 1000).toFixed(2)} s with the ${$("profile").value} profile.`;
+    renderTable($("schema"), ["column", "type"], names.map((n, i) => [n, types[i]]));
+    $("sql").value = `SELECT * FROM ${TABLE} LIMIT 20`;
+    $("results").hidden = false;
+    $("sqlite-btn").disabled = false;
+    runQuery();
+    status("Done. The database lives in this tab's memory. Nothing was uploaded.");
+  } finally {
+    setLoading(false);
   }
-  db.checkpoint();
-  const ms = performance.now() - t0;
-
-  loaded = { name, names, types, body };
-  sizes.csv = csvBytes.length;
-  sizes.sqdb = engine.fs.list().filter((f) => f.name.startsWith("demo.sqdb") && !f.name.endsWith(".lock")).reduce((s, f) => s + f.size, 0);
-  sizes.sqlite = null;
-  sizes.gzip = await gzipSize(csvBytes);
-  showSizes();
-
-  $("summary").textContent = `${name}: ${body.length} rows, ${names.length} columns, loaded in ${(ms / 1000).toFixed(2)} s with the ${$("profile").value} profile.`;
-  renderTable($("schema"), ["column", "type"], names.map((n, i) => [n, types[i]]));
-  $("sql").value = `SELECT * FROM ${TABLE} LIMIT 20`;
-  $("results").hidden = false;
-  $("sqlite-btn").disabled = false;
-  runQuery();
-  status("Done. The database lives in this tab's memory. Nothing was uploaded.");
 }
 
 function runQuery() {
@@ -199,7 +217,7 @@ async function main() {
 
   $("file").addEventListener("change", (e) => {
     const f = e.target.files[0];
-    if (f) guarded(async () => loadCSV(f.name, await f.text()));
+    if (f) guarded(() => loadCSV(f.name, f));
   });
   const drop = $("drop");
   drop.addEventListener("dragover", (e) => {
@@ -211,7 +229,7 @@ async function main() {
     e.preventDefault();
     drop.classList.remove("over");
     const f = e.dataTransfer.files[0];
-    if (f) guarded(async () => loadCSV(f.name, await f.text()));
+    if (f) guarded(() => loadCSV(f.name, f));
   });
   $("sample").addEventListener("click", () => guarded(() => loadCSV("sample-sensors.csv", sampleCSV())));
   $("run").addEventListener("click", runQuery);
@@ -219,7 +237,7 @@ async function main() {
     if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) runQuery();
   });
   $("sqlite-btn").addEventListener("click", () => guarded(compareSqlite));
-  $("download").addEventListener("click", download);
+  $("download").addEventListener("click", () => guarded(download));
 }
 
 main().catch((e) => status(`Could not start: ${e.message}. Run demo/wasm/build.sh first.`));

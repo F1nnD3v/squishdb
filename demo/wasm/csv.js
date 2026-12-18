@@ -9,6 +9,7 @@ export function parseCSV(text, delimiter = ",") {
   let field = "";
   let i = 0;
   let quoted = false;
+  let fieldQuoted = false;
   if (text.charCodeAt(0) === 0xfeff) i = 1; // byte order mark
   const n = text.length;
   while (i < n) {
@@ -28,18 +29,21 @@ export function parseCSV(text, delimiter = ",") {
       i++;
       continue;
     }
-    if (ch === '"' && field === "") {
+    if (ch === '"' && field === "" && !fieldQuoted) {
       quoted = true;
+      fieldQuoted = true;
       i++;
     } else if (ch === delimiter) {
       row.push(field);
       field = "";
+      fieldQuoted = false;
       i++;
     } else if (ch === "\n" || ch === "\r") {
       row.push(field);
-      field = "";
-      if (!(row.length === 1 && row[0] === "")) rows.push(row);
+      if (!(row.length === 1 && row[0] === "" && !fieldQuoted)) rows.push(row);
       row = [];
+      field = "";
+      fieldQuoted = false;
       i += ch === "\r" && text[i + 1] === "\n" ? 2 : 1;
     } else {
       field += ch;
@@ -47,20 +51,43 @@ export function parseCSV(text, delimiter = ",") {
     }
   }
   if (quoted) throw new Error("CSV ends inside a quoted field");
-  if (field !== "" || row.length > 0) {
+  if (field !== "" || fieldQuoted || row.length > 0) {
     row.push(field);
     rows.push(row);
   }
   return rows;
 }
 
-/** Picks the delimiter that splits the first line into the most fields. */
+/** Picks the delimiter that splits the first row into the most fields. */
 export function sniffDelimiter(text) {
-  const first = text.slice(0, text.search(/\r?\n|$/));
+  const start = text.charCodeAt(0) === 0xfeff ? 1 : 0;
   let best = ",";
   let bestCount = 0;
   for (const d of [",", ";", "\t", "|"]) {
-    const count = first.split(d).length;
+    let count = 0;
+    let quoted = false;
+    let atFieldStart = true;
+    for (let i = start; i < text.length; i++) {
+      const ch = text[i];
+      if (quoted) {
+        if (ch === '"') {
+          if (text[i + 1] === '"') i++;
+          else quoted = false;
+        }
+        continue;
+      }
+      if (ch === '"' && atFieldStart) {
+        quoted = true;
+        atFieldStart = false;
+      } else if (ch === d) {
+        count++;
+        atFieldStart = true;
+      } else if (ch === "\n" || ch === "\r") {
+        break;
+      } else {
+        atFieldStart = false;
+      }
+    }
     if (count > bestCount) {
       best = d;
       bestCount = count;
@@ -70,16 +97,23 @@ export function sniffDelimiter(text) {
 }
 
 const INT_RE = /^[+-]?\d+$/;
+const LEADING_ZERO_INT_RE = /^[+-]?0\d/;
 const REAL_RE = /^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$/;
 const I64_MIN = -(2n ** 63n);
 const I64_MAX = 2n ** 63n - 1n;
 
 function isInt(s) {
-  if (!INT_RE.test(s)) return false;
   // Keep leading-zero codes such as "007" or zip codes as text.
-  if (/^[+-]?0\d/.test(s)) return false;
+  if (!INT_RE.test(s) || LEADING_ZERO_INT_RE.test(s)) return false;
   const v = BigInt(s);
   return v >= I64_MIN && v <= I64_MAX;
+}
+
+function isReal(s) {
+  // Reject integer literals that failed isInt (leading zeros or out-of-range
+  // i64 values) so they stay TEXT instead of falling through to REAL.
+  if (INT_RE.test(s)) return isInt(s);
+  return REAL_RE.test(s) && Number.isFinite(Number(s));
 }
 
 /** Returns "INTEGER", "REAL", or "TEXT" per column. Empty cells do not vote. */
@@ -92,11 +126,12 @@ export function inferTypes(rows, width) {
       const s = row[c];
       if (s === undefined || s === "") continue;
       seen = true;
-      if (t === "INTEGER" && !isInt(s)) t = "REAL";
-      if (t === "REAL" && !REAL_RE.test(s)) {
+      if (t === "INTEGER" && !isInt(s)) {
+        t = isReal(s) ? "REAL" : "TEXT";
+      } else if (t === "REAL" && !isReal(s)) {
         t = "TEXT";
-        break;
       }
+      if (t === "TEXT") break;
     }
     types.push(seen ? t : "TEXT");
   }

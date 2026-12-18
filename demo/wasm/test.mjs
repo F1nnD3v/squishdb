@@ -2,19 +2,39 @@
 //   node demo/wasm/test.mjs
 import { readFile } from "node:fs/promises";
 import assert from "node:assert/strict";
-import { loadSquishDB } from "./squishdb.js";
+import { loadSquishDB, MemFS } from "./squishdb.js";
 import { parseCSV, inferTypes, columnNames, typedRows, sniffDelimiter } from "./csv.js";
 
 const wasm = await readFile(new URL("./squishdb.wasm", import.meta.url));
 const engine = await loadSquishDB(wasm);
 assert.match(engine.version, /^\d+\.\d+\.\d+/);
 
-// CSV parsing edge cases.
+// CSV parsing and type inference edge cases.
 assert.deepEqual(parseCSV('a,b\r\n"x,1","say ""hi"""\n\n3,\n'), [["a", "b"], ["x,1", 'say "hi"'], ["3", ""]]);
+assert.deepEqual(parseCSV('a\n""\nb\n'), [["a"], [""], ["b"]]);
+assert.deepEqual(parseCSV('a\n""'), [["a"], [""]]);
 assert.equal(sniffDelimiter("a;b;c\n1;2;3"), ";");
+assert.equal(sniffDelimiter('"a;b;c",d\n1,2'), ",");
 assert.deepEqual(inferTypes([["1", "1.5", "007", ""], ["-2", "3", "x", ""]], 4), ["INTEGER", "REAL", "TEXT", "TEXT"]);
+assert.deepEqual(inferTypes([["007"], ["02138"]], 1), ["TEXT"]);
+assert.deepEqual(inferTypes([["1.5"], ["007"]], 1), ["TEXT"]);
+assert.deepEqual(inferTypes([["12345678901234567890"]], 1), ["TEXT"]);
+assert.deepEqual(inferTypes([["1.5"], ["12345678901234567890"]], 1), ["TEXT"]);
+assert.deepEqual(inferTypes([["1e999"]], 1), ["TEXT"]);
+assert.deepEqual(inferTypes([["0.5"], ["-0.5"], ["0"]], 1), ["REAL"]);
 assert.deepEqual(columnNames(["Id", "id", "2nd col", ""]), ["id", "id_2", "_2nd_col", "col4"]);
 assert.throws(() => parseCSV('a\n"open'), /quoted field/);
+
+// MemFS path normalization.
+const tmpFs = new MemFS();
+tmpFs.writeFile("/sample.bin", new Uint8Array([1, 2, 3]));
+assert.equal(tmpFs.size("sample.bin"), 3);
+assert.equal(tmpFs.size("./sample.bin"), 3);
+assert.equal(tmpFs.size("/a/../sample.bin"), 3);
+assert.deepEqual(tmpFs.readFile("./sample.bin"), new Uint8Array([1, 2, 3]));
+tmpFs.remove("/./sample.bin");
+assert.equal(tmpFs.readFile("sample.bin"), null);
+assert.equal(tmpFs.size("/sample.bin"), 0);
 
 // Build a synthetic CSV with sensor-style rows.
 const lines = ["ts,device,temp,status,note"];
@@ -43,8 +63,10 @@ assert.deepEqual(res.rows, [["reset, code 1000"]]);
 [res] = db.exec("SELECT device, COUNT(*) FROM readings WHERE status = 'warn' GROUP BY device ORDER BY device LIMIT 2");
 assert.equal(res.columns.length, 2);
 
-// A second writer on the same path must fail with Busy, not corrupt the file.
+// A second writer on the same path (including aliases) must fail with Busy, not corrupt the file.
 assert.throws(() => engine.open("/demo.sqdb"), (e) => e.code === 6);
+assert.throws(() => engine.open("demo.sqdb"), (e) => e.code === 6);
+assert.throws(() => engine.open("./demo.sqdb"), (e) => e.code === 6);
 
 // Reopen from the in-memory file and read the same data back.
 db.close();

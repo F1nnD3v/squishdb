@@ -178,7 +178,8 @@ mod sys {
 #[cfg_attr(any(unix, windows), allow(dead_code))]
 mod inproc {
     use std::collections::HashMap;
-    use std::path::{Path, PathBuf};
+    use std::ffi::OsString;
+    use std::path::{Component, Path, PathBuf};
     use std::sync::{Mutex, OnceLock};
 
     /// Positive count = shared holders, -1 = one exclusive holder.
@@ -187,19 +188,45 @@ mod inproc {
         TABLE.get_or_init(|| Mutex::new(HashMap::new()))
     }
 
+    /// Normalizes a lock path lexically so aliases like `demo.sqdb.lock`,
+    /// `./demo.sqdb.lock`, `a/../demo.sqdb.lock`, and `/demo.sqdb.lock` map
+    /// to the same table key.
+    fn normalize_path(path: &Path) -> PathBuf {
+        let mut parts: Vec<OsString> = Vec::new();
+        for comp in path.components() {
+            match comp {
+                Component::Prefix(p) => {
+                    parts.clear();
+                    parts.push(p.as_os_str().to_os_string());
+                }
+                Component::RootDir | Component::CurDir => {}
+                Component::ParentDir => {
+                    parts.pop();
+                }
+                Component::Normal(s) => parts.push(s.to_os_string()),
+            }
+        }
+        let mut out = PathBuf::new();
+        for part in parts {
+            out.push(part);
+        }
+        out
+    }
+
     pub fn try_lock(path: &Path, exclusive: bool) -> std::io::Result<bool> {
+        let key = normalize_path(path);
         let mut t = table().lock().unwrap_or_else(|e| e.into_inner());
-        let held = t.get(path).copied().unwrap_or(0);
+        let held = t.get(&key).copied().unwrap_or(0);
         if exclusive {
             if held != 0 {
                 return Ok(false);
             }
-            t.insert(path.to_path_buf(), -1);
+            t.insert(key, -1);
         } else {
             if held < 0 {
                 return Ok(false);
             }
-            t.insert(path.to_path_buf(), held + 1);
+            t.insert(key, held + 1);
         }
         Ok(true)
     }
@@ -218,13 +245,14 @@ mod inproc {
     }
 
     pub fn unlock(path: &Path) {
+        let key = normalize_path(path);
         let mut t = table().lock().unwrap_or_else(|e| e.into_inner());
-        match t.get(path).copied() {
+        match t.get(&key).copied() {
             Some(n) if n > 1 => {
-                t.insert(path.to_path_buf(), n - 1);
+                t.insert(key, n - 1);
             }
             Some(_) => {
-                t.remove(path);
+                t.remove(&key);
             }
             None => {}
         }
@@ -435,5 +463,36 @@ mod tests {
         assert!(inproc::try_lock(b, true).unwrap());
         inproc::unlock(a);
         inproc::unlock(b);
+    }
+
+    #[test]
+    fn inproc_lock_normalizes_aliased_paths() {
+        let aliases = [
+            Path::new("demo.sqdb.lock"),
+            Path::new("./demo.sqdb.lock"),
+            Path::new("a/../demo.sqdb.lock"),
+            Path::new("/demo.sqdb.lock"),
+            Path::new("/./demo.sqdb.lock"),
+        ];
+        assert!(inproc::try_lock(aliases[0], true).unwrap());
+        for alias in &aliases[1..] {
+            assert!(
+                !inproc::try_lock(alias, true).unwrap(),
+                "alias '{}' must collide with exclusive lock",
+                alias.display()
+            );
+            assert!(
+                !inproc::try_lock(alias, false).unwrap(),
+                "alias '{}' must block shared lock while exclusive is held",
+                alias.display()
+            );
+            let err = inproc::lock_blocking(alias, true).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+        }
+        inproc::unlock(aliases[3]);
+        assert!(inproc::try_lock(aliases[4], true).unwrap());
+        inproc::unlock(aliases[0]);
+        assert!(inproc::try_lock(aliases[2], false).unwrap());
+        inproc::unlock(aliases[1]);
     }
 }

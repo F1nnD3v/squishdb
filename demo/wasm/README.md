@@ -20,7 +20,7 @@ node demo/wasm/test.mjs
 ## How it works
 
 - `build.sh` builds the library for `wasm32-wasip1`. The module exports the C ABI from `src/ffi.rs` (`squishdb_open_with_options`, `squishdb_execute`, `squishdb_bulk_insert`, and the rest) plus `squishdb_wasm_alloc` and `squishdb_wasm_free`, which let JavaScript copy strings into wasm memory.
-- `squishdb.js` gives the module a WASI host with an in-memory file system (`MemFS`). The engine opens, writes, renames, and truncates its `.sqdb`, WAL, and lock files through `std::fs`, and each file is a byte array in JavaScript. The host implements the 18 WASI calls the module imports and nothing else.
+- `squishdb.js` gives the module a WASI host with an in-memory file system (`MemFS`). The engine opens, writes, renames, and truncates its `.sqdb`, WAL, and lock files through `std::fs`, and each file is a byte array in JavaScript. The host defines 31 `wasi_snapshot_preview1` functions (27 implemented calls and 4 `ENOSYS` stubs).
 - `csv.js` parses the CSV, picks the delimiter, and infers `INTEGER`, `REAL`, or `TEXT` per column. Values with leading zeros, such as zip codes, stay `TEXT`.
 - `app.js` creates the table, loads rows through `squishdb_bulk_insert` in chunks of 50,000, runs a checkpoint, and reads the file size from `MemFS`. "Compare with SQLite" loads sql.js 1.17.0 from cdn.jsdelivr.net with a subresource integrity hash, inserts the same rows, runs `VACUUM`, and measures `db.export()`.
 

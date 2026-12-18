@@ -3,7 +3,7 @@
 // Loads squishdb.wasm (built for wasm32-wasip1) with a small WASI host whose
 // file system lives in memory. The engine uses std::fs, so every file it
 // creates (the .sqdb file, its WAL, lock files) is an entry in `MemFS`.
-// The module works in browsers and in Node 18+ without extra packages.
+// The module works in browsers and in Node 19+ without extra packages.
 
 const ERRNO = {
   SUCCESS: 0,
@@ -25,6 +25,12 @@ const OFLAG_TRUNC = 8;
 const FDFLAG_APPEND = 1;
 const ROOT_FD = 3;
 const ALL_RIGHTS = 0xffffffffffffffffn;
+const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
+
+function toSafeOffset(val) {
+  if (val < 0n || val > MAX_SAFE_BIGINT) return null;
+  return Number(val);
+}
 
 class ExitError extends Error {
   constructor(code) {
@@ -61,18 +67,24 @@ export class MemFS {
     return f;
   }
 
-  size(name) {
-    const f = this.files.get(name);
+  size(path) {
+    const key = MemFS.normalize(path);
+    if (!key) return 0;
+    const f = this.files.get(key);
     return f ? f.size : 0;
   }
 
-  readFile(name) {
-    const f = this.files.get(name);
+  readFile(path) {
+    const key = MemFS.normalize(path);
+    if (!key) return null;
+    const f = this.files.get(key);
     return f ? f.data.slice(0, f.size) : null;
   }
 
-  writeFile(name, bytes) {
-    const f = this.files.get(name) || this.create(name);
+  writeFile(path, bytes) {
+    const key = MemFS.normalize(path);
+    if (!key) throw new Error(`invalid MemFS file path: ${path}`);
+    const f = this.files.get(key) || this.create(key);
     f.data = new Uint8Array(bytes);
     f.size = bytes.length;
   }
@@ -81,8 +93,9 @@ export class MemFS {
     return [...this.files.entries()].map(([name, f]) => ({ name, size: f.size }));
   }
 
-  remove(name) {
-    this.files.delete(name);
+  remove(path) {
+    const key = MemFS.normalize(path);
+    if (key) this.files.delete(key);
   }
 }
 
@@ -161,7 +174,7 @@ function makeWasi(fs, getMemory, log) {
     random_get(ptr, len) {
       const mem = bytes();
       for (let off = 0; off < len; off += 65536) {
-        crypto.getRandomValues(mem.subarray(ptr + off, ptr + Math.min(len, off + 65536)));
+        globalThis.crypto.getRandomValues(mem.subarray(ptr + off, ptr + Math.min(len, off + 65536)));
       }
       return ERRNO.SUCCESS;
     },
@@ -206,7 +219,9 @@ function makeWasi(fs, getMemory, log) {
     fd_filestat_set_size(fd, size) {
       const e = fds.get(fd);
       if (!e || e.kind !== "file") return ERRNO.BADF;
-      resize(e.file, Number(size));
+      const n = toSafeOffset(size);
+      if (n === null) return ERRNO.INVAL;
+      resize(e.file, n);
       return ERRNO.SUCCESS;
     },
     fd_sync: (fd) => (fds.has(fd) ? ERRNO.SUCCESS : ERRNO.BADF),
@@ -222,10 +237,10 @@ function makeWasi(fs, getMemory, log) {
       if (e.kind !== "file") return e.kind === "dir" ? ERRNO.ISDIR : 70; // ESPIPE
       const base = whence === 0 ? 0 : whence === 1 ? e.pos : whence === 2 ? e.file.size : -1;
       if (base < 0) return ERRNO.INVAL;
-      const next = base + Number(offset);
-      if (next < 0) return ERRNO.INVAL;
-      e.pos = next;
-      view().setBigUint64(out, BigInt(next), true);
+      const next = BigInt(base) + offset;
+      if (next < 0n || next > MAX_SAFE_BIGINT) return ERRNO.INVAL;
+      e.pos = Number(next);
+      view().setBigUint64(out, next, true);
       return ERRNO.SUCCESS;
     },
     fd_tell(fd, out) {
@@ -255,7 +270,8 @@ function makeWasi(fs, getMemory, log) {
     fd_pread(fd, iovs, iovsLen, offset, nread) {
       const e = fds.get(fd);
       if (!e || e.kind !== "file") return ERRNO.BADF;
-      let pos = Number(offset);
+      let pos = toSafeOffset(offset);
+      if (pos === null) return ERRNO.INVAL;
       let total = 0;
       const mem = bytes();
       for (const [ptr, len] of iovecs(iovs, iovsLen)) {
@@ -289,7 +305,9 @@ function makeWasi(fs, getMemory, log) {
       } else {
         if (e.append) e.pos = e.file.size;
         for (const [ptr, len] of vecs) {
+          if (len === 0) continue;
           const end = e.pos + len;
+          if (end > Number.MAX_SAFE_INTEGER) return ERRNO.INVAL;
           if (end > e.file.size) resize(e.file, end);
           e.file.data.set(mem.subarray(ptr, ptr + len), e.pos);
           e.pos = end;
@@ -302,13 +320,17 @@ function makeWasi(fs, getMemory, log) {
     fd_pwrite(fd, iovs, iovsLen, offset, nwritten) {
       const e = fds.get(fd);
       if (!e || e.kind !== "file") return ERRNO.BADF;
+      let pos = toSafeOffset(offset);
+      if (pos === null) return ERRNO.INVAL;
       const mem = bytes();
-      let pos = Number(offset);
       let total = 0;
       for (const [ptr, len] of iovecs(iovs, iovsLen)) {
-        if (pos + len > e.file.size) resize(e.file, pos + len);
+        if (len === 0) continue;
+        const end = pos + len;
+        if (end > Number.MAX_SAFE_INTEGER) return ERRNO.INVAL;
+        if (end > e.file.size) resize(e.file, end);
         e.file.data.set(mem.subarray(ptr, ptr + len), pos);
-        pos += len;
+        pos = end;
         total += len;
       }
       view().setUint32(nwritten, total, true);
@@ -422,7 +444,7 @@ export async function loadSquishDB(source, { log = () => {} } = {}) {
     if (!ptr) return "";
     const m = mem();
     let end = ptr;
-    while (m[end] !== 0) end++;
+    while (end < m.length && m[end] !== 0) end++;
     return dec.decode(m.subarray(ptr, end));
   }
 
@@ -464,6 +486,7 @@ export async function loadSquishDB(source, { log = () => {} } = {}) {
     if (t === TYPE_REAL) return x.squishdb_result_value_real(res, s, r, c);
     if (t === TYPE_TEXT || t === TYPE_BLOB) {
       const lenPtr = x.squishdb_wasm_alloc(4);
+      if (!lenPtr) throw new SquishError(5, "wasm allocation failed");
       try {
         const fn = t === TYPE_TEXT ? x.squishdb_result_value_text : x.squishdb_result_value_blob;
         const p = fn(res, s, r, c, lenPtr);

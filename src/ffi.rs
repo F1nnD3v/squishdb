@@ -1221,16 +1221,17 @@ pub unsafe extern "C" fn squishdb_table_names_json(db: *const SquishDb) -> *mut 
 // WebAssembly Memory Helpers
 // ============================================================================
 
-/// Allocates `len` bytes in wasm linear memory so a JavaScript host can pass
-/// paths, SQL, and text values to the functions above. Returns null when
-/// `len` is 0 or the layout is invalid. Free with `squishdb_wasm_free`.
+/// Allocates `len` bytes in wasm linear memory aligned to `u64` so a JavaScript
+/// host can pass strings and pointer out-parameters (`out_len: *mut usize`) to
+/// the functions above. Returns null when `len` is 0 or the layout is invalid.
+/// Free with `squishdb_wasm_free`.
 #[cfg(target_family = "wasm")]
 #[no_mangle]
 pub extern "C" fn squishdb_wasm_alloc(len: usize) -> *mut u8 {
     if len == 0 {
         return ptr::null_mut();
     }
-    match std::alloc::Layout::array::<u8>(len) {
+    match std::alloc::Layout::from_size_align(len, std::mem::align_of::<u64>()) {
         Ok(layout) => unsafe { std::alloc::alloc(layout) },
         Err(_) => ptr::null_mut(),
     }
@@ -1243,7 +1244,7 @@ pub unsafe extern "C" fn squishdb_wasm_free(p: *mut u8, len: usize) {
     if p.is_null() || len == 0 {
         return;
     }
-    if let Ok(layout) = std::alloc::Layout::array::<u8>(len) {
+    if let Ok(layout) = std::alloc::Layout::from_size_align(len, std::mem::align_of::<u64>()) {
         std::alloc::dealloc(p, layout);
     }
 }
