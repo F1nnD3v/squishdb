@@ -2,6 +2,16 @@
 
 All notable changes to SquishDB are listed here. The format follows Keep a Changelog, and versions follow Semantic Versioning with alpha pre-release tags. The file format is `SQSHDB05`. Databases in `SQSHDB04` migrate forward on open.
 
+## [Unreleased]
+
+### Added
+
+- `TIME_BUCKET(width, ts [, unit])` rounds an `INTEGER` Unix timestamp down to the start of its bucket. `width` is an integer or a duration string such as `'5m'` or `'1 hour'`, and `unit` is `'s'`, `'ms'`, `'us'`, or `'ns'`.
+- `NOW([unit])` returns the current Unix time for retention deletes such as `DELETE FROM t WHERE ts < NOW('ms') - 30 * 86400000`.
+- `FIRST(value, ts)` and `LAST(value, ts)` aggregates for open and close prices in OHLC rollups.
+- `INSERT INTO t [(cols)] SELECT ...` to store downsampled rollups in a table.
+- `GROUP BY` resolves `SELECT` aliases when no real column has that name.
+
 ## [0.5.0-alpha.3] - 2026-12-17
 
 ### Added
