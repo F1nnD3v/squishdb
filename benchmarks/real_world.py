@@ -50,6 +50,8 @@ Examples:
 from __future__ import annotations
 
 import argparse
+import contextlib
+import decimal
 import json
 import math
 import os
@@ -63,20 +65,30 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT / "bindings" / "python"))
+BENCH_DIR = Path(__file__).resolve().parent
+ROOT = BENCH_DIR.parent
+for _p in (str(ROOT / "bindings" / "python"), str(BENCH_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 try:
     import duckdb
+except ImportError:
+    duckdb = None  # type: ignore[assignment]
+
+try:
     import pyarrow as pa
     import pyarrow.compute as pc
     import pyarrow.csv as pacsv
     import pyarrow.parquet as pq
-except ImportError as exc:  # pragma: no cover
-    sys.exit(f"Missing dependency ({exc}). Run: python3 -m pip install duckdb pyarrow")
+except ImportError:
+    pa = pc = pacsv = pq = None  # type: ignore[assignment]
 
 import squishdb  # noqa: E402  (bindings/python, loads target/release/libsquishdb)
 from compare_sqlite import COL_INT, COL_REAL, COL_TEXT, SQUISH_BIN, pack_stream  # noqa: E402
+
+REQUIRED_ENGINES = ("sqlite", "duckdb", "squishdb")
+COMPARE_ENGINES = ("duckdb", "squishdb")
 
 PRESETS: dict[str, dict[str, Any]] = {
     "flights": {
@@ -134,13 +146,24 @@ def build_ts_column(tbl: pa.Table, spec: str, fmt: Optional[str], unit: str) -> 
     """Return the timestamp column as int64 epochs in `unit`.
 
     `spec` is a column name, or two names joined with '+' (date and time columns)."""
-    parts = spec.split("+")
-    if len(parts) == 2:
-        col = pc.binary_join_element_wise(
-            pc.cast(tbl[parts[0]], pa.string()), pc.cast(tbl[parts[1]], pa.string()), " "
-        )
-    else:
+    if spec in tbl.column_names:
         col = tbl[spec]
+    else:
+        parts = spec.split("+")
+        if len(parts) == 2:
+            missing = [p for p in parts if p not in tbl.column_names]
+            if missing:
+                raise SystemExit(
+                    f"Timestamp column {', '.join(repr(p) for p in missing)} not found. "
+                    f"Columns: {', '.join(tbl.column_names)}"
+                )
+            col = pc.binary_join_element_wise(
+                pc.cast(tbl[parts[0]], pa.string()), pc.cast(tbl[parts[1]], pa.string()), " "
+            )
+        else:
+            raise SystemExit(
+                f"Timestamp column {spec!r} not found. Columns: {', '.join(tbl.column_names)}"
+            )
     if pa.types.is_integer(col.type):
         return pc.cast(col, pa.int64())
     if pa.types.is_string(col.type) or pa.types.is_large_string(col.type):
@@ -157,7 +180,13 @@ def build_ts_column(tbl: pa.Table, spec: str, fmt: Optional[str], unit: str) -> 
         if fmt:
             col = pc.strptime(col, format=fmt, unit="ns", error_is_null=False)
         else:
-            col = pc.cast(pc.cast(col, pa.timestamp("ns", tz="UTC")), pa.timestamp("ns"))
+            try:
+                col = pc.cast(pc.cast(col, pa.timestamp("ns", tz="UTC")), pa.timestamp("ns"))
+            except pa.ArrowInvalid:
+                try:
+                    col = pc.cast(col, pa.timestamp("ns"))
+                except pa.ArrowInvalid as exc:
+                    raise SystemExit(f"Cannot parse timestamps in {spec!r} ({exc}); pass --ts-format") from exc
     if pa.types.is_timestamp(col.type):
         ns = pc.cast(pc.cast(col, pa.timestamp("ns")), pa.int64())
         return pc.divide(ns, pa.scalar(1_000_000_000 // UNIT_PER_S[unit], pa.int64()))
@@ -167,7 +196,7 @@ def build_ts_column(tbl: pa.Table, spec: str, fmt: Optional[str], unit: str) -> 
 def normalize(tbl: pa.Table, ts_spec: str, ts_name: str, fmt: Optional[str], unit: str) -> pa.Table:
     """Map every column to int64, float64 or string so all engines store the same values."""
     ts = build_ts_column(tbl, ts_spec, fmt, unit)
-    drop = set(ts_spec.split("+"))
+    drop = {ts_spec} if ts_spec in tbl.column_names else set(ts_spec.split("+"))
     cols, names = [], []
     for name in tbl.column_names:
         if name in drop:
@@ -225,31 +254,30 @@ def file_bytes(path: Path) -> int:
 
 def build_sqlite(path: Path, table: str, ddl: str, rows: list, ts: str) -> dict:
     t0 = time.perf_counter()
-    conn = sqlite3.connect(path)
-    conn.execute(f"CREATE TABLE {table} ({ddl})")
-    ph = ", ".join("?" * len(rows[0]))
-    conn.executemany(f"INSERT INTO {table} VALUES ({ph})", rows)
-    conn.commit()
-    conn.execute("VACUUM")
-    conn.close()
+    with contextlib.closing(sqlite3.connect(path)) as conn:
+        conn.execute(f"CREATE TABLE {table} ({ddl})")
+        ph = ", ".join("?" * len(rows[0]))
+        conn.executemany(f"INSERT INTO {table} VALUES ({ph})", rows)
+        conn.commit()
+        conn.execute("VACUUM")
     ingest = time.perf_counter() - t0
     size = file_bytes(path)
-    conn = sqlite3.connect(path)
-    conn.execute(f"CREATE INDEX idx_{table}_ts ON {table} ({ts})")
-    conn.commit()
-    conn.execute("VACUUM")
-    conn.close()
+    with contextlib.closing(sqlite3.connect(path)) as conn:
+        conn.execute(f"CREATE INDEX idx_{table}_ts ON {table} ({ts})")
+        conn.commit()
+        conn.execute("VACUUM")
     return {"ingest_s": ingest, "bytes": size, "bytes_with_ts_index": file_bytes(path)}
 
 
-def build_duckdb(path: Path, table: str, arrow_tbl: pa.Table) -> dict:
+def build_duckdb(path: Path, table: str, arrow_tbl: pa.Table, threads: Optional[int] = None) -> dict:
     t0 = time.perf_counter()
-    conn = duckdb.connect(str(path))
-    conn.register("src_arrow", arrow_tbl)
-    conn.execute(f"CREATE TABLE {table} AS SELECT * FROM src_arrow")
-    conn.unregister("src_arrow")
-    conn.execute("CHECKPOINT")
-    conn.close()
+    with contextlib.closing(duckdb.connect(str(path))) as conn:
+        if threads is not None:
+            conn.execute(f"SET threads = {threads}")
+        conn.register("src_arrow", arrow_tbl)
+        conn.execute(f"CREATE TABLE {table} AS SELECT * FROM src_arrow")
+        conn.unregister("src_arrow")
+        conn.execute("CHECKPOINT")
     return {"ingest_s": time.perf_counter() - t0, "bytes": file_bytes(path)}
 
 
@@ -265,20 +293,26 @@ def build_squish(path: Path, table: str, arrow_tbl: pa.Table, rows: list, profil
     stream = pack_stream(table, columns, rows)
     cmd = [str(SQUISH_BIN), "import-bin", str(path), profile] + ([cluster] if cluster else [])
     t0 = time.perf_counter()
-    subprocess.run(cmd, input=stream, check=True, capture_output=True)
+    try:
+        subprocess.run(cmd, input=stream, check=True, capture_output=True)
+    except FileNotFoundError as exc:
+        raise SystemExit(f"{SQUISH_BIN} not found. Run: cargo build --release") from exc
+    except subprocess.CalledProcessError as exc:
+        stderr = exc.stderr.decode("utf-8", errors="replace").strip() if exc.stderr else ""
+        detail = f"\n{stderr}" if stderr else ""
+        raise SystemExit(f"squishdb import-bin failed (exit {exc.returncode}): {cmd}{detail}") from exc
     return {"ingest_s": time.perf_counter() - t0, "bytes": file_bytes(path)}
 
 
 def time_binding_insert(path: Path, table: str, ddl: str, rows: list, profile: str) -> float:
     """Time Connection.bulk_insert in the Python binding (one ctypes call per value)."""
     t0 = time.perf_counter()
-    conn = squishdb.connect(path, compression=profile)
-    conn.execute(f"CREATE TABLE {table} ({ddl});")
-    step = 262_144
-    for i in range(0, len(rows), step):
-        conn.bulk_insert(table, rows[i:i + step])
-    conn.checkpoint()
-    conn.close()
+    with contextlib.closing(squishdb.connect(path, compression=profile)) as conn:
+        conn.execute(f"CREATE TABLE {table} ({ddl});")
+        step = 262_144
+        for i in range(0, len(rows), step):
+            conn.bulk_insert(table, rows[i:i + step])
+        conn.checkpoint()
     return time.perf_counter() - t0
 
 
@@ -313,20 +347,34 @@ def make_queries(cfg: dict, table: str, ts: str, lo: int, hi: int, eq_value: Opt
     return q
 
 
+def _cell_sort_key(x: Any) -> tuple:
+    if x is None:
+        return (0,)
+    if isinstance(x, (int, float, decimal.Decimal)):
+        return (1, x)
+    if isinstance(x, str):
+        return (2, x)
+    if isinstance(x, bytes):
+        return (3, x)
+    return (4, str(type(x)), str(x))
+
+
 def norm_result(rows: list) -> list:
     out = []
     for r in rows:
         nr = []
         for x in r:
             if isinstance(x, float):
-                nr.append(None if math.isnan(x) else round(x, 6))
+                nr.append(None if math.isnan(x) else x)
+            elif isinstance(x, decimal.Decimal):
+                nr.append(None if x.is_nan() else x)
             elif isinstance(x, bool):
                 nr.append(int(x))
             else:
                 nr.append(x)
         out.append(tuple(nr))
     # Engines order GROUP BY output and NULLs differently, so compare sorted rows.
-    return sorted(out, key=lambda row: tuple((x is not None, str(type(x)), x) for x in row))
+    return sorted(out, key=lambda row: tuple(_cell_sort_key(x) for x in row))
 
 
 def results_match(a: list, b: list) -> bool:
@@ -340,11 +388,33 @@ def results_match(a: list, b: list) -> bool:
                 if x is None or y is None:
                     if x is not y:
                         return False
+                elif not isinstance(x, (int, float, decimal.Decimal)) or not isinstance(
+                    y, (int, float, decimal.Decimal)
+                ):
+                    return False
                 elif not math.isclose(float(x), float(y), rel_tol=1e-9, abs_tol=1e-6):
                     return False
             elif x != y:
                 return False
     return True
+
+
+def query_matched(q: dict[str, Any]) -> bool:
+    if q.get("errors"):
+        return False
+    ms = q.get("ms", {})
+    if any(ms.get(eng) is None for eng in REQUIRED_ENGINES):
+        return False
+    rm = q.get("results_match", {})
+    return all(rm.get(eng) is True for eng in COMPARE_ENGINES)
+
+
+def _require_optional_deps() -> None:
+    missing = [name for name, mod in (("duckdb", duckdb), ("pyarrow", pa)) if mod is None]
+    if missing:
+        sys.exit(
+            f"Missing dependency ({', '.join(missing)}). Run: python3 -m pip install duckdb pyarrow"
+        )
 
 
 def time_query(fn: Callable[[], list], runs: int) -> tuple[float, list]:
@@ -387,6 +457,13 @@ def main() -> int:
     ap.add_argument("--keep", type=Path, help="keep the generated database files in this directory")
     ap.add_argument("--json-out", type=Path)
     args = ap.parse_args()
+    if args.limit is not None and args.limit <= 0:
+        ap.error("--limit must be > 0")
+    if args.runs <= 0:
+        ap.error("--runs must be > 0")
+    if args.threads is not None and args.threads <= 0:
+        ap.error("--threads must be > 0")
+    _require_optional_deps()
 
     cfg = dict(PRESETS[args.preset])
     for key in ("table", "ts_col", "ts_unit", "value_col"):
@@ -397,7 +474,7 @@ def main() -> int:
 
     t0 = time.perf_counter()
     raw = read_source(args.file, args.delimiter)
-    if args.limit:
+    if args.limit is not None:
         raw = raw.slice(0, args.limit)
     arrow_tbl = normalize(raw, cfg["ts_col"], ts, args.ts_format, cfg["ts_unit"])
     for key in ("value_col", "sum_col", "group_low", "group_high", "eq_col"):
@@ -451,9 +528,7 @@ def main() -> int:
         print("Building SQLite ...")
         sl = build_sqlite(workdir / "data.sqlite", table, ddl, rows, ts)
         print("Building DuckDB ...")
-        if args.threads:
-            duckdb.execute(f"SET threads = {args.threads}")
-        dk = build_duckdb(workdir / "data.duckdb", table, arrow_tbl)
+        dk = build_duckdb(workdir / "data.duckdb", table, arrow_tbl, args.threads)
         print("Building SquishDB ...")
         sq = build_squish(workdir / "data.sqdb", table, arrow_tbl, rows, args.profile,
                           ts if args.cluster_by_ts else None)
@@ -470,38 +545,42 @@ def main() -> int:
         })
         report["ingest_s"] = {"sqlite": sl["ingest_s"], "duckdb": dk["ingest_s"], "squishdb": sq["ingest_s"]}
 
-        sconn = sqlite3.connect(workdir / "data.sqlite")
-        dconn = duckdb.connect(str(workdir / "data.duckdb"), read_only=True)
-        if args.threads:
-            dconn.execute(f"SET threads = {args.threads}")
-        qconn = squishdb.connect(workdir / "data.sqdb", read_only=True)
+        with contextlib.ExitStack() as stack:
+            sconn = stack.enter_context(contextlib.closing(sqlite3.connect(workdir / "data.sqlite")))
+            dconn = stack.enter_context(
+                contextlib.closing(duckdb.connect(str(workdir / "data.duckdb"), read_only=True))
+            )
+            if args.threads is not None:
+                dconn.execute(f"SET threads = {args.threads}")
+            qconn = stack.enter_context(
+                contextlib.closing(squishdb.connect(workdir / "data.sqdb", read_only=True))
+            )
 
-        engines = {
-            "sqlite": lambda s: sconn.execute(s).fetchall(),
-            "duckdb": lambda s: dconn.execute(s).fetchall(),
-            "squishdb": lambda s: qconn.execute(s).fetchall(),
-        }
-        report["queries"] = []
-        for name, spec in make_queries(cfg, table, ts, lo, hi, eq_value):
-            entry: dict[str, Any] = {"name": name, "sql": spec, "ms": {}}
-            results = {}
-            for eng, run in engines.items():
-                sql = spec if isinstance(spec, str) else spec.get(eng, spec["default"])
-                try:
-                    ms, res = time_query(lambda: run(sql), args.runs)
-                    entry["ms"][eng] = ms
-                    results[eng] = norm_result(res)
-                except Exception as exc:  # report unsupported SQL instead of aborting
-                    entry["ms"][eng] = None
-                    entry.setdefault("errors", {})[eng] = str(exc)[:200]
-            base = results.get("sqlite")
-            entry["results_match"] = {
-                eng: results_match(base, r) for eng, r in results.items() if base is not None and eng != "sqlite"
+            engines = {
+                "sqlite": lambda s: sconn.execute(s).fetchall(),
+                "duckdb": lambda s: dconn.execute(s).fetchall(),
+                "squishdb": lambda s: qconn.execute(s).fetchall(),
             }
-            report["queries"].append(entry)
-        sconn.close()
-        dconn.close()
-        qconn.close()
+            report["queries"] = []
+            for name, spec in make_queries(cfg, table, ts, lo, hi, eq_value):
+                entry: dict[str, Any] = {"name": name, "sql": spec, "ms": {}}
+                results = {}
+                for eng, run in engines.items():
+                    sql = spec if isinstance(spec, str) else spec.get(eng, spec["default"])
+                    try:
+                        ms, res = time_query(lambda r=run, q=sql: r(q), args.runs)
+                        entry["ms"][eng] = ms
+                        results[eng] = norm_result(res)
+                    except Exception as exc:  # report unsupported SQL instead of aborting
+                        entry["ms"][eng] = None
+                        entry.setdefault("errors", {})[eng] = str(exc)[:200]
+                base = results.get("sqlite")
+                entry["results_match"] = {
+                    eng: results_match(base, results[eng])
+                    for eng in COMPARE_ENGINES
+                    if base is not None and eng in results
+                }
+                report["queries"].append(entry)
     finally:
         if args.keep:
             args.keep.mkdir(parents=True, exist_ok=True)
@@ -511,11 +590,11 @@ def main() -> int:
 
     print_report(report)
     if args.json_out:
-        args.json_out.write_text(json.dumps(report, indent=2))
+        args.json_out.write_text(json.dumps(report, indent=2), encoding="utf-8")
         print(f"\nWrote {args.json_out}")
-    bad = [q["name"] for q in report["queries"] if not all(q["results_match"].values())]
+    bad = [q["name"] for q in report["queries"] if not query_matched(q)]
     if bad:
-        print(f"\nResult mismatch in: {', '.join(bad)}")
+        print(f"\nQuery errors or mismatches in: {', '.join(bad)}")
         return 1
     return 0
 
@@ -546,10 +625,10 @@ def print_report(r: dict) -> None:
     print("|---|---:|---:|---:|---|")
     for q in r["queries"]:
         cells = []
-        for eng in ("sqlite", "duckdb", "squishdb"):
+        for eng in REQUIRED_ENGINES:
             v = q["ms"].get(eng)
             cells.append("error" if v is None else f"{v:.2f}")
-        match = "yes" if all(q["results_match"].values()) else "NO"
+        match = "yes" if query_matched(q) else "no"
         print(f"| {q['name']} | {' | '.join(cells)} | {match} |")
         for eng, err in q.get("errors", {}).items():
             print(f"    {eng} error: {err}")

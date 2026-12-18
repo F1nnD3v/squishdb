@@ -241,6 +241,7 @@ Use your own CSV or SQLite dataset with the verifier. It checks the row count an
 [benchmarks/real_world.py](benchmarks/real_world.py) loads one CSV or Parquet file into SquishDB, SQLite, and DuckDB and writes Parquet (Zstd level 9) as a size reference. It reports disk size, ingest time, and warm query latency for a full scan, a time range, `GROUP BY`, a time-bucket `GROUP BY`, and a text filter, and it checks every query result against SQLite. Presets cover the nycflights13 flights table, one month of NYC TLC yellow taxi trips, and XAUUSD tick exports:
 
 ```bash
+cargo build --release
 python3 -m pip install duckdb pyarrow
 python3 benchmarks/real_world.py --preset flights --file flights.csv
 python3 benchmarks/real_world.py --preset nyc-taxi --file yellow_tripdata_2024-01.parquet
