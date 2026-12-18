@@ -154,6 +154,7 @@ fn main() -> squishdb::types::Result<()> {
 - **C# / .NET** (`bindings/csharp/`). Zero-dependency P/Invoke library targeting `.NET 8+`. CI-verified on Linux (.NET 8). Windows and macOS are experimental.
 - **Go** (`bindings/go/`). `cgo` package linking directly against `include/squishdb.h`. CI-verified on Linux (Go 1.23). Windows and macOS are experimental.
 - **C & C++17** (`include/squishdb.h`, `include/squishdb.hpp`). C99 API and header-only RAII C++17 wrapper. CI-verified on Linux. Windows and macOS are experimental.
+- **WebAssembly** (`demo/wasm/`). The library builds for `wasm32-wasip1` and runs in the browser with an in-memory file system. The demo page loads a CSV and compares file sizes. Experimental.
 - **Other languages** (PHP, Ruby, Swift, Dart, Zig). Experimental. Call `libsquishdb` via FFI or connect to `squishdb rpc <file.sqdb>` over newline-delimited JSON-RPC stdio.
 
 See [docs/BINDINGS.md](docs/BINDINGS.md) for install commands, full CI status matrix, and examples in each language.

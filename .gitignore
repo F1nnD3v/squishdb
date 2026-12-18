@@ -39,3 +39,6 @@ bindings/cpp/example.exe
 *.obj
 *.exp
 *.ilk
+
+# WebAssembly demo build output
+demo/wasm/squishdb.wasm
