@@ -364,6 +364,216 @@ fn csv_header_only_creates_empty_text_table() {
 }
 
 #[test]
+fn csv_one_column_roundtrip_preserves_null_and_empty_text() {
+    let db_path = temp_path("onecol_src", "sqdb");
+    let db2_path = temp_path("onecol_dst", "sqdb");
+    let csv = temp_path("onecol", "csv");
+
+    let mut db = Database::open(&db_path).unwrap();
+    db.execute("CREATE TABLE nums (x INTEGER);").unwrap();
+    db.bulk_insert(
+        "nums",
+        vec![
+            vec![Value::Integer(1)],
+            vec![Value::Null],
+            vec![Value::Integer(2)],
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        export_csv_file(&mut db, "nums", &csv, &CsvOptions::default()).unwrap(),
+        3
+    );
+    assert_eq!(std::fs::read_to_string(&csv).unwrap(), "x\n1\n\n2\n");
+
+    let mut db2 = Database::open(&db2_path).unwrap();
+    let rep = import_csv(&mut db2, &csv, "nums", &CsvOptions::default()).unwrap();
+    assert_eq!(rep.rows, 3);
+    assert_eq!(col_types(&db2, "nums"), vec![("x".into(), ColumnType::Integer)]);
+    assert_rows_eq(
+        &query(&mut db2, "SELECT x FROM nums;"),
+        &[
+            vec![Value::Integer(1)],
+            vec![Value::Null],
+            vec![Value::Integer(2)],
+        ],
+    );
+
+    // 1-column TEXT table distinguishing NULL (blank line) from "" (quoted empty string).
+    db.execute("CREATE TABLE strs (s TEXT);").unwrap();
+    db.bulk_insert(
+        "strs",
+        vec![
+            vec![Value::Text("a".into())],
+            vec![Value::Null],
+            vec![Value::Text(String::new())],
+            vec![Value::Text("b".into())],
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        export_csv_file(&mut db, "strs", &csv, &CsvOptions::default()).unwrap(),
+        4
+    );
+    assert_eq!(
+        std::fs::read_to_string(&csv).unwrap(),
+        "s\na\n\n\"\"\nb\n"
+    );
+    let rep = import_csv(&mut db2, &csv, "strs", &CsvOptions::default()).unwrap();
+    assert_eq!(rep.rows, 4);
+    assert_rows_eq(
+        &query(&mut db2, "SELECT s FROM strs;"),
+        &[
+            vec![Value::Text("a".into())],
+            vec![Value::Null],
+            vec![Value::Text(String::new())],
+            vec![Value::Text("b".into())],
+        ],
+    );
+
+    drop(db);
+    drop(db2);
+    cleanup(&db_path);
+    cleanup(&db2_path);
+    let _ = std::fs::remove_file(&csv);
+}
+
+#[test]
+fn csv_leading_plus_stays_text_on_inference_and_parses_in_real_column() {
+    let db_path = temp_path("plus", "sqdb");
+    let csv = temp_path("plus", "csv");
+    write(
+        &csv,
+        "code,phone,mixed,signed_real\n\
+         +5,+14155550199,1,-3.5\n\
+         +10,+12125550100,+5,2.5\n",
+    );
+    let mut db = Database::open(&db_path).unwrap();
+    let rep = import_csv(&mut db, &csv, "inferred", &CsvOptions::default()).unwrap();
+    assert_eq!(rep.rows, 2);
+    assert_eq!(
+        col_types(&db, "inferred"),
+        vec![
+            ("code".into(), ColumnType::Text),
+            ("phone".into(), ColumnType::Text),
+            ("mixed".into(), ColumnType::Text),
+            ("signed_real".into(), ColumnType::Real),
+        ]
+    );
+    assert_rows_eq(
+        &query(&mut db, "SELECT code, phone, mixed, signed_real FROM inferred;"),
+        &[
+            vec![
+                Value::Text("+5".into()),
+                Value::Text("+14155550199".into()),
+                Value::Text("1".into()),
+                Value::Real(-3.5),
+            ],
+            vec![
+                Value::Text("+10".into()),
+                Value::Text("+12125550100".into()),
+                Value::Text("+5".into()),
+                Value::Real(2.5),
+            ],
+        ],
+    );
+
+    // Explicit REAL column still accepts signed reals with a leading '+'.
+    db.execute("CREATE TABLE explicit_real (v REAL);").unwrap();
+    write(&csv, "v\n+5\n+1.5\n-2.25\n");
+    import_csv(&mut db, &csv, "explicit_real", &CsvOptions::default()).unwrap();
+    assert_rows_eq(
+        &query(&mut db, "SELECT v FROM explicit_real;"),
+        &[
+            vec![Value::Real(5.0)],
+            vec![Value::Real(1.5)],
+            vec![Value::Real(-2.25)],
+        ],
+    );
+
+    drop(db);
+    cleanup(&db_path);
+    let _ = std::fs::remove_file(&csv);
+}
+
+#[test]
+fn csv_import_inside_transaction_commits_and_rolls_back() {
+    let db_path = temp_path("tx_csv", "sqdb");
+    let csv = temp_path("tx_csv", "csv");
+    write(&csv, "id,name\n1,alice\n2,bob\n");
+    {
+        let mut db = Database::open(&db_path).unwrap();
+
+        db.begin().unwrap();
+        let rep = import_csv(&mut db, &csv, "rolled_back", &CsvOptions::default()).unwrap();
+        assert_eq!(rep.rows, 2);
+        assert_eq!(db.count_rows("rolled_back").unwrap(), 2);
+        db.rollback().unwrap();
+        assert!(db.table_schema("rolled_back").is_none());
+
+        db.begin().unwrap();
+        let rep = import_csv(&mut db, &csv, "committed", &CsvOptions::default()).unwrap();
+        assert_eq!(rep.rows, 2);
+        db.commit().unwrap();
+        assert_eq!(db.count_rows("committed").unwrap(), 2);
+    }
+
+    // Reopen to confirm committed rows persisted in the WAL/database and rolled-back table did not.
+    let mut db = Database::open(&db_path).unwrap();
+    assert!(db.table_schema("rolled_back").is_none());
+    assert_rows_eq(
+        &query(&mut db, "SELECT id, name FROM committed ORDER BY id;"),
+        &[
+            vec![Value::Integer(1), Value::Text("alice".into())],
+            vec![Value::Integer(2), Value::Text("bob".into())],
+        ],
+    );
+
+    drop(db);
+    cleanup(&db_path);
+    let _ = std::fs::remove_file(&csv);
+}
+
+#[test]
+fn csv_rejects_empty_table_name_and_preserves_file_on_export_error() {
+    let db_path = temp_path("val_err", "sqdb");
+    let csv = temp_path("val_err", "csv");
+    let existing_out = temp_path("val_err_keep", "csv");
+    let missing_out = temp_path("val_err_none", "csv");
+    write(&csv, "a\n1\n");
+    write(&existing_out, "keep me");
+
+    let mut db = Database::open(&db_path).unwrap();
+    db.execute("CREATE TABLE t (a INTEGER);").unwrap();
+
+    for bad_table in ["", "   ", "\t\n"] {
+        let err = import_csv(&mut db, &csv, bad_table, &CsvOptions::default()).unwrap_err();
+        assert!(matches!(err, Error::InvalidData(_)), "{:?}", err);
+    }
+
+    let err = export_csv_file(&mut db, "no_such_table", &existing_out, &CsvOptions::default())
+        .unwrap_err();
+    assert!(matches!(err, Error::Schema(_)), "{:?}", err);
+    assert_eq!(std::fs::read_to_string(&existing_out).unwrap(), "keep me");
+
+    let bad_delim = CsvOptions {
+        delimiter: b'"',
+        ..CsvOptions::default()
+    };
+    let err = export_csv_file(&mut db, "t", &existing_out, &bad_delim).unwrap_err();
+    assert!(matches!(err, Error::InvalidData(_)), "{:?}", err);
+    assert_eq!(std::fs::read_to_string(&existing_out).unwrap(), "keep me");
+
+    assert!(export_csv_file(&mut db, "no_such_table", &missing_out, &CsvOptions::default()).is_err());
+    assert!(!missing_out.exists());
+
+    drop(db);
+    cleanup(&db_path);
+    let _ = std::fs::remove_file(&csv);
+    let _ = std::fs::remove_file(&existing_out);
+}
+
+#[test]
 fn cli_import_and_export_csv() {
     let exe = env!("CARGO_BIN_EXE_squishdb");
     let db_path = temp_path("cli", "sqdb");
@@ -412,12 +622,27 @@ fn cli_import_and_export_csv() {
         body
     );
 
-    // Missing --table and unknown formats fail with a message.
+    // Missing --table, empty --table, and unknown formats fail with a message.
     let out = Command::new(exe)
         .args(["import", db_path.to_str().unwrap(), src.to_str().unwrap()])
         .output()
         .unwrap();
     assert!(!out.status.success());
+
+    let empty_tbl_db = temp_path("cli_empty_tbl", "sqdb");
+    let out = Command::new(exe)
+        .args([
+            "import",
+            empty_tbl_db.to_str().unwrap(),
+            src.to_str().unwrap(),
+            "--table",
+            "   ",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(!empty_tbl_db.exists());
+
     let out = Command::new(exe)
         .args(["export", db_path.to_str().unwrap(), "q", "out.xyz"])
         .output()
@@ -428,6 +653,21 @@ fn cli_import_and_export_csv() {
     #[cfg(not(feature = "parquet"))]
     {
         let pq = temp_path("cli", "parquet");
+        let stray_db = temp_path("cli_no_pq", "sqdb");
+        let out = Command::new(exe)
+            .args([
+                "import",
+                stray_db.to_str().unwrap(),
+                pq.to_str().unwrap(),
+                "--table",
+                "q",
+            ])
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("--features parquet"));
+        assert!(!stray_db.exists());
+
         let out = Command::new(exe)
             .args([
                 "export",
@@ -439,6 +679,25 @@ fn cli_import_and_export_csv() {
             .unwrap();
         assert!(!out.status.success());
         assert!(String::from_utf8_lossy(&out.stderr).contains("--features parquet"));
+    }
+
+    #[cfg(not(feature = "arrow"))]
+    {
+        let arr = temp_path("cli", "arrow");
+        let stray_db = temp_path("cli_no_arrow", "sqdb");
+        let out = Command::new(exe)
+            .args([
+                "import",
+                stray_db.to_str().unwrap(),
+                arr.to_str().unwrap(),
+                "--table",
+                "q",
+            ])
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("--features arrow"));
+        assert!(!stray_db.exists());
     }
 
     cleanup(&db_path);
@@ -454,7 +713,7 @@ mod arrow_formats {
     use arrow_array::builder::{ListBuilder, StringDictionaryBuilder};
     use arrow_array::types::Int32Type;
     use arrow_array::{
-        ArrayRef, BooleanArray, Date32Array, Decimal128Array, Float32Array, Int64Array,
+        ArrayRef, BooleanArray, Date32Array, Decimal128Array, Float32Array, Int64Array, NullArray,
         RecordBatch, StringArray, TimestampMillisecondArray, UInt64Array,
     };
     use arrow_schema::{DataType, Field, Schema, TimeUnit};
@@ -710,6 +969,55 @@ mod arrow_formats {
         let err = import_arrow(&mut db, &file, "i", &[]).unwrap_err();
         assert!(matches!(err, Error::Schema(_)), "{:?}", err);
         assert_eq!(db.count_rows("i").unwrap(), 0);
+
+        // DataType::Null loads NULLs into existing INTEGER, REAL, TEXT and BLOB columns.
+        db.execute("CREATE TABLE nulls (i INTEGER, r REAL, s TEXT, b BLOB);")
+            .unwrap();
+        let null_batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("i", DataType::Null, true),
+                Field::new("r", DataType::Null, true),
+                Field::new("s", DataType::Null, true),
+                Field::new("b", DataType::Null, true),
+            ])),
+            vec![
+                Arc::new(NullArray::new(2)),
+                Arc::new(NullArray::new(2)),
+                Arc::new(NullArray::new(2)),
+                Arc::new(NullArray::new(2)),
+            ],
+        )
+        .unwrap();
+        write_ipc(&file, &null_batch);
+        let rep = import_arrow(&mut db, &file, "nulls", &[]).unwrap();
+        assert_eq!(rep.rows, 2);
+        assert_rows_eq(
+            &query(&mut db, "SELECT i, r, s, b FROM nulls;"),
+            &[vec![Value::Null; 4], vec![Value::Null; 4]],
+        );
+
+        // Empty or whitespace-only table name fails upfront.
+        assert!(matches!(
+            import_arrow(&mut db, &file, "", &[]).unwrap_err(),
+            Error::InvalidData(_)
+        ));
+        assert!(matches!(
+            import_arrow(&mut db, &file, "   ", &[]).unwrap_err(),
+            Error::InvalidData(_)
+        ));
+
+        // Import inside an active transaction respects ROLLBACK and COMMIT.
+        db.begin().unwrap();
+        import_arrow(&mut db, &file, "tx_rb", &[]).unwrap();
+        assert_eq!(db.count_rows("tx_rb").unwrap(), 2);
+        db.rollback().unwrap();
+        assert!(db.table_schema("tx_rb").is_none());
+
+        db.begin().unwrap();
+        import_arrow(&mut db, &file, "tx_ok", &[]).unwrap();
+        db.commit().unwrap();
+        assert_eq!(db.count_rows("tx_ok").unwrap(), 2);
+
         drop(db);
         cleanup(&db_path);
         let _ = std::fs::remove_file(&file);
@@ -783,6 +1091,30 @@ mod arrow_formats {
             std::fs::write(&file, b"PAR1 truncated").unwrap();
             assert!(import_parquet(&mut db, &file, "junk", &[]).is_err());
             assert!(db.table_schema("junk").is_none());
+
+            // Empty table name and active transaction behavior for Parquet import.
+            let batch = mixed_batch();
+            let f = std::fs::File::create(&file).unwrap();
+            let mut w = ArrowWriter::try_new(f, batch.schema(), None).unwrap();
+            w.write(&batch).unwrap();
+            w.close().unwrap();
+
+            assert!(matches!(
+                import_parquet(&mut db, &file, "  ", &[]).unwrap_err(),
+                Error::InvalidData(_)
+            ));
+
+            db.begin().unwrap();
+            import_parquet(&mut db, &file, "pq_rb", &[]).unwrap();
+            assert_eq!(db.count_rows("pq_rb").unwrap(), 3);
+            db.rollback().unwrap();
+            assert!(db.table_schema("pq_rb").is_none());
+
+            db.begin().unwrap();
+            import_parquet(&mut db, &file, "pq_ok", &[]).unwrap();
+            db.commit().unwrap();
+            assert_eq!(db.count_rows("pq_ok").unwrap(), 3);
+
             drop(db);
             cleanup(&db_path);
             let _ = std::fs::remove_file(&file);

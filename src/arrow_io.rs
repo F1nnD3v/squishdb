@@ -10,7 +10,8 @@
 //! - Binary, LargeBinary, BinaryView and FixedSizeBinary become BLOB.
 //! - Date32, Date64, Time, Timestamp and Duration become INTEGER holding the raw stored count.
 //!   The unit and time zone stay in the source file only.
-//! - Dictionary arrays use their value type. A Null-typed column becomes TEXT with all NULLs.
+//! - Dictionary arrays use their value type. A Null-typed column creates TEXT on a new table
+//!   and loads NULLs into any existing column type.
 //! - List, Struct, Map, Union and Interval columns fail with the column name.
 //!
 //! Export writes INTEGER as Int64, REAL as Float64, TEXT as Utf8 and BLOB as Binary, all nullable.
@@ -43,14 +44,17 @@ fn parquet_err(e: parquet::errors::ParquetError) -> Error {
 
 /// SquishDB column type for an Arrow type, or an error naming the column.
 fn column_type_for(dt: &DataType, col: &str) -> Result<ColumnType> {
-    use DataType::*;
+    use arrow_schema::{DataType::*, TimeUnit};
     Ok(match dt {
         Boolean | Int8 | Int16 | Int32 | Int64 | UInt8 | UInt16 | UInt32 | UInt64 => {
             ColumnType::Integer
         }
-        Date32 | Date64 | Time32(_) | Time64(_) | Timestamp(_, _) | Duration(_) => {
-            ColumnType::Integer
-        }
+        Date32
+        | Date64
+        | Time32(TimeUnit::Second | TimeUnit::Millisecond)
+        | Time64(TimeUnit::Microsecond | TimeUnit::Nanosecond)
+        | Timestamp(_, _)
+        | Duration(_) => ColumnType::Integer,
         Float16 | Float32 | Float64 => ColumnType::Real,
         Null | Utf8 | LargeUtf8 | Utf8View | Decimal128(_, _) | Decimal256(_, _) => {
             ColumnType::Text
@@ -64,6 +68,14 @@ fn column_type_for(dt: &DataType, col: &str) -> Result<ColumnType> {
             )))
         }
     })
+}
+
+fn is_null_type(dt: &DataType) -> bool {
+    match dt {
+        DataType::Null => true,
+        DataType::Dictionary(_, value) => is_null_type(value),
+        _ => false,
+    }
 }
 
 fn ints<T, F>(arr: &dyn Array, f: F) -> Vec<Value>
@@ -132,9 +144,9 @@ fn column_values(arr: &dyn Array, col: &str) -> Result<Vec<Value>> {
         Date32 => ints::<Date32Type, _>(arr, |x| x as i64),
         Date64 => ints::<Date64Type, _>(arr, |x| x),
         Time32(TimeUnit::Second) => ints::<Time32SecondType, _>(arr, |x| x as i64),
-        Time32(_) => ints::<Time32MillisecondType, _>(arr, |x| x as i64),
+        Time32(TimeUnit::Millisecond) => ints::<Time32MillisecondType, _>(arr, |x| x as i64),
         Time64(TimeUnit::Microsecond) => ints::<Time64MicrosecondType, _>(arr, |x| x),
-        Time64(_) => ints::<Time64NanosecondType, _>(arr, |x| x),
+        Time64(TimeUnit::Nanosecond) => ints::<Time64NanosecondType, _>(arr, |x| x),
         Timestamp(TimeUnit::Second, _) => ints::<TimestampSecondType, _>(arr, |x| x),
         Timestamp(TimeUnit::Millisecond, _) => ints::<TimestampMillisecondType, _>(arr, |x| x),
         Timestamp(TimeUnit::Microsecond, _) => ints::<TimestampMicrosecondType, _>(arr, |x| x),
@@ -250,7 +262,8 @@ fn plan_load(
                 ))
             })?;
             let target = existing.columns[ci].col_type;
-            let fits = *ft == target
+            let fits = is_null_type(f.data_type())
+                || *ft == target
                 || (*ft == ColumnType::Integer && target == ColumnType::Real)
                 || (*ft == ColumnType::Text && target == ColumnType::Blob);
             if !fits {
@@ -323,6 +336,8 @@ fn load_batch(db: &mut Database, table: &str, plan: &LoadPlan, batch: &RecordBat
     Ok(db.bulk_insert(table, rows)? as u64)
 }
 
+/// shortcut: a failure when loading into an existing table keeps batches loaded before it,
+/// upgrade to a transaction once `bulk_insert` supports one without the `insert_batch` slow path.
 fn load_batches<I>(
     db: &mut Database,
     table: &str,
@@ -347,7 +362,9 @@ where
         }
         return Err(e);
     }
-    db.checkpoint()?;
+    if !db.in_transaction() {
+        db.checkpoint()?;
+    }
     Ok(ImportReport {
         rows,
         created_table: plan.created_table,
@@ -365,6 +382,7 @@ pub fn import_arrow<P: AsRef<Path>>(
     table: &str,
     cluster_by: &[String],
 ) -> Result<ImportReport> {
+    crate::csv_io::validate_table_name(table)?;
     let mut file = File::open(path.as_ref())?;
     let mut magic = [0u8; 6];
     let is_file_format = file.read_exact(&mut magic).is_ok() && &magic == b"ARROW1";
@@ -391,6 +409,7 @@ pub fn import_parquet<P: AsRef<Path>>(
 ) -> Result<ImportReport> {
     use arrow_array::RecordBatchReader;
     use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+    crate::csv_io::validate_table_name(table)?;
     let file = File::open(path.as_ref())?;
     let reader = ParquetRecordBatchReaderBuilder::try_new(file)
         .map_err(parquet_err)?
@@ -538,4 +557,35 @@ pub fn export_parquet<W: Write + Send>(db: &mut Database, table: &str, out: W) -
     }
     writer.close().map_err(parquet_err)?;
     Ok(rows.len() as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow_schema::TimeUnit;
+
+    #[test]
+    fn time_units_validated_explicitly() {
+        assert_eq!(
+            column_type_for(&DataType::Time32(TimeUnit::Second), "t").unwrap(),
+            ColumnType::Integer
+        );
+        assert_eq!(
+            column_type_for(&DataType::Time32(TimeUnit::Millisecond), "t").unwrap(),
+            ColumnType::Integer
+        );
+        assert!(column_type_for(&DataType::Time32(TimeUnit::Microsecond), "t").is_err());
+        assert!(column_type_for(&DataType::Time32(TimeUnit::Nanosecond), "t").is_err());
+
+        assert_eq!(
+            column_type_for(&DataType::Time64(TimeUnit::Microsecond), "t").unwrap(),
+            ColumnType::Integer
+        );
+        assert_eq!(
+            column_type_for(&DataType::Time64(TimeUnit::Nanosecond), "t").unwrap(),
+            ColumnType::Integer
+        );
+        assert!(column_type_for(&DataType::Time64(TimeUnit::Second), "t").is_err());
+        assert!(column_type_for(&DataType::Time64(TimeUnit::Millisecond), "t").is_err());
+    }
 }

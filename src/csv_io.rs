@@ -98,25 +98,10 @@ impl<R: BufRead> CsvReader<R> {
     }
 
     /// Reads the next record. Returns `(start_line, fields)`, or `None` at end of input.
-    /// Blank lines are skipped.
     fn next_record(&mut self) -> Result<Option<(u64, Vec<Field>)>> {
         self.skip_bom()?;
-        loop {
-            match self.peek()? {
-                None => return Ok(None),
-                Some(b'\n') => {
-                    self.bump();
-                    self.line += 1;
-                }
-                Some(b'\r') => {
-                    self.bump();
-                    if self.peek()? == Some(b'\n') {
-                        self.bump();
-                    }
-                    self.line += 1;
-                }
-                Some(_) => break,
-            }
+        if self.peek()?.is_none() {
+            return Ok(None);
         }
 
         let start_line = self.line;
@@ -330,7 +315,7 @@ impl Inferred {
                 Inferred::Integer
             }
             Inferred::Unknown | Inferred::Integer | Inferred::Real
-                if !has_leading_zero(s) && parse_real(s).is_some() =>
+                if !s.starts_with('+') && !has_leading_zero(s) && parse_real(s).is_some() =>
             {
                 Inferred::Real
             }
@@ -345,6 +330,13 @@ impl Inferred {
             Inferred::Unknown | Inferred::Text => ColumnType::Text,
         }
     }
+}
+
+pub(crate) fn validate_table_name(table: &str) -> Result<()> {
+    if table.trim().is_empty() {
+        return Err(Error::InvalidData("Table name cannot be empty".into()));
+    }
+    Ok(())
 }
 
 fn validate_delimiter(d: u8) -> Result<()> {
@@ -373,6 +365,7 @@ pub fn import_csv<P: AsRef<Path>>(
     table: &str,
     opts: &CsvOptions,
 ) -> Result<ImportReport> {
+    validate_table_name(table)?;
     validate_delimiter(opts.delimiter)?;
     let path = path.as_ref();
     let mut file = File::open(path)?;
@@ -495,12 +488,23 @@ pub fn import_csv<P: AsRef<Path>>(
     let load = (|| -> Result<u64> {
         file.seek(SeekFrom::Start(0))?;
         let mut reader = CsvReader::new(BufReader::new(&mut file), opts.delimiter);
-        if opts.has_header {
-            reader.next_record()?;
+        if opts.has_header && reader.next_record()?.is_none() {
+            return Err(Error::InvalidData(format!(
+                "CSV file '{}' changed during import",
+                path.display()
+            )));
         }
         let mut batch: Vec<Vec<Value>> = Vec::with_capacity(IMPORT_BATCH_ROWS);
         let mut loaded = 0u64;
         while let Some((line, fields)) = reader.next_record()? {
+            if fields.len() != mapping.len() {
+                return Err(Error::InvalidData(format!(
+                    "CSV line {}: expected {} fields, found {} (file changed during import)",
+                    line,
+                    mapping.len(),
+                    fields.len()
+                )));
+            }
             let mut row = defaults.clone();
             for (csv_i, f) in fields.into_iter().enumerate() {
                 let ci = mapping[csv_i];
@@ -515,6 +519,12 @@ pub fn import_csv<P: AsRef<Path>>(
         if !batch.is_empty() {
             loaded += db.bulk_insert(table, batch)? as u64;
         }
+        if loaded != data_rows {
+            return Err(Error::InvalidData(format!(
+                "CSV row count changed during import (pass 1 saw {}, pass 2 loaded {})",
+                data_rows, loaded
+            )));
+        }
         Ok(loaded)
     })();
 
@@ -527,8 +537,9 @@ pub fn import_csv<P: AsRef<Path>>(
             return Err(e);
         }
     };
-    debug_assert_eq!(rows, data_rows);
-    db.checkpoint()?;
+    if !db.in_transaction() {
+        db.checkpoint()?;
+    }
 
     Ok(ImportReport {
         rows,
@@ -659,6 +670,10 @@ pub fn export_csv_file<P: AsRef<Path>>(
     path: P,
     opts: &CsvOptions,
 ) -> Result<u64> {
+    validate_delimiter(opts.delimiter)?;
+    if db.table_schema(table).is_none() {
+        return Err(Error::Schema(format!("No such table: '{}'", table)));
+    }
     let file = File::create(path)?;
     export_csv(db, table, file, opts)
 }
@@ -692,11 +707,16 @@ mod tests {
     }
 
     #[test]
-    fn skips_bom_and_blank_lines() {
+    fn skips_bom_and_keeps_blank_lines() {
         let recs = records("\u{feff}x\n\n\ny\n").unwrap();
         assert_eq!(
             recs,
-            vec![vec![("x".into(), false)], vec![("y".into(), false)]]
+            vec![
+                vec![("x".into(), false)],
+                vec![(String::new(), false)],
+                vec![(String::new(), false)],
+                vec![("y".into(), false)],
+            ]
         );
     }
 

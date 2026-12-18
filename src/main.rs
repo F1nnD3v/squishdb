@@ -165,13 +165,31 @@ fn resolve_format(o: &mut FileOpts, path: &Path) -> Result<FileFormat> {
     Ok(fmt)
 }
 
+fn check_format_support(fmt: FileFormat) -> Result<()> {
+    match fmt {
+        FileFormat::Csv | FileFormat::Tsv => Ok(()),
+        #[cfg(feature = "arrow")]
+        FileFormat::Arrow => Ok(()),
+        #[cfg(not(feature = "arrow"))]
+        FileFormat::Arrow => Err(feature_missing("Arrow")),
+        #[cfg(feature = "parquet")]
+        FileFormat::Parquet => Ok(()),
+        #[cfg(not(feature = "parquet"))]
+        FileFormat::Parquet => Err(feature_missing("Parquet")),
+    }
+}
+
 fn run_import(db_path: &Path, src: &Path, args: &[String]) -> Result<()> {
     let mut o = parse_file_opts(args, true)?;
     let table = o
         .table
         .clone()
         .ok_or_else(|| Error::InvalidData("import needs --table <name>".into()))?;
+    if table.trim().is_empty() {
+        return Err(Error::InvalidData("Table name cannot be empty".into()));
+    }
     let fmt = resolve_format(&mut o, src)?;
+    check_format_support(fmt)?;
     let opts = DbOptions {
         compression: o.profile,
         ..DbOptions::default()
@@ -216,7 +234,11 @@ fn run_import(db_path: &Path, src: &Path, args: &[String]) -> Result<()> {
 
 fn run_export(db_path: &Path, table: &str, dst: &Path, args: &[String]) -> Result<()> {
     let mut o = parse_file_opts(args, false)?;
+    if table.trim().is_empty() {
+        return Err(Error::InvalidData("Table name cannot be empty".into()));
+    }
     let fmt = resolve_format(&mut o, dst)?;
+    check_format_support(fmt)?;
     let mut db = Database::open_readonly(db_path)?;
     if db.table_schema(table).is_none() {
         return Err(Error::Schema(format!("No such table: '{}'", table)));
