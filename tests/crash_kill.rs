@@ -182,6 +182,12 @@ fn child_main(db_path: &Path, ack_path: &Path, w: i64, mvcc: bool, sync: bool) {
     };
     let mut ack = std::fs::OpenOptions::new().create(true).append(true).open(ack_path).unwrap();
     let mut k = read_last(&mut conn, w) + 1;
+    // A kill can land between COMMIT and the ack write, so the last commit of
+    // a round may be missing from the ack file. This process just reopened
+    // the database and saw k - 1, so record it as acknowledged. Otherwise two
+    // such rounds in a row leave the ack file two transactions behind.
+    writeln!(ack, "{}", k - 1).unwrap();
+    ack.flush().unwrap();
     loop {
         let sql = tx_sql(w, k);
         loop {
