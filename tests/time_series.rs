@@ -1,8 +1,8 @@
-//! Time-series SQL: TIME_BUCKET, NOW, FIRST/LAST and INSERT ... SELECT rollups.
+//! Tests for TIME_BUCKET, NOW, FIRST, LAST, and INSERT ... SELECT rollups.
 
 use std::path::{Path, PathBuf};
 
-use squishdb::types::Value;
+use squishdb::types::{CheckConstraint, ColumnDef, ColumnType, Value};
 use squishdb::{Database, QueryResult};
 
 /// `Value` has no `PartialEq`, so compare debug renderings.
@@ -282,7 +282,7 @@ fn first_last_skip_null_timestamps_and_keep_null_values() {
             // The row with the smallest ts has a NULL value, and FIRST returns it.
             vec![i(1), Value::Null, Value::Text("z".into())],
             vec![i(2), Value::Null, Value::Null],
-            // Equal timestamps: FIRST keeps the earlier row and LAST the later row.
+            // On equal timestamps, FIRST keeps the earlier row and LAST keeps the later row.
             vec![i(3), Value::Text("x".into()), Value::Text("y".into())],
         ]
     );
@@ -517,6 +517,278 @@ fn plain_group_by_column_still_uses_vectorized_path() {
         other => panic!("{:?}", other),
     };
     assert!(plan.to_ascii_uppercase().contains("VECTOR"), "{}", plan);
+    drop(db);
+    cleanup(&p);
+}
+
+#[test]
+fn left_join_where_with_time_bucket_on_right_table() {
+    let p = temp_db("left_join_tb");
+    let mut db = open_with_one(&p);
+    db.execute(
+        "CREATE TABLE a (id INTEGER, x INTEGER);
+         CREATE TABLE b (id INTEGER, ts INTEGER);
+         INSERT INTO a VALUES (1, 60), (2, 120), (3, 0);
+         INSERT INTO b VALUES (1, 75), (2, 190);",
+    )
+    .unwrap();
+
+    // Predicate compares left column against TIME_BUCKET on right table column.
+    let got = rows(
+        &mut db,
+        "SELECT a.id, b.ts
+         FROM a LEFT JOIN b ON a.id = b.id
+         WHERE a.x = TIME_BUCKET(60, b.ts)
+         ORDER BY a.id",
+    );
+    assert_dbg!(got, vec![vec![i(1), i(75)]]);
+
+    // OR conjunct references both left table and TIME_BUCKET on right table.
+    let got = rows(
+        &mut db,
+        "SELECT a.id, b.ts
+         FROM a LEFT JOIN b ON a.id = b.id
+         WHERE a.id > 0 OR TIME_BUCKET(60, b.ts) = 0
+         ORDER BY a.id",
+    );
+    assert_dbg!(
+        got,
+        vec![
+            vec![i(1), i(75)],
+            vec![i(2), i(190)],
+            vec![i(3), Value::Null],
+        ]
+    );
+
+    // Unmatched row where right-table TIME_BUCKET yields NULL must not fail pushdown.
+    let got = rows(
+        &mut db,
+        "SELECT a.id, b.ts
+         FROM a LEFT JOIN b ON a.id = b.id
+         WHERE a.id = 3 OR TIME_BUCKET(60, b.ts) = 60
+         ORDER BY a.id",
+    );
+    assert_dbg!(got, vec![vec![i(1), i(75)], vec![i(3), Value::Null]]);
+
+    drop(db);
+    cleanup(&p);
+}
+
+#[test]
+fn group_by_alias_edge_cases() {
+    let p = temp_db("group_by_alias_edges");
+    let mut db = open_with_one(&p);
+    db.execute(
+        "CREATE TABLE a (id INTEGER, x INTEGER, ts INTEGER);
+         CREATE TABLE b (id INTEGER, x INTEGER);
+         CREATE TABLE empty_t (ts INTEGER, v INTEGER);
+         INSERT INTO a VALUES (1, 10, 65), (2, 20, 125);
+         INSERT INTO b VALUES (1, 100), (2, 200);",
+    )
+    .unwrap();
+
+    // Duplicate SELECT alias referenced in GROUP BY must return an error.
+    let e = err(
+        &mut db,
+        "SELECT TIME_BUCKET(60, ts) AS bkt, TIME_BUCKET(120, ts) AS bkt, COUNT(*)
+         FROM a GROUP BY bkt",
+    );
+    assert!(e.to_ascii_lowercase().contains("ambiguous"), "{}", e);
+
+    // Ambiguous real column across a JOIN must error even if a SELECT alias shares that name.
+    let e = err(
+        &mut db,
+        "SELECT a.x AS x, COUNT(*)
+         FROM a JOIN b ON a.id = b.id
+         GROUP BY x",
+    );
+    assert!(e.to_ascii_lowercase().contains("ambiguous"), "{}", e);
+
+    // Hidden rowid is not shadowed by a SELECT alias named rowid.
+    let got = rows(
+        &mut db,
+        "SELECT x * 0 AS rowid, COUNT(*) FROM a GROUP BY rowid ORDER BY 1",
+    );
+    assert_dbg!(got, vec![vec![i(0), i(1)], vec![i(0), i(1)]]);
+
+    // Aggregate via alias in GROUP BY fails even on an empty table.
+    let e = err(&mut db, "SELECT COUNT(*) AS c FROM empty_t GROUP BY c");
+    assert!(e.to_ascii_lowercase().contains("aggregate"), "{}", e);
+
+    // Direct aggregate in GROUP BY also fails on an empty table.
+    let e = err(&mut db, "SELECT ts FROM empty_t GROUP BY COUNT(*)");
+    assert!(e.to_ascii_lowercase().contains("aggregate"), "{}", e);
+
+    drop(db);
+    cleanup(&p);
+}
+
+#[test]
+fn now_is_consistent_within_a_single_statement() {
+    let p = temp_db("now_consistency");
+    let mut db = open_with_one(&p);
+    db.execute("CREATE TABLE nums (n INTEGER)").unwrap();
+    let mut sql = String::from("INSERT INTO nums VALUES ");
+    for k in 0..200 {
+        if k > 0 {
+            sql.push_str(", ");
+        }
+        sql.push_str(&format!("({})", k));
+    }
+    db.execute(&sql).unwrap();
+
+    // Two NOW('ns') calls in the same expression and across all rows must match.
+    let got = rows(
+        &mut db,
+        "SELECT NOW('ns') = NOW('ns'), NOW('ns') FROM nums",
+    );
+    assert_eq!(got.len(), 200);
+    let first_ts = got[0][1].clone();
+    for row in &got {
+        assert_dbg!(row[0], i(1));
+        assert_dbg!(row[1], first_ts);
+    }
+
+    drop(db);
+    cleanup(&p);
+}
+
+#[test]
+fn check_constraints_ddl_api_nested_now_and_alter_table() {
+    let p = temp_db("check_ddl_edges");
+    {
+        let mut db = open_with_one(&p);
+
+        // Direct Rust DDL API create_table_full rejects NOW() in CHECK.
+        let res = db.create_table_full(
+            "api_bad",
+            vec![ColumnDef {
+                name: "ts".into(),
+                col_type: ColumnType::Integer,
+                primary_key: false,
+                not_null: false,
+                unique: false,
+                default_value: None,
+            }],
+            Vec::new(),
+            vec![CheckConstraint {
+                name: None,
+                expr_sql: "ts < NOW()".into(),
+            }],
+            Vec::new(),
+        );
+        let e = res.unwrap_err().to_string();
+        assert!(e.contains("NOW()"), "{}", e);
+
+        // Nested NOW() inside CHECK is rejected in both SQL and direct Rust DDL API.
+        let e = err(
+            &mut db,
+            "CREATE TABLE nested_bad (ts INTEGER, CHECK (ts < TIME_BUCKET('1m', NOW())))",
+        );
+        assert!(e.contains("NOW()"), "{}", e);
+
+        // ALTER TABLE ADD COLUMN ... CHECK rejects NOW() and accepts TIME_BUCKET.
+        db.execute("CREATE TABLE events (id INTEGER)").unwrap();
+        let e = err(
+            &mut db,
+            "ALTER TABLE events ADD COLUMN bad_ts INTEGER CHECK (bad_ts < NOW())",
+        );
+        assert!(e.contains("NOW()"), "{}", e);
+
+        db.execute(
+            "ALTER TABLE events ADD COLUMN ts INTEGER CHECK (TIME_BUCKET('1m', ts, 'ms') = ts)",
+        )
+        .unwrap();
+        db.execute("INSERT INTO events VALUES (1, 120000)").unwrap();
+        assert!(db.execute("INSERT INTO events VALUES (2, 120001)").is_err());
+
+        // ALTER TABLE RENAME COLUMN rewrites the column inside TIME_BUCKET CHECK.
+        db.execute("ALTER TABLE events RENAME COLUMN ts TO bucket_ts")
+            .unwrap();
+        db.execute("INSERT INTO events VALUES (3, 180000)").unwrap();
+        assert!(db.execute("INSERT INTO events VALUES (4, 180001)").is_err());
+    }
+
+    // Reopen and verify the renamed TIME_BUCKET CHECK still enforces alignment.
+    let mut db = open_with_one(&p);
+    assert!(db.execute("INSERT INTO events VALUES (5, 240001)").is_err());
+    db.execute("INSERT INTO events VALUES (6, 240000)").unwrap();
+    assert_dbg!(scalar(&mut db, "SELECT COUNT(*) FROM events"), i(3));
+
+    drop(db);
+    cleanup(&p);
+}
+
+#[test]
+fn first_and_last_in_having_and_order_by() {
+    let p = temp_db("first_last_having_order");
+    let mut db = open_with_one(&p);
+    load_ticks(&mut db);
+
+    let got = rows(
+        &mut db,
+        "SELECT TIME_BUCKET('1m', ts, 'ms') AS bucket,
+                FIRST(price, ts) AS open,
+                LAST(price, ts) AS close
+         FROM ticks
+         GROUP BY bucket
+         HAVING LAST(price, ts) > FIRST(price, ts)
+         ORDER BY LAST(price, ts) DESC",
+    );
+    assert_dbg!(
+        got,
+        vec![
+            vec![i(120000), r(20.0), r(21.0)],
+            vec![i(60000), r(10.0), r(11.0)],
+        ]
+    );
+
+    let got = rows(
+        &mut db,
+        "SELECT TIME_BUCKET('1m', ts, 'ms') AS bucket
+         FROM ticks
+         GROUP BY bucket
+         ORDER BY FIRST(price, ts) DESC",
+    );
+    assert_dbg!(got, vec![vec![i(240000)], vec![i(120000)], vec![i(60000)]]);
+
+    drop(db);
+    cleanup(&p);
+}
+
+#[test]
+fn insert_select_check_and_unique_failures_leave_table_unchanged() {
+    let p = temp_db("insert_select_constraints");
+    let mut db = open_with_one(&p);
+    db.execute(
+        "CREATE TABLE src (k INTEGER, v INTEGER);
+         INSERT INTO src VALUES (1, 10), (2, -5);
+         CREATE TABLE dst_check (k INTEGER, v INTEGER CHECK (v > 0));
+         CREATE TABLE dst_uniq (k INTEGER UNIQUE, v INTEGER);
+         INSERT INTO dst_uniq VALUES (1, 100);",
+    )
+    .unwrap();
+
+    // CHECK failure on the second selected row aborts the whole INSERT ... SELECT.
+    assert!(db
+        .execute("INSERT INTO dst_check SELECT k, v FROM src")
+        .is_err());
+    assert_dbg!(scalar(&mut db, "SELECT COUNT(*) FROM dst_check"), i(0));
+
+    // UNIQUE failure against an existing row aborts the whole INSERT ... SELECT.
+    assert!(db
+        .execute("INSERT INTO dst_uniq SELECT k, v FROM src")
+        .is_err());
+    assert_dbg!(scalar(&mut db, "SELECT COUNT(*) FROM dst_uniq"), i(1));
+
+    // Duplicate key within the selected batch itself also aborts atomically.
+    db.execute("CREATE TABLE dup_src (k INTEGER, v INTEGER); INSERT INTO dup_src VALUES (2, 20), (2, 30);")
+        .unwrap();
+    assert!(db
+        .execute("INSERT INTO dst_uniq SELECT k, v FROM dup_src")
+        .is_err());
+    assert_dbg!(scalar(&mut db, "SELECT COUNT(*) FROM dst_uniq"), i(1));
+
     drop(db);
     cleanup(&p);
 }

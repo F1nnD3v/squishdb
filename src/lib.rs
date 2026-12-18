@@ -31,9 +31,9 @@ use crate::lock::{atomic_replace_file, OsFileLock};
 use crate::parallel::ParallelPool;
 use crate::pax::{encode_pax_page, CompressionProfile, DEFAULT_PAGE_ROWS};
 use crate::sql::{
-    eval_bool, eval_bool_fast, eval_expr, execute_statement, extract_column_predicates,
-    page_might_match, parse_expr_str, parse_sql, parse_sql_with_params, ColumnPredicates,
-    EvalSchema, Expr,
+    eval_bool, eval_bool_fast, eval_expr_fast, execute_statement, extract_column_predicates,
+    format_expr, page_might_match, parse_expr_str, parse_sql, parse_sql_with_params,
+    ColumnPredicates, EvalSchema, Expr,
 };
 use crate::storage::{
     read_pax_batch_from_file, read_pax_page_from_file, Catalog, StorageFile, TableEntry,
@@ -270,6 +270,7 @@ pub struct Database {
     active_tx: Option<TxState>,
     next_internal_sp: u64,
     dirty: bool,
+    stmt_now: Option<std::time::SystemTime>,
     // Declared LAST so Rust drops `storage` and `wal` handles BEFORE releasing OS file locks.
     _mvcc_snap_lock: Option<OsFileLock>,
     _lock: Option<OsFileLock>,
@@ -345,6 +346,7 @@ impl Database {
             active_tx: None,
             next_internal_sp: 0,
             dirty: false,
+            stmt_now: None,
             _mvcc_snap_lock: mvcc_snap_lock,
             _lock: Some(lock),
         };
@@ -393,6 +395,7 @@ impl Database {
             active_tx: None,
             next_internal_sp: 0,
             dirty: migrated,
+            stmt_now: None,
             _mvcc_snap_lock: None,
             _lock: Some(lock),
         };
@@ -450,6 +453,7 @@ impl Database {
             active_tx: None,
             next_internal_sp: 0,
             dirty: migrated,
+            stmt_now: None,
             _mvcc_snap_lock: None,
             _lock: Some(lock),
         };
@@ -593,6 +597,7 @@ impl Database {
             active_tx: None,
             next_internal_sp: 0,
             dirty: false,
+            stmt_now: None,
             _mvcc_snap_lock: None,
             _lock: None,
         })
@@ -601,6 +606,17 @@ impl Database {
     fn alloc_internal_savepoint(&mut self, tag: &str) -> String {
         self.next_internal_sp = self.next_internal_sp.wrapping_add(1);
         format!("__squish_internal_{}_{}", tag, self.next_internal_sp)
+    }
+
+    pub(crate) fn stmt_now(&self) -> Option<std::time::SystemTime> {
+        self.stmt_now
+    }
+
+    pub(crate) fn set_stmt_now(
+        &mut self,
+        now: Option<std::time::SystemTime>,
+    ) -> Option<std::time::SystemTime> {
+        std::mem::replace(&mut self.stmt_now, now)
     }
 
     pub(crate) fn take_tx_wal_ops(&mut self) -> Vec<WalOp> {
@@ -1486,6 +1502,7 @@ impl Database {
         };
         for chk in &schema.check_constraints {
             let expr = parse_expr_str(&chk.expr_sql)?;
+            let _ = format_expr(&expr)?;
             let _ = eval_bool(&expr, schema, Some(&dummy_row))?;
         }
         // Validate FOREIGN KEY targets
@@ -4134,7 +4151,7 @@ impl Database {
         };
 
         let eff_alias = alias.unwrap_or(&schema.name);
-        let eval_schema = EvalSchema::from_single(eff_alias, &schema);
+        let eval_schema = EvalSchema::from_single(eff_alias, &schema).with_now(self.stmt_now);
 
         // Step 1: Composite & Range B-Tree / Hash Secondary Index lookup!
         let mut allowed_locs: Option<HashMap<u64, Vec<u32>>> = None;
@@ -4472,12 +4489,13 @@ impl Database {
         let mut changed_pairs = Vec::with_capacity(matched.len());
         let mut old_ids = HashSet::with_capacity(matched.len());
         let mut old_ids_vec = Vec::with_capacity(matched.len());
+        let eval_schema = EvalSchema::from_single(&schema.name, &schema).with_now(self.stmt_now);
         for mut row in matched {
             old_ids.insert(row.rowid);
             old_ids_vec.push(row.rowid);
             let orig = row.clone();
             for &(c_idx, expr) in &assign_indices {
-                let new_val = eval_expr(expr, &schema, Some(&orig))?;
+                let new_val = eval_expr_fast(expr, &eval_schema, &orig)?;
                 let col_def = &schema.columns[c_idx];
                 let coerced = new_val.coerce_for_column(col_def.col_type)?;
                 if (col_def.not_null || col_def.primary_key) && coerced.is_null() {

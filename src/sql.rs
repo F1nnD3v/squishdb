@@ -22,9 +22,9 @@ pub enum AggFunc {
     Avg(Box<Expr>),
     Min(Box<Expr>),
     Max(Box<Expr>),
-    /// `FIRST(value, ts)`: `value` from the row with the smallest non-NULL `ts`.
+    /// `FIRST(value, ts)` returns `value` from the row with the smallest non-NULL `ts`.
     First(Box<Expr>, Box<Expr>),
-    /// `LAST(value, ts)`: `value` from the row with the largest non-NULL `ts`.
+    /// `LAST(value, ts)` returns `value` from the row with the largest non-NULL `ts`.
     Last(Box<Expr>, Box<Expr>),
 }
 
@@ -2699,6 +2699,7 @@ fn cmp_bounds(op: BinOp, lit: &Value, lo: &Value, hi: &Value) -> bool {
 #[derive(Debug, Clone)]
 pub struct EvalSchema {
     cols: Vec<(String, String)>,
+    now: Option<std::time::SystemTime>,
 }
 
 impl EvalSchema {
@@ -2708,7 +2709,7 @@ impl EvalSchema {
             .iter()
             .map(|c| (alias.to_string(), c.name.clone()))
             .collect();
-        EvalSchema { cols }
+        EvalSchema { cols, now: None }
     }
 
     fn from_names(alias: &str, names: &[String]) -> Self {
@@ -2716,7 +2717,12 @@ impl EvalSchema {
             .iter()
             .map(|n| (alias.to_string(), n.clone()))
             .collect();
-        EvalSchema { cols }
+        EvalSchema { cols, now: None }
+    }
+
+    pub fn with_now(mut self, now: Option<std::time::SystemTime>) -> Self {
+        self.now = now;
+        self
     }
 
     fn extend(&mut self, alias: &str, names: &[String]) {
@@ -2727,6 +2733,11 @@ impl EvalSchema {
 
     fn has_alias(&self, alias: &str) -> bool {
         self.cols.iter().any(|(ta, _)| ta.eq_ignore_ascii_case(alias))
+    }
+
+    #[inline]
+    fn has_unqualified_col(&self, name: &str) -> bool {
+        self.cols.iter().any(|(_, cn)| cn.eq_ignore_ascii_case(name))
     }
 
     #[inline]
@@ -2762,10 +2773,13 @@ fn substitute_select_aliases(
     items: &[SelectItem],
     schema: &EvalSchema,
     prefer_alias: bool,
-) -> Expr {
+) -> Result<Expr> {
     match expr {
         Expr::Column { table: None, name } => {
-            if prefer_alias || schema.resolve(None, name).is_err() {
+            if prefer_alias
+                || (!name.eq_ignore_ascii_case("rowid") && !schema.has_unqualified_col(name))
+            {
+                let mut matched: Option<&Expr> = None;
                 for item in items {
                     if let SelectItem::Expr {
                         expr: item_expr,
@@ -2773,109 +2787,147 @@ fn substitute_select_aliases(
                     } = item
                     {
                         if a.eq_ignore_ascii_case(name) {
-                            return item_expr.clone();
+                            if matched.is_some() {
+                                return Err(Error::Sql(format!(
+                                    "Ambiguous column alias '{}'",
+                                    name
+                                )));
+                            }
+                            matched = Some(item_expr);
                         }
                     }
                 }
+                if let Some(item_expr) = matched {
+                    return Ok(item_expr.clone());
+                }
             }
-            expr.clone()
+            Ok(expr.clone())
         }
-        Expr::UnaryNot(e) => Expr::UnaryNot(Box::new(substitute_select_aliases(
+        Expr::UnaryNot(e) => Ok(Expr::UnaryNot(Box::new(substitute_select_aliases(
             e,
             items,
             schema,
             prefer_alias,
-        ))),
-        Expr::UnaryNeg(e) => Expr::UnaryNeg(Box::new(substitute_select_aliases(
+        )?))),
+        Expr::UnaryNeg(e) => Ok(Expr::UnaryNeg(Box::new(substitute_select_aliases(
             e,
             items,
             schema,
             prefer_alias,
-        ))),
-        Expr::IsNull { expr: e, negated } => Expr::IsNull {
-            expr: Box::new(substitute_select_aliases(e, items, schema, prefer_alias)),
+        )?))),
+        Expr::IsNull { expr: e, negated } => Ok(Expr::IsNull {
+            expr: Box::new(substitute_select_aliases(e, items, schema, prefer_alias)?),
             negated: *negated,
-        },
+        }),
         Expr::Between {
             expr: e,
             low,
             high,
             negated,
-        } => Expr::Between {
-            expr: Box::new(substitute_select_aliases(e, items, schema, prefer_alias)),
-            low: Box::new(substitute_select_aliases(low, items, schema, prefer_alias)),
-            high: Box::new(substitute_select_aliases(high, items, schema, prefer_alias)),
+        } => Ok(Expr::Between {
+            expr: Box::new(substitute_select_aliases(e, items, schema, prefer_alias)?),
+            low: Box::new(substitute_select_aliases(low, items, schema, prefer_alias)?),
+            high: Box::new(substitute_select_aliases(
+                high,
+                items,
+                schema,
+                prefer_alias,
+            )?),
             negated: *negated,
-        },
-        Expr::Binary { left, op, right } => Expr::Binary {
-            left: Box::new(substitute_select_aliases(left, items, schema, prefer_alias)),
+        }),
+        Expr::Binary { left, op, right } => Ok(Expr::Binary {
+            left: Box::new(substitute_select_aliases(
+                left,
+                items,
+                schema,
+                prefer_alias,
+            )?),
             op: *op,
-            right: Box::new(substitute_select_aliases(right, items, schema, prefer_alias)),
-        },
+            right: Box::new(substitute_select_aliases(
+                right,
+                items,
+                schema,
+                prefer_alias,
+            )?),
+        }),
         Expr::InList {
             expr: e,
             list,
             negated,
-        } => Expr::InList {
-            expr: Box::new(substitute_select_aliases(e, items, schema, prefer_alias)),
-            list: list
-                .iter()
-                .map(|x| substitute_select_aliases(x, items, schema, prefer_alias))
-                .collect(),
-            negated: *negated,
-        },
-        Expr::Case { whens, else_expr } => Expr::Case {
-            whens: whens
-                .iter()
-                .map(|(c, v)| {
-                    (
-                        substitute_select_aliases(c, items, schema, prefer_alias),
-                        substitute_select_aliases(v, items, schema, prefer_alias),
-                    )
-                })
-                .collect(),
-            else_expr: else_expr
-                .as_deref()
-                .map(|e| Box::new(substitute_select_aliases(e, items, schema, prefer_alias))),
-        },
+        } => {
+            let mut mapped_list = Vec::with_capacity(list.len());
+            for x in list {
+                mapped_list.push(substitute_select_aliases(x, items, schema, prefer_alias)?);
+            }
+            Ok(Expr::InList {
+                expr: Box::new(substitute_select_aliases(e, items, schema, prefer_alias)?),
+                list: mapped_list,
+                negated: *negated,
+            })
+        }
+        Expr::Case { whens, else_expr } => {
+            let mut mapped_whens = Vec::with_capacity(whens.len());
+            for (c, v) in whens {
+                mapped_whens.push((
+                    substitute_select_aliases(c, items, schema, prefer_alias)?,
+                    substitute_select_aliases(v, items, schema, prefer_alias)?,
+                ));
+            }
+            let mapped_else = match else_expr.as_deref() {
+                Some(e) => Some(Box::new(substitute_select_aliases(
+                    e,
+                    items,
+                    schema,
+                    prefer_alias,
+                )?)),
+                None => None,
+            };
+            Ok(Expr::Case {
+                whens: mapped_whens,
+                else_expr: mapped_else,
+            })
+        }
         Expr::Aggregate(agg) => {
             let mapped = match agg {
                 AggFunc::CountStar => AggFunc::CountStar,
                 AggFunc::Count(expr, distinct) => AggFunc::Count(
-                    Box::new(substitute_select_aliases(expr, items, schema, false)),
+                    Box::new(substitute_select_aliases(expr, items, schema, false)?),
                     *distinct,
                 ),
                 AggFunc::Sum(e) => {
-                    AggFunc::Sum(Box::new(substitute_select_aliases(e, items, schema, false)))
+                    AggFunc::Sum(Box::new(substitute_select_aliases(e, items, schema, false)?))
                 }
                 AggFunc::Avg(e) => {
-                    AggFunc::Avg(Box::new(substitute_select_aliases(e, items, schema, false)))
+                    AggFunc::Avg(Box::new(substitute_select_aliases(e, items, schema, false)?))
                 }
                 AggFunc::Min(e) => {
-                    AggFunc::Min(Box::new(substitute_select_aliases(e, items, schema, false)))
+                    AggFunc::Min(Box::new(substitute_select_aliases(e, items, schema, false)?))
                 }
                 AggFunc::Max(e) => {
-                    AggFunc::Max(Box::new(substitute_select_aliases(e, items, schema, false)))
+                    AggFunc::Max(Box::new(substitute_select_aliases(e, items, schema, false)?))
                 }
                 AggFunc::First(v, t) => AggFunc::First(
-                    Box::new(substitute_select_aliases(v, items, schema, false)),
-                    Box::new(substitute_select_aliases(t, items, schema, false)),
+                    Box::new(substitute_select_aliases(v, items, schema, false)?),
+                    Box::new(substitute_select_aliases(t, items, schema, false)?),
                 ),
                 AggFunc::Last(v, t) => AggFunc::Last(
-                    Box::new(substitute_select_aliases(v, items, schema, false)),
-                    Box::new(substitute_select_aliases(t, items, schema, false)),
+                    Box::new(substitute_select_aliases(v, items, schema, false)?),
+                    Box::new(substitute_select_aliases(t, items, schema, false)?),
                 ),
             };
-            Expr::Aggregate(mapped)
+            Ok(Expr::Aggregate(mapped))
         }
-        Expr::Function { func, args } => Expr::Function {
-            func: *func,
-            args: args
-                .iter()
-                .map(|a| substitute_select_aliases(a, items, schema, prefer_alias))
-                .collect(),
-        },
-        other => other.clone(),
+        Expr::Function { func, args } => {
+            let mut mapped_args = Vec::with_capacity(args.len());
+            for a in args {
+                mapped_args.push(substitute_select_aliases(a, items, schema, prefer_alias)?);
+            }
+            Ok(Expr::Function {
+                func: *func,
+                args: mapped_args,
+            })
+        }
+        other => Ok(other.clone()),
     }
 }
 
@@ -2954,6 +3006,11 @@ pub fn eval_bool(expr: &Expr, schema: &TableSchema, row: Option<&Row>) -> Result
 }
 
 #[inline]
+pub fn eval_expr_fast(expr: &Expr, es: &EvalSchema, row: &Row) -> Result<Value> {
+    eval_expr_ctx(expr, es, Some(&row.values), Some(row.rowid), None)
+}
+
+#[inline]
 pub fn eval_bool_fast(expr: &Expr, es: &EvalSchema, row: &Row) -> Result<Option<bool>> {
     value_to_bool(eval_expr_ctx(expr, es, Some(&row.values), Some(row.rowid), None)?)
 }
@@ -3016,7 +3073,7 @@ fn eval_expr_ctx(
             for a in args {
                 vals.push(eval_expr_ctx(a, schema, row, rowid, group_rows)?);
             }
-            eval_scalar_func(*func, &vals)
+            eval_scalar_func(*func, &vals, schema.now)
         }
         Expr::UnaryNeg(inner) => match eval_expr_ctx(inner, schema, row, rowid, group_rows)? {
             Value::Null => Ok(Value::Null),
@@ -3392,7 +3449,11 @@ fn timestamp_unit_nanos(v: &Value) -> Result<i128> {
     }
 }
 
-fn eval_scalar_func(func: ScalarFunc, args: &[Value]) -> Result<Value> {
+fn eval_scalar_func(
+    func: ScalarFunc,
+    args: &[Value],
+    now: Option<std::time::SystemTime>,
+) -> Result<Value> {
     match func {
         ScalarFunc::TimeBucket => {
             let unit_nanos = match args.get(2) {
@@ -3448,7 +3509,8 @@ fn eval_scalar_func(func: ScalarFunc, args: &[Value]) -> Result<Value> {
                 Some(u) => timestamp_unit_nanos(u)?,
                 None => 1_000_000_000,
             };
-            let since = std::time::SystemTime::now()
+            let ts = now.unwrap_or_else(std::time::SystemTime::now);
+            let since = ts
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_err(|_| Error::Sql("System clock is before 1970-01-01".into()))?;
             let v = i64::try_from(since.as_nanos() as i128 / unit_nanos)
@@ -4841,9 +4903,9 @@ fn execute_select_with_ctes(
             {
                 let col = alias.clone().unwrap_or_else(|| "COUNT(*)".into());
                 // Validate ORDER BY expressions upfront so `SELECT COUNT(*) FROM t ORDER BY bogus` errors.
-                let es = EvalSchema::from_single(base_alias, base_schema);
+                let es = EvalSchema::from_single(base_alias, base_schema).with_now(db.stmt_now());
                 for (oexpr, _) in &sel_eff.order_by {
-                    let sub = substitute_select_aliases(oexpr, &sel_eff.items, &es, true);
+                    let sub = substitute_select_aliases(oexpr, &sel_eff.items, &es, true)?;
                     validate_where_columns(&sub, &es)?;
                 }
                 let count = db.count_rows(&base_schema.name)?;
@@ -5137,7 +5199,8 @@ fn execute_select_with_ctes(
             } else {
                 let mut vrows = cached_virtual[ri].take().unwrap_or_default();
                 if let Some(ref pf) = pushed {
-                    let es = EvalSchema::from_names(&all_metas[ri].alias, &all_metas[ri].col_names);
+                    let es = EvalSchema::from_names(&all_metas[ri].alias, &all_metas[ri].col_names)
+                        .with_now(db.stmt_now());
                     let mut filt = Vec::with_capacity(vrows.len());
                     for r in vrows {
                         if value_to_bool(eval_expr_ctx(pf, &es, Some(&r), None, None)?)?
@@ -5206,7 +5269,8 @@ fn execute_select_with_ctes(
         // Execute left-deep joins in optimal cost order with multi-column smaller-side hash joins
         let first_ri = join_order[0];
         eval_schema =
-            EvalSchema::from_names(&all_metas[first_ri].alias, &all_metas[first_ri].col_names);
+            EvalSchema::from_names(&all_metas[first_ri].alias, &all_metas[first_ri].col_names)
+                .with_now(db.stmt_now());
         rows = std::mem::take(&mut rel_rows[first_ri])
             .into_iter()
             .map(|v| (None, v))
@@ -5412,7 +5476,7 @@ fn execute_select_with_ctes(
                 let alias = sel_eff.from.alias.as_deref().unwrap_or("_sub");
                 plan_notes.push(format!("SUBQUERY '{}' ({} rows)", alias, srows.len()));
                 (
-                    EvalSchema::from_names(alias, &scols),
+                    EvalSchema::from_names(alias, &scols).with_now(db.stmt_now()),
                     srows.into_iter().map(|v| (None, v)).collect(),
                 )
             }
@@ -5422,13 +5486,13 @@ fn execute_select_with_ctes(
                     let alias = sel_eff.from.alias.as_deref().unwrap_or(name);
                     plan_notes.push(format!("SCAN CTE '{}' ({} rows)", name, crows.len()));
                     (
-                        EvalSchema::from_names(alias, ccols),
+                        EvalSchema::from_names(alias, ccols).with_now(db.stmt_now()),
                         crows.iter().cloned().map(|v| (None, v)).collect(),
                     )
                 } else {
                     let base_schema = physical_base.as_ref().unwrap();
                     let alias = sel_eff.from.alias.as_deref().unwrap_or(&base_schema.name);
-                    let es = EvalSchema::from_single(alias, base_schema);
+                    let es = EvalSchema::from_single(alias, base_schema).with_now(db.stmt_now());
                     let scanned = if sel_eff.joins.is_empty() {
                         let mut needed = vec![false; base_schema.columns.len()];
                         let mut all_cols = false;
@@ -5517,6 +5581,11 @@ fn execute_select_with_ctes(
                                     collect_col_refs(expr, out);
                                     for it in list {
                                         collect_col_refs(it, out);
+                                    }
+                                }
+                                Expr::Function { args, .. } => {
+                                    for a in args {
+                                        collect_col_refs(a, out);
                                     }
                                 }
                                 Expr::Case { whens, else_expr } => {
@@ -5840,7 +5909,12 @@ fn execute_select_with_ctes(
     if !sel_eff.group_by.is_empty() {
         let items = sel_eff.items.clone();
         for g in &mut sel_eff.group_by {
-            *g = substitute_select_aliases(g, &items, &eval_schema, false);
+            *g = substitute_select_aliases(g, &items, &eval_schema, false)?;
+            if expr_contains_aggregate(g) {
+                return Err(Error::Sql(
+                    "Aggregate functions are not allowed in GROUP BY".into(),
+                ));
+            }
         }
     }
 
@@ -5908,7 +5982,8 @@ fn execute_select_with_ctes(
         let having_resolved = sel_eff
             .having
             .as_ref()
-            .map(|h| substitute_select_aliases(h, &sel_eff.items, &eval_schema, true));
+            .map(|h| substitute_select_aliases(h, &sel_eff.items, &eval_schema, true))
+            .transpose()?;
         // Validate SELECT, GROUP BY, HAVING, and ORDER BY column references even when 0 rows match.
         for item in &sel_eff.items {
             if let SelectItem::Expr { expr, .. } = item {
@@ -5925,7 +6000,7 @@ fn execute_select_with_ctes(
             .order_by
             .iter()
             .map(|(o, _)| substitute_select_aliases(o, &sel_eff.items, &eval_schema, true))
-            .collect();
+            .collect::<Result<Vec<_>>>()?;
         for oexpr in &order_resolved {
             validate_where_columns(oexpr, &eval_schema)?;
         }
@@ -6018,7 +6093,7 @@ fn execute_select_with_ctes(
             .order_by
             .iter()
             .map(|(o, _)| substitute_select_aliases(o, &sel_eff.items, &eval_schema, false))
-            .collect();
+            .collect::<Result<Vec<_>>>()?;
         for (raw_oexpr, sub_oexpr) in sel_eff.order_by.iter().zip(&order_resolved) {
             if let Expr::Column { table: None, name } = &raw_oexpr.0 {
                 let matches: Vec<usize> = out_cols
@@ -6136,6 +6211,13 @@ fn execute_select_with_ctes(
 }
 
 pub fn execute_statement(db: &mut Database, stmt: Statement) -> Result<QueryResult> {
+    let prev_now = db.set_stmt_now(Some(std::time::SystemTime::now()));
+    let res = execute_statement_inner(db, stmt);
+    db.set_stmt_now(prev_now);
+    res
+}
+
+fn execute_statement_inner(db: &mut Database, stmt: Statement) -> Result<QueryResult> {
     match stmt {
         Statement::CreateTable {
             if_not_exists,
@@ -6265,7 +6347,7 @@ pub fn execute_statement(db: &mut Database, stmt: Statement) -> Result<QueryResu
             };
 
             let empty_ctes = VirtualTables::new();
-            let eval_schema = EvalSchema::from_single(&schema.name, &schema);
+            let eval_schema = EvalSchema::from_single(&schema.name, &schema).with_now(db.stmt_now());
             let mut batch = Vec::with_capacity(rows.len());
             for expr_row in rows {
                 if expr_row.len() != col_indices.len() {

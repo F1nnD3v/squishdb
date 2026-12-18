@@ -321,7 +321,7 @@ DELETE FROM ticks WHERE ts < NOW('ms') - 30 * 86400000;
 | `FIRST(value, ts)` | `value` from the row with the smallest non-`NULL` `ts`. On a tie, the first row in scan order wins. |
 | `LAST(value, ts)` | `value` from the row with the largest non-`NULL` `ts`. On a tie, the last row in scan order wins. |
 
-Scan order is insertion order until `VACUUM` re-sorts the table by its `CLUSTER BY` keys.
+Scan order is insertion order while rows remain in the hot buffer. Page flushes during `bulk_insert` and `CHECKPOINT` sort each flushed batch by the table's `CLUSTER BY` keys, and `VACUUM` re-sorts the entire table by those keys.
 
 Units are `'s'`, `'ms'`, `'us'`, and `'ns'`. Duration strings take a whole number and a unit: `ns`, `us`, `ms`, `s`, `m`, `h`, `d`, or `w`, and the long forms `seconds`, `minutes`, `hours`, `days`, and `weeks`. `'5m'`, `'15 minutes'`, and `'1 hour'` all work. Months and years return an error because their length varies.
 
