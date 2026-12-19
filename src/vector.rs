@@ -2342,27 +2342,37 @@ impl IntGroupMap {
 #[derive(Debug, Clone)]
 pub enum VecFilter {
     EqStr(usize, String),
+    GeStr(usize, String),
+    LeStr(usize, String),
     EqInt(usize, i64),
     GtInt(usize, i64),
     GeInt(usize, i64),
     LtInt(usize, i64),
     LeInt(usize, i64),
     GtReal(usize, f64),
+    GeReal(usize, f64),
     LtReal(usize, f64),
+    LeReal(usize, f64),
     And(Box<VecFilter>, Box<VecFilter>),
 }
 
+/// Resolve dictionary comparisons once per batch before filtering rows.
 enum BoundFilter<'a> {
     AlwaysFalse,
     EqDictCode(usize, u32),
+    DictCodeMask(usize, Vec<bool>),
     EqStrRaw(usize, &'a str),
+    GeStrRaw(usize, &'a str),
+    LeStrRaw(usize, &'a str),
     EqInt(usize, i64),
     GtInt(usize, i64),
     GeInt(usize, i64),
     LtInt(usize, i64),
     LeInt(usize, i64),
     GtReal(usize, f64),
+    GeReal(usize, f64),
     LtReal(usize, f64),
+    LeReal(usize, f64),
     And(Box<BoundFilter<'a>>, Box<BoundFilter<'a>>),
 }
 
@@ -2376,21 +2386,66 @@ impl VecFilter {
                 },
                 _ => BoundFilter::EqStrRaw(*ci, target.as_str()),
             },
+            VecFilter::GeStr(ci, target) => match &batch.columns[*ci] {
+                Some(ColumnVector::DictText { dict, .. }) => {
+                    let mask: Vec<bool> = (0..dict.len())
+                        .map(|i| dict.as_str_at(i) >= target.as_str())
+                        .collect();
+                    if mask.iter().any(|&m| m) {
+                        BoundFilter::DictCodeMask(*ci, mask)
+                    } else {
+                        BoundFilter::AlwaysFalse
+                    }
+                }
+                _ => BoundFilter::GeStrRaw(*ci, target.as_str()),
+            },
+            VecFilter::LeStr(ci, target) => match &batch.columns[*ci] {
+                Some(ColumnVector::DictText { dict, .. }) => {
+                    let mask: Vec<bool> = (0..dict.len())
+                        .map(|i| dict.as_str_at(i) <= target.as_str())
+                        .collect();
+                    if mask.iter().any(|&m| m) {
+                        BoundFilter::DictCodeMask(*ci, mask)
+                    } else {
+                        BoundFilter::AlwaysFalse
+                    }
+                }
+                _ => BoundFilter::LeStrRaw(*ci, target.as_str()),
+            },
             VecFilter::EqInt(ci, v) => BoundFilter::EqInt(*ci, *v),
             VecFilter::GtInt(ci, v) => BoundFilter::GtInt(*ci, *v),
             VecFilter::GeInt(ci, v) => BoundFilter::GeInt(*ci, *v),
             VecFilter::LtInt(ci, v) => BoundFilter::LtInt(*ci, *v),
             VecFilter::LeInt(ci, v) => BoundFilter::LeInt(*ci, *v),
             VecFilter::GtReal(ci, v) => BoundFilter::GtReal(*ci, *v),
+            VecFilter::GeReal(ci, v) => BoundFilter::GeReal(*ci, *v),
             VecFilter::LtReal(ci, v) => BoundFilter::LtReal(*ci, *v),
+            VecFilter::LeReal(ci, v) => BoundFilter::LeReal(*ci, *v),
             VecFilter::And(a, b) => {
                 let ba = a.bind(batch);
                 let bb = b.bind(batch);
-                if matches!(ba, BoundFilter::AlwaysFalse) || matches!(bb, BoundFilter::AlwaysFalse)
-                {
-                    BoundFilter::AlwaysFalse
-                } else {
-                    BoundFilter::And(Box::new(ba), Box::new(bb))
+                match (ba, bb) {
+                    (BoundFilter::AlwaysFalse, _) | (_, BoundFilter::AlwaysFalse) => {
+                        BoundFilter::AlwaysFalse
+                    }
+                    (
+                        BoundFilter::DictCodeMask(ci1, mut m1),
+                        BoundFilter::DictCodeMask(ci2, m2),
+                    ) if ci1 == ci2 && m1.len() == m2.len() => {
+                        let mut any = false;
+                        for (a, b) in m1.iter_mut().zip(m2.iter()) {
+                            *a = *a && *b;
+                            if *a {
+                                any = true;
+                            }
+                        }
+                        if any {
+                            BoundFilter::DictCodeMask(ci1, m1)
+                        } else {
+                            BoundFilter::AlwaysFalse
+                        }
+                    }
+                    (ba, bb) => BoundFilter::And(Box::new(ba), Box::new(bb)),
                 }
             }
         }
@@ -2415,9 +2470,34 @@ impl<'a> BoundFilter<'a> {
                 }) => bm[row] && codes[row] == *target_code,
                 _ => false,
             },
+            BoundFilter::DictCodeMask(ci, mask) => match &batch.columns[*ci] {
+                Some(ColumnVector::DictText {
+                    codes,
+                    valid: None,
+                    ..
+                }) => mask.get(codes[row] as usize).copied().unwrap_or(false),
+                Some(ColumnVector::DictText {
+                    codes,
+                    valid: Some(bm),
+                    ..
+                }) => bm[row] && mask.get(codes[row] as usize).copied().unwrap_or(false),
+                _ => false,
+            },
             BoundFilter::EqStrRaw(ci, target) => match &batch.columns[*ci] {
                 Some(ColumnVector::Text { data, valid }) => {
                     valid.as_ref().map(|v| v[row]).unwrap_or(true) && data.as_str_at(row) == *target
+                }
+                _ => false,
+            },
+            BoundFilter::GeStrRaw(ci, target) => match &batch.columns[*ci] {
+                Some(ColumnVector::Text { data, valid }) => {
+                    valid.as_ref().map(|v| v[row]).unwrap_or(true) && data.as_str_at(row) >= *target
+                }
+                _ => false,
+            },
+            BoundFilter::LeStrRaw(ci, target) => match &batch.columns[*ci] {
+                Some(ColumnVector::Text { data, valid }) => {
+                    valid.as_ref().map(|v| v[row]).unwrap_or(true) && data.as_str_at(row) <= *target
                 }
                 _ => false,
             },
@@ -2471,6 +2551,16 @@ impl<'a> BoundFilter<'a> {
                 }) => bm[row] && Value::Real(data[row]).sql_cmp(&Value::Real(*target)).is_gt(),
                 _ => false,
             },
+            BoundFilter::GeReal(ci, target) => match &batch.columns[*ci] {
+                Some(ColumnVector::Float64 { data, valid: None }) => {
+                    !Value::Real(data[row]).sql_cmp(&Value::Real(*target)).is_lt()
+                }
+                Some(ColumnVector::Float64 {
+                    data,
+                    valid: Some(bm),
+                }) => bm[row] && !Value::Real(data[row]).sql_cmp(&Value::Real(*target)).is_lt(),
+                _ => false,
+            },
             BoundFilter::LtReal(ci, target) => match &batch.columns[*ci] {
                 Some(ColumnVector::Float64 { data, valid: None }) => {
                     Value::Real(data[row]).sql_cmp(&Value::Real(*target)).is_lt()
@@ -2479,6 +2569,16 @@ impl<'a> BoundFilter<'a> {
                     data,
                     valid: Some(bm),
                 }) => bm[row] && Value::Real(data[row]).sql_cmp(&Value::Real(*target)).is_lt(),
+                _ => false,
+            },
+            BoundFilter::LeReal(ci, target) => match &batch.columns[*ci] {
+                Some(ColumnVector::Float64 { data, valid: None }) => {
+                    !Value::Real(data[row]).sql_cmp(&Value::Real(*target)).is_gt()
+                }
+                Some(ColumnVector::Float64 {
+                    data,
+                    valid: Some(bm),
+                }) => bm[row] && !Value::Real(data[row]).sql_cmp(&Value::Real(*target)).is_gt(),
                 _ => false,
             },
             BoundFilter::And(a, b) => a.eval_row(batch, row) && b.eval_row(batch, row),

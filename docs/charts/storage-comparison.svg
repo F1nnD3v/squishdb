@@ -46,8 +46,8 @@
   <text class="val" x="410.1" y="91">7.82 MB</text>
   <rect class="bar-parquet" x="195" y="96" width="40.1" height="11" rx="2" />
   <text class="val" x="241.6" y="105">1.50 MB</text>
-  <rect class="bar-squish" x="195" y="110" width="10.7" height="11" rx="2" />
-  <text class="val-sq" x="212.2" y="119">0.40 MB (19.4x smaller)</text>
+  <rect class="bar-squish" x="195" y="110" width="13.0" height="11" rx="2" />
+  <text class="val-sq" x="214.5" y="119">0.49 MB (16.0x smaller)</text>
 
   <!-- Row 2: JSON telemetry logs (80k rows) -->
   <text class="label" x="24" y="157">JSON telemetry logs</text>
@@ -56,24 +56,24 @@
   <text class="val" x="596.5" y="151">14.81 MB</text>
   <rect class="bar-parquet" x="195" y="156" width="39.2" height="11" rx="2" />
   <text class="val" x="240.7" y="165">1.47 MB</text>
-  <rect class="bar-squish" x="195" y="170" width="28.0" height="11" rx="2" />
-  <text class="val-sq" x="229.5" y="179">1.05 MB (14.1x smaller)</text>
+  <rect class="bar-squish" x="195" y="170" width="27.7" height="11" rx="2" />
+  <text class="val-sq" x="229.2" y="179">1.04 MB (14.3x smaller)</text>
 
   <!-- Row 3: Analytical dataset (100k rows) -->
   <text class="label" x="24" y="216">Analytical table</text>
   <text class="sub" x="24" y="231">100k rows</text>
   <rect class="bar-sqlite" x="195" y="204" width="245.6" height="12" rx="2" />
   <text class="val" x="447.1" y="214">9.21 MB</text>
-  <rect class="bar-squish" x="195" y="220" width="34.4" height="12" rx="2" />
-  <text class="val-sq" x="235.9" y="230">1.29 MB (7.1x smaller)</text>
+  <rect class="bar-squish" x="195" y="220" width="30.8" height="12" rx="2" />
+  <text class="val-sq" x="232.3" y="230">1.16 MB (8.0x smaller)</text>
 
   <!-- Row 4: UUID B-tree indexed table (40k rows) -->
   <text class="label" x="24" y="268">UUID indexed table</text>
   <text class="sub" x="24" y="283">40k rows + B-tree</text>
   <rect class="bar-sqlite" x="195" y="256" width="123.9" height="12" rx="2" />
   <text class="val" x="325.4" y="266">4.64 MB</text>
-  <rect class="bar-squish" x="195" y="272" width="65.3" height="12" rx="2" />
-  <text class="val-sq" x="266.8" y="282">2.45 MB (1.9x smaller)</text>
+  <rect class="bar-squish" x="195" y="272" width="64.3" height="12" rx="2" />
+  <text class="val-sq" x="265.8" y="282">2.41 MB (1.9x smaller)</text>
 
   <!-- Row 5: Random 4 KB blobs (entropy limit) -->
   <text class="label" x="24" y="325">Random 4 KB blobs</text>

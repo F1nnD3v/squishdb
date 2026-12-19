@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use squishdb::storage::{read_pax_batch_from_file, StorageFile};
 use squishdb::types::Value;
 use squishdb::vector::ColumnVector;
-use squishdb::{Database, QueryResult};
+use squishdb::{Database, DbOptions, QueryResult};
 
 fn temp_db(name: &str) -> PathBuf {
     let mut p = std::env::temp_dir();
@@ -425,6 +425,11 @@ fn test_cast_in_clauses_check_reopen_rename_and_drop_column() {
         assert_val_eq(&rows[2][1], &Value::Integer(1), "cnt 5");
         assert_val_eq(&rows[2][2], &Value::Text("4.0".into()), "sum 5");
 
+        let err = db
+            .execute("SELECT raw_qty AS q, price AS q FROM items GROUP BY CAST(q AS INTEGER)")
+            .unwrap_err();
+        assert!(err.to_string().contains("Ambiguous column alias 'q'"), "{err}");
+
         // DROP COLUMN referenced in CHECK(CAST(...)) must be rejected
         let drop_err = db.execute("ALTER TABLE items DROP COLUMN raw_qty");
         assert!(
@@ -528,7 +533,13 @@ fn compare_row_sets(vec_rows: &[Vec<Value>], ref_rows: &[Vec<Value>], label: &st
 fn test_high_cardinality_text_groupby_dict_and_raw_matches_fallback() {
     let path = temp_db("high_card_text_groupby");
     {
-        let mut db = Database::open(&path).unwrap();
+        // The text encodings depend on the fraction of distinct keys per page.
+        let opts = DbOptions {
+            page_rows: 4096,
+            parallel_workers: 2,
+            ..Default::default()
+        };
+        let mut db = Database::open_with_options(&path, opts).unwrap();
         db.execute(
             "CREATE TABLE flights (
                 id INTEGER PRIMARY KEY,

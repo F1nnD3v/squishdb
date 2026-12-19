@@ -353,7 +353,7 @@ pub fn encode_i64_stream(vals: &[i64], out: &mut Vec<u8>) -> IntCodec {
 
     // 6. Dictionary + Bitpack (skip if already compressed below 2 bits/val)
     if vals.len() >= 8 && best_len > vals.len() / 4 + 8 {
-        let max_dict = (vals.len() / 2).min(4096);
+        let max_dict = (vals.len() / 2).min(8192);
         let mut map: HashMap<i64, u64> = HashMap::new();
         let mut dict: Vec<i64> = Vec::new();
         let mut indices: Vec<u64> = Vec::with_capacity(vals.len());
@@ -716,7 +716,7 @@ fn encode_bytes_stream<'a>(vals: &[&'a [u8]], out: &mut Vec<u8>) {
     // Record raw insertion IDs in a single pass so we never hash every string twice.
     let total_payload_bytes: usize = vals.iter().map(|v| v.len()).sum();
     if vals.len() >= 4 {
-        let max_dict = (vals.len() * 3 / 4).min(4096);
+        let max_dict = (vals.len() * 3 / 4).min(8192);
         let mut uniq_map: HashMap<&'a [u8], u32> = HashMap::new();
         let mut uniq_vals: Vec<&'a [u8]> = Vec::new();
         let mut raw_ids: Vec<u32> = Vec::with_capacity(vals.len());

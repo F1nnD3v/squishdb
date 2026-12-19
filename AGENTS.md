@@ -22,6 +22,7 @@ Every merge request or pull request must update the README benchmark charts befo
 - Finish every caller, test, binding, and doc your change affects.
 - Every non-trivial feature or bug fix needs focused tests covering edge cases and crash or concurrency behavior where relevant.
 - Never cut validation at trust boundaries, checksums, crash safety, or error handling.
+- Set `DbOptions.page_rows` explicitly in tests that require a specific page count or text encoding.
 - If a shortcut has a known limit, document it in one comment: `shortcut: <limit>, <when to upgrade>`.
 
 ## Writing rules (unslop)

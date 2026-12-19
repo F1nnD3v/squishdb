@@ -22,6 +22,36 @@ pub enum AggFunc {
     Avg(Box<Expr>),
     Min(Box<Expr>),
     Max(Box<Expr>),
+    /// `FIRST(value, ts)` returns `value` from the row with the smallest non-NULL `ts`.
+    First(Box<Expr>, Box<Expr>),
+    /// `LAST(value, ts)` returns `value` from the row with the largest non-NULL `ts`.
+    Last(Box<Expr>, Box<Expr>),
+}
+
+/// Built-in scalar functions. Names resolve at parse time so typos fail before execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScalarFunc {
+    /// `TIME_BUCKET(width, ts [, unit])` floors an integer timestamp to the start of its bucket.
+    TimeBucket,
+    /// `NOW([unit])` returns the current Unix time as an integer.
+    Now,
+}
+
+impl ScalarFunc {
+    fn from_name(upper: &str) -> Option<Self> {
+        match upper {
+            "TIME_BUCKET" => Some(ScalarFunc::TimeBucket),
+            "NOW" => Some(ScalarFunc::Now),
+            _ => None,
+        }
+    }
+
+    pub fn name(&self) -> &'static str {
+        match self {
+            ScalarFunc::TimeBucket => "TIME_BUCKET",
+            ScalarFunc::Now => "NOW",
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -85,6 +115,10 @@ pub enum Expr {
     Window {
         func: WindowFunc,
         over: WindowSpec,
+    },
+    Function {
+        func: ScalarFunc,
+        args: Vec<Expr>,
     },
 }
 
@@ -211,6 +245,12 @@ pub enum Statement {
         table: String,
         columns: Option<Vec<String>>,
         rows: Vec<Vec<Expr>>,
+    },
+    /// `INSERT INTO t [(cols)] SELECT ...`, used to materialize downsampled rollups.
+    InsertSelect {
+        table: String,
+        columns: Option<Vec<String>>,
+        query: Box<SelectStmt>,
     },
     Select(SelectStmt),
     Explain(SelectStmt),
@@ -527,12 +567,25 @@ const CLAUSE_KEYWORDS: &[&str] = &[
     "WITH",
 ];
 
+/// Deepest nesting of expressions and subqueries the parser accepts.
+///
+/// The parser uses recursive descent, so every nested parenthesis, NOT, unary
+/// minus, CASE, or subquery adds stack frames. Without a limit, about 800
+/// levels overflow a 2 MiB thread stack in a release build (under 100 in a
+/// debug build), and a stack overflow aborts the whole process because Rust
+/// cannot catch it. Queries (`SELECT` and `WITH`) count as 2 levels each
+/// because executing nested queries recurses through `execute_select_with_ctes`,
+/// whose debug stack frames are larger than expression frames. Past this limit
+/// the statement fails with a normal SQL error instead.
+pub const MAX_EXPR_DEPTH: usize = 64;
+
 struct Parser<'a> {
     tokens: Vec<Token>,
     pos: usize,
     params: &'a [Value],
     next_param: usize,
     used_params: Vec<bool>,
+    depth: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -544,7 +597,27 @@ impl<'a> Parser<'a> {
             params,
             next_param: 0,
             used_params: vec![false; n],
+            depth: 0,
         }
+    }
+
+    /// Runs `f` with `cost` added to the nesting depth. Returns an error past MAX_EXPR_DEPTH.
+    fn nested_by<T>(&mut self, cost: usize, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        if self.depth + cost > MAX_EXPR_DEPTH {
+            return Err(Error::Sql(format!(
+                "Expression or subquery nested too deeply (limit is {} levels)",
+                MAX_EXPR_DEPTH
+            )));
+        }
+        self.depth += cost;
+        let out = f(self);
+        self.depth -= cost;
+        out
+    }
+
+    /// Runs `f` one nesting level deeper. Returns an error past MAX_EXPR_DEPTH.
+    fn nested<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        self.nested_by(1, f)
     }
 
     fn bind_next_param(&mut self) -> Result<Value> {
@@ -1121,6 +1194,14 @@ impl<'a> Parser<'a> {
             } else {
                 None
             };
+            if self.is_kw("SELECT") || self.is_kw("WITH") {
+                let query = self.parse_query()?;
+                return Ok(Statement::InsertSelect {
+                    table,
+                    columns,
+                    query: Box::new(query),
+                });
+            }
             self.expect_kw("VALUES")?;
             let mut rows = Vec::new();
             loop {
@@ -1309,6 +1390,10 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_query(&mut self) -> Result<SelectStmt> {
+        self.nested_by(2, |p| p.parse_query_inner())
+    }
+
+    fn parse_query_inner(&mut self) -> Result<SelectStmt> {
         let mut ctes = Vec::new();
         if self.eat_kw("WITH") {
             loop {
@@ -1572,7 +1657,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_expr(&mut self) -> Result<Expr> {
-        self.parse_or()
+        self.nested(|p| p.parse_or())
     }
 
     fn parse_or(&mut self) -> Result<Expr> {
@@ -1603,7 +1688,8 @@ impl<'a> Parser<'a> {
 
     fn parse_not(&mut self) -> Result<Expr> {
         if self.eat_kw("NOT") {
-            return Ok(Expr::UnaryNot(Box::new(self.parse_not()?)));
+            let inner = self.nested(|p| p.parse_not())?;
+            return Ok(Expr::UnaryNot(Box::new(inner)));
         }
         self.parse_comparison()
     }
@@ -1763,7 +1849,8 @@ impl<'a> Parser<'a> {
                     }
                     _ => {}
                 }
-                Ok(Expr::UnaryNeg(Box::new(self.parse_primary()?)))
+                let inner = self.nested(|p| p.parse_primary())?;
+                Ok(Expr::UnaryNeg(Box::new(inner)))
             }
             Token::LParen => {
                 let e = self.parse_expr()?;
@@ -1835,6 +1922,48 @@ impl<'a> Parser<'a> {
                             WindowFunc::Rank
                         };
                         return Ok(Expr::Window { func, over });
+                    }
+                    if matches!(upper.as_str(), "FIRST" | "LAST") {
+                        self.next(); // (
+                        let value = self.parse_expr()?;
+                        self.expect_tok(Token::Comma)?;
+                        let ts = self.parse_expr()?;
+                        self.expect_tok(Token::RParen)?;
+                        let agg = if upper == "FIRST" {
+                            AggFunc::First(Box::new(value), Box::new(ts))
+                        } else {
+                            AggFunc::Last(Box::new(value), Box::new(ts))
+                        };
+                        return Ok(Expr::Aggregate(agg));
+                    }
+                    if let Some(func) = ScalarFunc::from_name(&upper) {
+                        self.next(); // (
+                        let mut args = Vec::new();
+                        if !matches!(self.peek(), Token::RParen) {
+                            loop {
+                                args.push(self.parse_expr()?);
+                                if matches!(self.peek(), Token::Comma) {
+                                    self.next();
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
+                        self.expect_tok(Token::RParen)?;
+                        let (min, max) = match func {
+                            ScalarFunc::TimeBucket => (2, 3),
+                            ScalarFunc::Now => (0, 1),
+                        };
+                        if args.len() < min || args.len() > max {
+                            return Err(Error::Sql(format!(
+                                "{}() takes {} to {} arguments, got {}",
+                                func.name(),
+                                min,
+                                max,
+                                args.len()
+                            )));
+                        }
+                        return Ok(Expr::Function { func, args });
                     }
                     if matches!(upper.as_str(), "COUNT" | "SUM" | "AVG" | "MIN" | "MAX") {
                         self.next(); // (
@@ -2051,6 +2180,18 @@ pub fn format_expr(expr: &Expr) -> Result<String> {
         Expr::Window { .. } => Err(Error::Sql(
             "Window functions are not allowed in CHECK constraints".into(),
         )),
+        Expr::Function { func, args } => {
+            if *func == ScalarFunc::Now {
+                return Err(Error::Sql(
+                    "NOW() is not allowed in CHECK constraints".into(),
+                ));
+            }
+            let mut parts = Vec::with_capacity(args.len());
+            for a in args {
+                parts.push(format_expr(a)?);
+            }
+            Ok(format!("{}({})", func.name(), parts.join(", ")))
+        }
     }
 }
 
@@ -2084,6 +2225,11 @@ pub fn rename_column_in_expr(expr: &mut Expr, table_name: &str, old_name: &str, 
             rename_column_in_expr(expr, table_name, old_name, new_name);
             rename_column_in_expr(low, table_name, old_name, new_name);
             rename_column_in_expr(high, table_name, old_name, new_name);
+        }
+        Expr::Function { args, .. } => {
+            for a in args {
+                rename_column_in_expr(a, table_name, old_name, new_name);
+            }
         }
         Expr::InList { expr, list, .. } => {
             rename_column_in_expr(expr, table_name, old_name, new_name);
@@ -2414,7 +2560,17 @@ pub fn collect_expr_columns(expr: &Expr, schema: &TableSchema, mask: &mut [bool]
             | AggFunc::Avg(e)
             | AggFunc::Min(e)
             | AggFunc::Max(e) => collect_expr_columns(e, schema, mask),
+            AggFunc::First(v, t) | AggFunc::Last(v, t) => {
+                collect_expr_columns(v, schema, mask)?;
+                collect_expr_columns(t, schema, mask)
+            }
         },
+        Expr::Function { args, .. } => {
+            for a in args {
+                collect_expr_columns(a, schema, mask)?;
+            }
+            Ok(())
+        }
         Expr::Window { func, over } => {
             match func {
                 WindowFunc::Sum(e) | WindowFunc::Avg(e) => collect_expr_columns(e, schema, mask)?,
@@ -2612,6 +2768,7 @@ fn cmp_bounds(op: BinOp, lit: &Value, lo: &Value, hi: &Value) -> bool {
 #[derive(Debug, Clone)]
 pub struct EvalSchema {
     cols: Vec<(String, String)>,
+    now: Option<std::time::SystemTime>,
 }
 
 impl EvalSchema {
@@ -2621,7 +2778,7 @@ impl EvalSchema {
             .iter()
             .map(|c| (alias.to_string(), c.name.clone()))
             .collect();
-        EvalSchema { cols }
+        EvalSchema { cols, now: None }
     }
 
     fn from_names(alias: &str, names: &[String]) -> Self {
@@ -2629,7 +2786,12 @@ impl EvalSchema {
             .iter()
             .map(|n| (alias.to_string(), n.clone()))
             .collect();
-        EvalSchema { cols }
+        EvalSchema { cols, now: None }
+    }
+
+    pub fn with_now(mut self, now: Option<std::time::SystemTime>) -> Self {
+        self.now = now;
+        self
     }
 
     fn extend(&mut self, alias: &str, names: &[String]) {
@@ -2640,6 +2802,11 @@ impl EvalSchema {
 
     fn has_alias(&self, alias: &str) -> bool {
         self.cols.iter().any(|(ta, _)| ta.eq_ignore_ascii_case(alias))
+    }
+
+    #[inline]
+    fn has_unqualified_col(&self, name: &str) -> bool {
+        self.cols.iter().any(|(_, cn)| cn.eq_ignore_ascii_case(name))
     }
 
     #[inline]
@@ -2675,10 +2842,13 @@ fn substitute_select_aliases(
     items: &[SelectItem],
     schema: &EvalSchema,
     prefer_alias: bool,
-) -> Expr {
+) -> Result<Expr> {
     match expr {
         Expr::Column { table: None, name } => {
-            if prefer_alias || schema.resolve(None, name).is_err() {
+            if prefer_alias
+                || (!name.eq_ignore_ascii_case("rowid") && !schema.has_unqualified_col(name))
+            {
+                let mut matched: Option<&Expr> = None;
                 for item in items {
                     if let SelectItem::Expr {
                         expr: item_expr,
@@ -2686,101 +2856,154 @@ fn substitute_select_aliases(
                     } = item
                     {
                         if a.eq_ignore_ascii_case(name) {
-                            return item_expr.clone();
+                            if matched.is_some() {
+                                return Err(Error::Sql(format!(
+                                    "Ambiguous column alias '{}'",
+                                    name
+                                )));
+                            }
+                            matched = Some(item_expr);
                         }
                     }
                 }
+                if let Some(item_expr) = matched {
+                    return Ok(item_expr.clone());
+                }
             }
-            expr.clone()
+            Ok(expr.clone())
         }
-        Expr::UnaryNot(e) => Expr::UnaryNot(Box::new(substitute_select_aliases(
+        Expr::UnaryNot(e) => Ok(Expr::UnaryNot(Box::new(substitute_select_aliases(
             e,
             items,
             schema,
             prefer_alias,
-        ))),
-        Expr::UnaryNeg(e) => Expr::UnaryNeg(Box::new(substitute_select_aliases(
+        )?))),
+        Expr::UnaryNeg(e) => Ok(Expr::UnaryNeg(Box::new(substitute_select_aliases(
             e,
             items,
             schema,
             prefer_alias,
-        ))),
+        )?))),
         Expr::Cast {
             expr: e,
             target_type,
-        } => Expr::Cast {
-            expr: Box::new(substitute_select_aliases(e, items, schema, prefer_alias)),
+        } => Ok(Expr::Cast {
+            expr: Box::new(substitute_select_aliases(e, items, schema, prefer_alias)?),
             target_type: *target_type,
-        },
-        Expr::IsNull { expr: e, negated } => Expr::IsNull {
-            expr: Box::new(substitute_select_aliases(e, items, schema, prefer_alias)),
+        }),
+        Expr::IsNull { expr: e, negated } => Ok(Expr::IsNull {
+            expr: Box::new(substitute_select_aliases(e, items, schema, prefer_alias)?),
             negated: *negated,
-        },
+        }),
         Expr::Between {
             expr: e,
             low,
             high,
             negated,
-        } => Expr::Between {
-            expr: Box::new(substitute_select_aliases(e, items, schema, prefer_alias)),
-            low: Box::new(substitute_select_aliases(low, items, schema, prefer_alias)),
-            high: Box::new(substitute_select_aliases(high, items, schema, prefer_alias)),
+        } => Ok(Expr::Between {
+            expr: Box::new(substitute_select_aliases(e, items, schema, prefer_alias)?),
+            low: Box::new(substitute_select_aliases(low, items, schema, prefer_alias)?),
+            high: Box::new(substitute_select_aliases(
+                high,
+                items,
+                schema,
+                prefer_alias,
+            )?),
             negated: *negated,
-        },
-        Expr::Binary { left, op, right } => Expr::Binary {
-            left: Box::new(substitute_select_aliases(left, items, schema, prefer_alias)),
+        }),
+        Expr::Binary { left, op, right } => Ok(Expr::Binary {
+            left: Box::new(substitute_select_aliases(
+                left,
+                items,
+                schema,
+                prefer_alias,
+            )?),
             op: *op,
-            right: Box::new(substitute_select_aliases(right, items, schema, prefer_alias)),
-        },
+            right: Box::new(substitute_select_aliases(
+                right,
+                items,
+                schema,
+                prefer_alias,
+            )?),
+        }),
         Expr::InList {
             expr: e,
             list,
             negated,
-        } => Expr::InList {
-            expr: Box::new(substitute_select_aliases(e, items, schema, prefer_alias)),
-            list: list
-                .iter()
-                .map(|x| substitute_select_aliases(x, items, schema, prefer_alias))
-                .collect(),
-            negated: *negated,
-        },
-        Expr::Case { whens, else_expr } => Expr::Case {
-            whens: whens
-                .iter()
-                .map(|(c, v)| {
-                    (
-                        substitute_select_aliases(c, items, schema, prefer_alias),
-                        substitute_select_aliases(v, items, schema, prefer_alias),
-                    )
-                })
-                .collect(),
-            else_expr: else_expr
-                .as_deref()
-                .map(|e| Box::new(substitute_select_aliases(e, items, schema, prefer_alias))),
-        },
+        } => {
+            let mut mapped_list = Vec::with_capacity(list.len());
+            for x in list {
+                mapped_list.push(substitute_select_aliases(x, items, schema, prefer_alias)?);
+            }
+            Ok(Expr::InList {
+                expr: Box::new(substitute_select_aliases(e, items, schema, prefer_alias)?),
+                list: mapped_list,
+                negated: *negated,
+            })
+        }
+        Expr::Case { whens, else_expr } => {
+            let mut mapped_whens = Vec::with_capacity(whens.len());
+            for (c, v) in whens {
+                mapped_whens.push((
+                    substitute_select_aliases(c, items, schema, prefer_alias)?,
+                    substitute_select_aliases(v, items, schema, prefer_alias)?,
+                ));
+            }
+            let mapped_else = match else_expr.as_deref() {
+                Some(e) => Some(Box::new(substitute_select_aliases(
+                    e,
+                    items,
+                    schema,
+                    prefer_alias,
+                )?)),
+                None => None,
+            };
+            Ok(Expr::Case {
+                whens: mapped_whens,
+                else_expr: mapped_else,
+            })
+        }
         Expr::Aggregate(agg) => {
             let mapped = match agg {
                 AggFunc::CountStar => AggFunc::CountStar,
                 AggFunc::Count(expr, distinct) => AggFunc::Count(
-                    Box::new(substitute_select_aliases(expr, items, schema, false)),
+                    Box::new(substitute_select_aliases(expr, items, schema, false)?),
                     *distinct,
                 ),
                 AggFunc::Sum(e) => {
-                    AggFunc::Sum(Box::new(substitute_select_aliases(e, items, schema, false)))
+                    AggFunc::Sum(Box::new(substitute_select_aliases(e, items, schema, false)?))
                 }
                 AggFunc::Avg(e) => {
-                    AggFunc::Avg(Box::new(substitute_select_aliases(e, items, schema, false)))
+                    AggFunc::Avg(Box::new(substitute_select_aliases(e, items, schema, false)?))
                 }
                 AggFunc::Min(e) => {
-                    AggFunc::Min(Box::new(substitute_select_aliases(e, items, schema, false)))
+                    AggFunc::Min(Box::new(substitute_select_aliases(e, items, schema, false)?))
                 }
                 AggFunc::Max(e) => {
-                    AggFunc::Max(Box::new(substitute_select_aliases(e, items, schema, false)))
+                    AggFunc::Max(Box::new(substitute_select_aliases(e, items, schema, false)?))
                 }
+                AggFunc::First(v, t) => AggFunc::First(
+                    Box::new(substitute_select_aliases(v, items, schema, false)?),
+                    Box::new(substitute_select_aliases(t, items, schema, false)?),
+                ),
+                AggFunc::Last(v, t) => AggFunc::Last(
+                    Box::new(substitute_select_aliases(v, items, schema, false)?),
+                    Box::new(substitute_select_aliases(t, items, schema, false)?),
+                ),
             };
-            Expr::Aggregate(mapped)
+            Ok(Expr::Aggregate(mapped))
         }
-        other => other.clone(),
+        Expr::Function { func, args } => {
+            let mut mapped_args = Vec::with_capacity(args.len());
+            for a in args {
+                mapped_args.push(substitute_select_aliases(a, items, schema, prefer_alias)?);
+            }
+            Ok(Expr::Function {
+                func: *func,
+                args: mapped_args,
+            })
+        }
+        other => Ok(other.clone()),
     }
 }
 
@@ -2833,7 +3056,17 @@ fn validate_where_columns(expr: &Expr, schema: &EvalSchema) -> Result<()> {
             | AggFunc::Avg(e)
             | AggFunc::Min(e)
             | AggFunc::Max(e) => validate_where_columns(e, schema),
+            AggFunc::First(v, t) | AggFunc::Last(v, t) => {
+                validate_where_columns(v, schema)?;
+                validate_where_columns(t, schema)
+            }
         },
+        Expr::Function { args, .. } => {
+            for a in args {
+                validate_where_columns(a, schema)?;
+            }
+            Ok(())
+        }
         _ => Ok(()),
     }
 }
@@ -2847,6 +3080,11 @@ pub fn eval_expr(expr: &Expr, schema: &TableSchema, row: Option<&Row>) -> Result
 
 pub fn eval_bool(expr: &Expr, schema: &TableSchema, row: Option<&Row>) -> Result<Option<bool>> {
     value_to_bool(eval_expr(expr, schema, row)?)
+}
+
+#[inline]
+pub fn eval_expr_fast(expr: &Expr, es: &EvalSchema, row: &Row) -> Result<Value> {
+    eval_expr_ctx(expr, es, Some(&row.values), Some(row.rowid), None)
 }
 
 #[inline]
@@ -2907,6 +3145,13 @@ fn eval_expr_ctx(
         Expr::InSubquery { .. } => Err(Error::Sql(
             "Unresolved IN (SELECT ...) subquery".into(),
         )),
+        Expr::Function { func, args } => {
+            let mut vals = Vec::with_capacity(args.len());
+            for a in args {
+                vals.push(eval_expr_ctx(a, schema, row, rowid, group_rows)?);
+            }
+            eval_scalar_func(*func, &vals, schema.now)
+        }
         Expr::UnaryNeg(inner) => match eval_expr_ctx(inner, schema, row, rowid, group_rows)? {
             Value::Null => Ok(Value::Null),
             Value::Integer(v) => Ok(Value::Integer(v.wrapping_neg())),
@@ -3199,6 +3444,160 @@ fn eval_aggregate(agg: &AggFunc, schema: &EvalSchema, rows: &[Vec<Value>]) -> Re
             }
             Ok(best.unwrap_or(Value::Null))
         }
+        AggFunc::First(value, ts) | AggFunc::Last(value, ts) => {
+            let want_last = matches!(agg, AggFunc::Last(..));
+            // Ties keep scan order. FIRST takes the earliest row with the minimum ts and LAST
+            // takes the latest row with the maximum ts, so duplicate tick timestamps resolve
+            // to insertion order.
+            let mut best: Option<(Value, &Vec<Value>)> = None;
+            for r in rows {
+                let t = eval_expr_ctx(ts, schema, Some(r), None, None)?;
+                if t.is_null() {
+                    continue;
+                }
+                let replace = match &best {
+                    None => true,
+                    Some((cur, _)) => {
+                        let ord = t.sql_cmp(cur);
+                        if want_last {
+                            ord.is_ge()
+                        } else {
+                            ord.is_lt()
+                        }
+                    }
+                };
+                if replace {
+                    best = Some((t, r));
+                }
+            }
+            match best {
+                Some((_, r)) => eval_expr_ctx(value, schema, Some(r), None, None),
+                None => Ok(Value::Null),
+            }
+        }
+    }
+}
+
+/// Parses a fixed-length duration such as `'5m'`, `'15 minutes'`, `'1h'` or `'500ms'` into
+/// nanoseconds. Months and years are rejected because their length varies.
+fn parse_duration_nanos(text: &str) -> Result<i128> {
+    let t = text.trim();
+    let split = t
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(t.len());
+    let (num, unit) = t.split_at(split);
+    let n: i128 = num
+        .parse()
+        .map_err(|_| Error::Sql(format!("Invalid duration '{}': expected e.g. '5m' or '1 hour'", text)))?;
+    let unit = unit.trim().to_ascii_lowercase();
+    let mult: i128 = match unit.as_str() {
+        "ns" | "nanosecond" | "nanoseconds" => 1,
+        "us" | "microsecond" | "microseconds" => 1_000,
+        "ms" | "millisecond" | "milliseconds" => 1_000_000,
+        "s" | "sec" | "secs" | "second" | "seconds" => 1_000_000_000,
+        "m" | "min" | "mins" | "minute" | "minutes" => 60 * 1_000_000_000,
+        "h" | "hr" | "hrs" | "hour" | "hours" => 3_600 * 1_000_000_000,
+        "d" | "day" | "days" => 86_400 * 1_000_000_000,
+        "w" | "week" | "weeks" => 7 * 86_400 * 1_000_000_000,
+        _ => {
+            return Err(Error::Sql(format!(
+                "Invalid duration unit in '{}': use ns, us, ms, s, m, h, d or w",
+                text
+            )))
+        }
+    };
+    n.checked_mul(mult)
+        .ok_or_else(|| Error::Sql(format!("Duration '{}' is out of range", text)))
+}
+
+/// Nanoseconds per timestamp unit for `TIME_BUCKET` and `NOW` (`'s'`, `'ms'`, `'us'`, `'ns'`).
+fn timestamp_unit_nanos(v: &Value) -> Result<i128> {
+    match v {
+        Value::Text(u) => match u.trim().to_ascii_lowercase().as_str() {
+            "s" => Ok(1_000_000_000),
+            "ms" => Ok(1_000_000),
+            "us" => Ok(1_000),
+            "ns" => Ok(1),
+            _ => Err(Error::Sql(format!(
+                "Invalid timestamp unit '{}': use 's', 'ms', 'us' or 'ns'",
+                u
+            ))),
+        },
+        other => Err(Error::Sql(format!(
+            "Timestamp unit must be a string ('s', 'ms', 'us' or 'ns'), got {:?}",
+            other
+        ))),
+    }
+}
+
+fn eval_scalar_func(
+    func: ScalarFunc,
+    args: &[Value],
+    now: Option<std::time::SystemTime>,
+) -> Result<Value> {
+    match func {
+        ScalarFunc::TimeBucket => {
+            let unit_nanos = match args.get(2) {
+                Some(u) => timestamp_unit_nanos(u)?,
+                None => 1_000_000_000,
+            };
+            let width: i64 = match &args[0] {
+                Value::Null => return Ok(Value::Null),
+                Value::Integer(w) => *w,
+                Value::Text(d) => {
+                    let nanos = parse_duration_nanos(d)?;
+                    if nanos % unit_nanos != 0 {
+                        return Err(Error::Sql(format!(
+                            "TIME_BUCKET width '{}' is not a whole number of timestamp units",
+                            d
+                        )));
+                    }
+                    i64::try_from(nanos / unit_nanos).map_err(|_| {
+                        Error::Sql(format!("TIME_BUCKET width '{}' is out of range", d))
+                    })?
+                }
+                other => {
+                    return Err(Error::Sql(format!(
+                        "TIME_BUCKET width must be an INTEGER or a duration string, got {:?}",
+                        other
+                    )))
+                }
+            };
+            if width <= 0 {
+                return Err(Error::Sql(format!(
+                    "TIME_BUCKET width must be positive, got {}",
+                    width
+                )));
+            }
+            match &args[1] {
+                Value::Null => Ok(Value::Null),
+                // rem_euclid floors toward negative infinity, so pre-1970 timestamps land in
+                // the bucket that starts before them.
+                Value::Integer(ts) => ts
+                    .checked_sub(ts.rem_euclid(width))
+                    .map(Value::Integer)
+                    .ok_or_else(|| {
+                        Error::Sql(format!("TIME_BUCKET result for {} is out of range", ts))
+                    }),
+                other => Err(Error::Sql(format!(
+                    "TIME_BUCKET expects an INTEGER Unix timestamp, got {:?}",
+                    other
+                ))),
+            }
+        }
+        ScalarFunc::Now => {
+            let unit_nanos = match args.first() {
+                Some(u) => timestamp_unit_nanos(u)?,
+                None => 1_000_000_000,
+            };
+            let ts = now.unwrap_or_else(std::time::SystemTime::now);
+            let since = ts
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(|_| Error::Sql("System clock is before 1970-01-01".into()))?;
+            let v = i64::try_from(since.as_nanos() as i128 / unit_nanos)
+                .map_err(|_| Error::Sql("NOW() is out of range".into()))?;
+            Ok(Value::Integer(v))
+        }
     }
 }
 
@@ -3224,6 +3623,7 @@ fn expr_contains_aggregate(expr: &Expr) -> bool {
             expr_contains_aggregate(expr) || list.iter().any(expr_contains_aggregate)
         }
         Expr::InSubquery { expr, .. } => expr_contains_aggregate(expr),
+        Expr::Function { args, .. } => args.iter().any(expr_contains_aggregate),
         Expr::Case { whens, else_expr } => {
             whens
                 .iter()
@@ -3251,6 +3651,23 @@ fn default_expr_label(expr: &Expr) -> String {
         Expr::Aggregate(AggFunc::Avg(e)) => format!("AVG({})", default_expr_label(e)),
         Expr::Aggregate(AggFunc::Min(e)) => format!("MIN({})", default_expr_label(e)),
         Expr::Aggregate(AggFunc::Max(e)) => format!("MAX({})", default_expr_label(e)),
+        Expr::Aggregate(AggFunc::First(v, t)) => {
+            format!("FIRST({}, {})", default_expr_label(v), default_expr_label(t))
+        }
+        Expr::Aggregate(AggFunc::Last(v, t)) => {
+            format!("LAST({}, {})", default_expr_label(v), default_expr_label(t))
+        }
+        Expr::Function { func, args } => format!(
+            "{}({})",
+            func.name(),
+            args.iter()
+                .map(|a| match a {
+                    Expr::Literal(_) => format_expr(a).unwrap_or_else(|_| default_expr_label(a)),
+                    _ => default_expr_label(a),
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
         Expr::Window { func, .. } => match func {
             WindowFunc::RowNumber => "ROW_NUMBER()".into(),
             WindowFunc::Rank => "RANK()".into(),
@@ -3548,6 +3965,57 @@ fn alias_matches(table: &Option<String>, base_alias: &str) -> bool {
     }
 }
 
+fn compile_vec_cmp(
+    col_type: ColumnType,
+    ci: usize,
+    cmp: BinOp,
+    lit: &Value,
+) -> Option<VecFilter> {
+    match (col_type, cmp, lit) {
+        (ColumnType::Text, BinOp::Eq, Value::Text(s)) => Some(VecFilter::EqStr(ci, s.clone())),
+        (ColumnType::Text, BinOp::Ge, Value::Text(s)) => Some(VecFilter::GeStr(ci, s.clone())),
+        (ColumnType::Text, BinOp::Le, Value::Text(s)) => Some(VecFilter::LeStr(ci, s.clone())),
+        (ColumnType::Integer, BinOp::Eq, Value::Integer(v)) => Some(VecFilter::EqInt(ci, *v)),
+        (ColumnType::Integer, BinOp::Gt, Value::Integer(v)) => Some(VecFilter::GtInt(ci, *v)),
+        (ColumnType::Integer, BinOp::Ge, Value::Integer(v)) => Some(VecFilter::GeInt(ci, *v)),
+        (ColumnType::Integer, BinOp::Lt, Value::Integer(v)) => Some(VecFilter::LtInt(ci, *v)),
+        (ColumnType::Integer, BinOp::Le, Value::Integer(v)) => Some(VecFilter::LeInt(ci, *v)),
+        (ColumnType::Real, BinOp::Gt, Value::Real(v)) if !v.is_nan() => {
+            Some(VecFilter::GtReal(ci, *v))
+        }
+        (ColumnType::Real, BinOp::Gt, Value::Integer(v))
+            if Value::Integer(*v).sql_cmp(&Value::Real(*v as f64)).is_eq() =>
+        {
+            Some(VecFilter::GtReal(ci, *v as f64))
+        }
+        (ColumnType::Real, BinOp::Ge, Value::Real(v)) if !v.is_nan() => {
+            Some(VecFilter::GeReal(ci, *v))
+        }
+        (ColumnType::Real, BinOp::Ge, Value::Integer(v))
+            if Value::Integer(*v).sql_cmp(&Value::Real(*v as f64)).is_eq() =>
+        {
+            Some(VecFilter::GeReal(ci, *v as f64))
+        }
+        (ColumnType::Real, BinOp::Lt, Value::Real(v)) if !v.is_nan() => {
+            Some(VecFilter::LtReal(ci, *v))
+        }
+        (ColumnType::Real, BinOp::Lt, Value::Integer(v))
+            if Value::Integer(*v).sql_cmp(&Value::Real(*v as f64)).is_eq() =>
+        {
+            Some(VecFilter::LtReal(ci, *v as f64))
+        }
+        (ColumnType::Real, BinOp::Le, Value::Real(v)) if !v.is_nan() => {
+            Some(VecFilter::LeReal(ci, *v))
+        }
+        (ColumnType::Real, BinOp::Le, Value::Integer(v))
+            if Value::Integer(*v).sql_cmp(&Value::Real(*v as f64)).is_eq() =>
+        {
+            Some(VecFilter::LeReal(ci, *v as f64))
+        }
+        _ => None,
+    }
+}
+
 fn compile_vec_filter(expr: &Expr, schema: &TableSchema, base_alias: &str) -> Option<VecFilter> {
     match expr {
         Expr::Binary {
@@ -3581,43 +4049,27 @@ fn compile_vec_filter(expr: &Expr, schema: &TableSchema, base_alias: &str) -> Op
                 _ => return None,
             };
             let ci = schema.col_index(col_name)?;
-            match (schema.columns[ci].col_type, cmp, lit) {
-                (ColumnType::Text, BinOp::Eq, Value::Text(s)) => {
-                    Some(VecFilter::EqStr(ci, s.clone()))
-                }
-                (ColumnType::Integer, BinOp::Eq, Value::Integer(v)) => {
-                    Some(VecFilter::EqInt(ci, *v))
-                }
-                (ColumnType::Integer, BinOp::Gt, Value::Integer(v)) => {
-                    Some(VecFilter::GtInt(ci, *v))
-                }
-                (ColumnType::Integer, BinOp::Ge, Value::Integer(v)) => {
-                    Some(VecFilter::GeInt(ci, *v))
-                }
-                (ColumnType::Integer, BinOp::Lt, Value::Integer(v)) => {
-                    Some(VecFilter::LtInt(ci, *v))
-                }
-                (ColumnType::Integer, BinOp::Le, Value::Integer(v)) => {
-                    Some(VecFilter::LeInt(ci, *v))
-                }
-                (ColumnType::Real, BinOp::Gt, Value::Real(v)) if !v.is_nan() => {
-                    Some(VecFilter::GtReal(ci, *v))
-                }
-                (ColumnType::Real, BinOp::Gt, Value::Integer(v))
-                    if Value::Integer(*v).sql_cmp(&Value::Real(*v as f64)).is_eq() =>
-                {
-                    Some(VecFilter::GtReal(ci, *v as f64))
-                }
-                (ColumnType::Real, BinOp::Lt, Value::Real(v)) if !v.is_nan() => {
-                    Some(VecFilter::LtReal(ci, *v))
-                }
-                (ColumnType::Real, BinOp::Lt, Value::Integer(v))
-                    if Value::Integer(*v).sql_cmp(&Value::Real(*v as f64)).is_eq() =>
-                {
-                    Some(VecFilter::LtReal(ci, *v as f64))
-                }
-                _ => None,
+            compile_vec_cmp(schema.columns[ci].col_type, ci, cmp, lit)
+        }
+        Expr::Between {
+            expr,
+            low,
+            high,
+            negated: false,
+        } => {
+            let (Expr::Column { table, name }, Expr::Literal(lv), Expr::Literal(hv)) =
+                (expr.as_ref(), low.as_ref(), high.as_ref())
+            else {
+                return None;
+            };
+            if !alias_matches(table, base_alias) || lv.is_null() || hv.is_null() {
+                return None;
             }
+            let ci = schema.col_index(name)?;
+            let col_type = schema.columns[ci].col_type;
+            let lo = compile_vec_cmp(col_type, ci, BinOp::Ge, lv)?;
+            let hi = compile_vec_cmp(col_type, ci, BinOp::Le, hv)?;
+            Some(VecFilter::And(Box::new(lo), Box::new(hi)))
         }
         _ => None,
     }
@@ -4177,6 +4629,14 @@ fn resolve_subqueries_in_expr(
                 AggFunc::Avg(e) => AggFunc::Avg(Box::new(resolve_subqueries_in_expr(db, e, ctes)?)),
                 AggFunc::Min(e) => AggFunc::Min(Box::new(resolve_subqueries_in_expr(db, e, ctes)?)),
                 AggFunc::Max(e) => AggFunc::Max(Box::new(resolve_subqueries_in_expr(db, e, ctes)?)),
+                AggFunc::First(v, t) => AggFunc::First(
+                    Box::new(resolve_subqueries_in_expr(db, v, ctes)?),
+                    Box::new(resolve_subqueries_in_expr(db, t, ctes)?),
+                ),
+                AggFunc::Last(v, t) => AggFunc::Last(
+                    Box::new(resolve_subqueries_in_expr(db, v, ctes)?),
+                    Box::new(resolve_subqueries_in_expr(db, t, ctes)?),
+                ),
             };
             Ok(Expr::Aggregate(new_agg))
         }
@@ -4206,6 +4666,16 @@ fn resolve_subqueries_in_expr(
                     partition_by: new_part,
                     order_by: new_ord,
                 },
+            })
+        }
+        Expr::Function { func, args } => {
+            let mut new_args = Vec::with_capacity(args.len());
+            for a in args {
+                new_args.push(resolve_subqueries_in_expr(db, a, ctes)?);
+            }
+            Ok(Expr::Function {
+                func: *func,
+                args: new_args,
             })
         }
         other => Ok(other.clone()),
@@ -4528,6 +4998,12 @@ fn expr_inner_rel_mask(expr: &Expr, all_rels: &[RelMeta], inner_count: usize) ->
                 }
                 Some(())
             }
+            Expr::Function { args, .. } => {
+                for a in args {
+                    walk(a, all_rels, inner_count, mask)?;
+                }
+                Some(())
+            }
             Expr::Case { whens, else_expr } => {
                 for (c, v) in whens {
                     walk(c, all_rels, inner_count, mask)?;
@@ -4820,9 +5296,9 @@ fn execute_select_with_ctes(
             {
                 let col = alias.clone().unwrap_or_else(|| "COUNT(*)".into());
                 // Validate ORDER BY expressions upfront so `SELECT COUNT(*) FROM t ORDER BY bogus` errors.
-                let es = EvalSchema::from_single(base_alias, base_schema);
+                let es = EvalSchema::from_single(base_alias, base_schema).with_now(db.stmt_now());
                 for (oexpr, _) in &sel_eff.order_by {
-                    let sub = substitute_select_aliases(oexpr, &sel_eff.items, &es, true);
+                    let sub = substitute_select_aliases(oexpr, &sel_eff.items, &es, true)?;
                     validate_where_columns(&sub, &es)?;
                 }
                 let count = db.count_rows(&base_schema.name)?;
@@ -5116,7 +5592,8 @@ fn execute_select_with_ctes(
             } else {
                 let mut vrows = cached_virtual[ri].take().unwrap_or_default();
                 if let Some(ref pf) = pushed {
-                    let es = EvalSchema::from_names(&all_metas[ri].alias, &all_metas[ri].col_names);
+                    let es = EvalSchema::from_names(&all_metas[ri].alias, &all_metas[ri].col_names)
+                        .with_now(db.stmt_now());
                     let mut filt = Vec::with_capacity(vrows.len());
                     for r in vrows {
                         if value_to_bool(eval_expr_ctx(pf, &es, Some(&r), None, None)?)?
@@ -5185,7 +5662,8 @@ fn execute_select_with_ctes(
         // Execute left-deep joins in optimal cost order with multi-column smaller-side hash joins
         let first_ri = join_order[0];
         eval_schema =
-            EvalSchema::from_names(&all_metas[first_ri].alias, &all_metas[first_ri].col_names);
+            EvalSchema::from_names(&all_metas[first_ri].alias, &all_metas[first_ri].col_names)
+                .with_now(db.stmt_now());
         rows = std::mem::take(&mut rel_rows[first_ri])
             .into_iter()
             .map(|v| (None, v))
@@ -5391,7 +5869,7 @@ fn execute_select_with_ctes(
                 let alias = sel_eff.from.alias.as_deref().unwrap_or("_sub");
                 plan_notes.push(format!("SUBQUERY '{}' ({} rows)", alias, srows.len()));
                 (
-                    EvalSchema::from_names(alias, &scols),
+                    EvalSchema::from_names(alias, &scols).with_now(db.stmt_now()),
                     srows.into_iter().map(|v| (None, v)).collect(),
                 )
             }
@@ -5401,13 +5879,13 @@ fn execute_select_with_ctes(
                     let alias = sel_eff.from.alias.as_deref().unwrap_or(name);
                     plan_notes.push(format!("SCAN CTE '{}' ({} rows)", name, crows.len()));
                     (
-                        EvalSchema::from_names(alias, ccols),
+                        EvalSchema::from_names(alias, ccols).with_now(db.stmt_now()),
                         crows.iter().cloned().map(|v| (None, v)).collect(),
                     )
                 } else {
                     let base_schema = physical_base.as_ref().unwrap();
                     let alias = sel_eff.from.alias.as_deref().unwrap_or(&base_schema.name);
-                    let es = EvalSchema::from_single(alias, base_schema);
+                    let es = EvalSchema::from_single(alias, base_schema).with_now(db.stmt_now());
                     let scanned = if sel_eff.joins.is_empty() {
                         let mut needed = vec![false; base_schema.columns.len()];
                         let mut all_cols = false;
@@ -5497,6 +5975,11 @@ fn execute_select_with_ctes(
                                     collect_col_refs(expr, out);
                                     for it in list {
                                         collect_col_refs(it, out);
+                                    }
+                                }
+                                Expr::Function { args, .. } => {
+                                    for a in args {
+                                        collect_col_refs(a, out);
                                     }
                                 }
                                 Expr::Case { whens, else_expr } => {
@@ -5815,6 +6298,20 @@ fn execute_select_with_ctes(
         order
     };
 
+    // GROUP BY may name a SELECT alias (`SELECT TIME_BUCKET('1m', ts) AS b ... GROUP BY b`).
+    // Real columns win over aliases, matching SQLite.
+    if !sel_eff.group_by.is_empty() {
+        let items = sel_eff.items.clone();
+        for g in &mut sel_eff.group_by {
+            *g = substitute_select_aliases(g, &items, &eval_schema, false)?;
+            if expr_contains_aggregate(g) {
+                return Err(Error::Sql(
+                    "Aggregate functions are not allowed in GROUP BY".into(),
+                ));
+            }
+        }
+    }
+
     let has_agg = !sel_eff.group_by.is_empty()
         || sel_eff.having.is_some()
         || sel_eff.items.iter().any(|it| match it {
@@ -5879,7 +6376,8 @@ fn execute_select_with_ctes(
         let having_resolved = sel_eff
             .having
             .as_ref()
-            .map(|h| substitute_select_aliases(h, &sel_eff.items, &eval_schema, true));
+            .map(|h| substitute_select_aliases(h, &sel_eff.items, &eval_schema, true))
+            .transpose()?;
         // Validate SELECT, GROUP BY, HAVING, and ORDER BY column references even when 0 rows match.
         for item in &sel_eff.items {
             if let SelectItem::Expr { expr, .. } = item {
@@ -5896,7 +6394,7 @@ fn execute_select_with_ctes(
             .order_by
             .iter()
             .map(|(o, _)| substitute_select_aliases(o, &sel_eff.items, &eval_schema, true))
-            .collect();
+            .collect::<Result<Vec<_>>>()?;
         for oexpr in &order_resolved {
             validate_where_columns(oexpr, &eval_schema)?;
         }
@@ -5989,7 +6487,7 @@ fn execute_select_with_ctes(
             .order_by
             .iter()
             .map(|(o, _)| substitute_select_aliases(o, &sel_eff.items, &eval_schema, false))
-            .collect();
+            .collect::<Result<Vec<_>>>()?;
         for (raw_oexpr, sub_oexpr) in sel_eff.order_by.iter().zip(&order_resolved) {
             if let Expr::Column { table: None, name } = &raw_oexpr.0 {
                 let matches: Vec<usize> = out_cols
@@ -6107,6 +6605,13 @@ fn execute_select_with_ctes(
 }
 
 pub fn execute_statement(db: &mut Database, stmt: Statement) -> Result<QueryResult> {
+    let prev_now = db.set_stmt_now(Some(std::time::SystemTime::now()));
+    let res = execute_statement_inner(db, stmt);
+    db.set_stmt_now(prev_now);
+    res
+}
+
+fn execute_statement_inner(db: &mut Database, stmt: Statement) -> Result<QueryResult> {
     match stmt {
         Statement::CreateTable {
             if_not_exists,
@@ -6236,7 +6741,7 @@ pub fn execute_statement(db: &mut Database, stmt: Statement) -> Result<QueryResu
             };
 
             let empty_ctes = VirtualTables::new();
-            let eval_schema = EvalSchema::from_single(&schema.name, &schema);
+            let eval_schema = EvalSchema::from_single(&schema.name, &schema).with_now(db.stmt_now());
             let mut batch = Vec::with_capacity(rows.len());
             for expr_row in rows {
                 if expr_row.len() != col_indices.len() {
@@ -6254,6 +6759,61 @@ pub fn execute_statement(db: &mut Database, stmt: Statement) -> Result<QueryResu
                 for (val_expr, &c_idx) in expr_row.iter().zip(&col_indices) {
                     let resolved = resolve_subqueries_in_expr(db, val_expr, &empty_ctes)?;
                     full_vals[c_idx] = eval_expr_ctx(&resolved, &eval_schema, None, None, None)?;
+                }
+                batch.push(full_vals);
+            }
+            let inserted = db.insert_batch(&table, batch)?;
+            Ok(QueryResult::Affected(inserted))
+        }
+        Statement::InsertSelect {
+            table,
+            columns,
+            query,
+        } => {
+            let schema = db
+                .table_schema(&table)
+                .ok_or_else(|| Error::Schema(format!("No such table: '{}'", table)))?
+                .clone();
+            let col_indices: Vec<usize> = match columns {
+                Some(cols) => {
+                    let mut idxs = Vec::with_capacity(cols.len());
+                    let mut seen: HashSet<usize> = HashSet::with_capacity(cols.len());
+                    for c in cols {
+                        let idx = schema
+                            .col_index(&c)
+                            .ok_or_else(|| Error::Schema(format!("Unknown column '{}'", c)))?;
+                        if !seen.insert(idx) {
+                            return Err(Error::Sql(format!(
+                                "Duplicate column '{}' in INSERT column list",
+                                c
+                            )));
+                        }
+                        idxs.push(idx);
+                    }
+                    idxs
+                }
+                None => (0..schema.columns.len()).collect(),
+            };
+            // The SELECT runs to completion before the first insert, so
+            // `INSERT INTO t SELECT ... FROM t` reads a fixed snapshot and cannot loop.
+            let (sel_cols, sel_rows, _) = execute_select(db, &query)?;
+            if sel_cols.len() != col_indices.len() {
+                return Err(Error::Sql(format!(
+                    "INSERT column count mismatch: expected {}, SELECT returns {}",
+                    col_indices.len(),
+                    sel_cols.len()
+                )));
+            }
+            let defaults: Vec<Value> = schema
+                .columns
+                .iter()
+                .map(|c| c.default_value.clone().unwrap_or(Value::Null))
+                .collect();
+            let mut batch = Vec::with_capacity(sel_rows.len());
+            for row in sel_rows {
+                let mut full_vals = defaults.clone();
+                for (v, &c_idx) in row.into_iter().zip(&col_indices) {
+                    full_vals[c_idx] = v;
                 }
                 batch.push(full_vals);
             }
