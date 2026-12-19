@@ -385,19 +385,27 @@ impl VecGroupKey {
 }
 
 #[inline]
-fn eval_time_bucket_i64(ts: i64, width: i64) -> Result<i64> {
+pub fn eval_time_bucket_i64(ts: i64, width: i64) -> Result<i64> {
+    if width <= 0 {
+        return Err(Error::Sql(format!(
+            "TIME_BUCKET width must be positive, got {}",
+            width
+        )));
+    }
     ts.checked_sub(ts.rem_euclid(width))
         .ok_or_else(|| Error::Sql(format!("TIME_BUCKET result for {} is out of range", ts)))
 }
 
 #[inline]
-fn eval_int_arith_i64(v: i64, op: VecIntOp, rhs: i64) -> Result<i64> {
+pub fn eval_int_arith_i64(v: i64, op: VecIntOp, rhs: i64) -> Result<i64> {
     match op {
         VecIntOp::Add => Ok(v.wrapping_add(rhs)),
         VecIntOp::Sub => Ok(v.wrapping_sub(rhs)),
         VecIntOp::Mul => Ok(v.wrapping_mul(rhs)),
         VecIntOp::Div => {
-            if v == i64::MIN && rhs == -1 {
+            if rhs == 0 {
+                Err(Error::Sql("Division by zero".into()))
+            } else if v == i64::MIN && rhs == -1 {
                 Err(Error::Sql("Integer overflow in division".into()))
             } else {
                 Ok(v / rhs)
@@ -504,7 +512,7 @@ impl VecAggAcc {
                 Some(cur) if b.sql_cmp(cur).is_gt() => *a = Some(b.clone()),
                 _ => {}
             },
-            // `other` is strictly later in scan order: FIRST keeps `self` on ties,
+            // `other` is strictly later in scan order. FIRST keeps `self` on ties,
             // while LAST replaces with `other` on ties.
             (VecAggAcc::First(a), VecAggAcc::First(Some((bt, bv)))) => match a {
                 None => *a = Some((bt.clone(), bv.clone())),
@@ -1614,9 +1622,11 @@ impl VectorGroupTable {
     ) -> Result<()> {
         let n = batch.row_count;
         let mut i = 0usize;
+        let mut next_key: Option<i64> = None;
         while i < n {
             if let Some(bm) = valid {
                 if !bm[i] {
+                    next_key = None;
                     let start = i;
                     i += 1;
                     while i < n && !bm[i] {
@@ -1631,13 +1641,18 @@ impl VectorGroupTable {
                     continue;
                 }
             }
-            let key = eval_int_arith_i64(data[i], op, rhs)?;
+            let key = match next_key.take() {
+                Some(k) => k,
+                None => eval_int_arith_i64(data[i], op, rhs)?,
+            };
             let start = i;
             i += 1;
             while i < n && valid.map_or(true, |bm| bm[i]) {
-                if eval_int_arith_i64(data[i], op, rhs)? == key {
+                let k = eval_int_arith_i64(data[i], op, rhs)?;
+                if k == key {
                     i += 1;
                 } else {
+                    next_key = Some(k);
                     break;
                 }
             }
@@ -1662,9 +1677,11 @@ impl VectorGroupTable {
     ) -> Result<()> {
         let n = sel.len();
         let mut p = 0usize;
+        let mut next_key: Option<i64> = None;
         while p < n {
             if let Some(bm) = valid {
                 if !bm[sel[p]] {
+                    next_key = None;
                     let start = p;
                     p += 1;
                     while p < n && !bm[sel[p]] {
@@ -1679,13 +1696,18 @@ impl VectorGroupTable {
                     continue;
                 }
             }
-            let key = eval_int_arith_i64(data[sel[p]], op, rhs)?;
+            let key = match next_key.take() {
+                Some(k) => k,
+                None => eval_int_arith_i64(data[sel[p]], op, rhs)?,
+            };
             let start = p;
             p += 1;
             while p < n && valid.map_or(true, |bm| bm[sel[p]]) {
-                if eval_int_arith_i64(data[sel[p]], op, rhs)? == key {
+                let k = eval_int_arith_i64(data[sel[p]], op, rhs)?;
+                if k == key {
                     p += 1;
                 } else {
+                    next_key = Some(k);
                     break;
                 }
             }
@@ -2059,7 +2081,7 @@ impl VectorGroupTable {
             return Ok(());
         }
 
-        // General multi-column path: materialize any derived expression keys on surviving rows,
+        // General multi-column path. Materialize any derived expression keys on surviving rows,
         // then hash and probe directly from ColumnVector slices.
         let mut derived: Vec<Option<ColumnVector>> = Vec::with_capacity(self.group_keys.len());
         for &gk in &self.group_keys {

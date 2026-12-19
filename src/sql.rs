@@ -3890,6 +3890,24 @@ fn compile_vec_group_key(
     }
 }
 
+fn find_explicit_select_alias(items: &[SelectItem], name: &str) -> Result<Option<usize>> {
+    let mut found: Option<usize> = None;
+    for (pos, item) in items.iter().enumerate() {
+        if let SelectItem::Expr {
+            alias: Some(a), ..
+        } = item
+        {
+            if a.eq_ignore_ascii_case(name) {
+                if found.is_some() {
+                    return Err(Error::Sql(format!("Ambiguous column alias '{}'", name)));
+                }
+                found = Some(pos);
+            }
+        }
+    }
+    Ok(found)
+}
+
 /// Attempts to run a single-table GROUP BY query (0, 1, or N group keys) through the
 /// zero-transposition parallel vectorized batch engine.
 fn try_vectorized_group_by(
@@ -4113,14 +4131,7 @@ fn try_vectorized_group_by(
                         Some((VecSelectItem::Agg(ai), *op, lit.clone()))
                     }
                     Expr::Column { table: None, name } => {
-                        let mut matches = out_cols
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, c)| c.eq_ignore_ascii_case(name));
-                        if let Some((pos, _)) = matches.next() {
-                            if matches.next().is_some() {
-                                return Ok(None);
-                            }
+                        if let Some(pos) = find_explicit_select_alias(&sel.items, name)? {
                             Some((item_plan[pos], *op, lit.clone()))
                         } else if let Some(gk) =
                             compile_vec_group_key(left, base_schema, base_alias)
@@ -4135,7 +4146,9 @@ fn try_vectorized_group_by(
                         }
                     }
                     other => {
-                        let gk = match compile_vec_group_key(other, base_schema, base_alias) {
+                        let resolved =
+                            substitute_select_aliases(other, &sel.items, &eval_schema, true)?;
+                        let gk = match compile_vec_group_key(&resolved, base_schema, base_alias) {
                             Some(k) => k,
                             None => return Ok(None),
                         };
@@ -4160,19 +4173,13 @@ fn try_vectorized_group_by(
     let mut order_plan: Vec<(VecSelectItem, bool)> = Vec::with_capacity(sel.order_by.len());
     for (oexpr, asc) in &sel.order_by {
         if let Expr::Column { table: None, name } = oexpr {
-            let mut matches = out_cols
-                .iter()
-                .enumerate()
-                .filter(|(_, c)| c.eq_ignore_ascii_case(name));
-            if let Some((pos, _)) = matches.next() {
-                if matches.next().is_some() {
-                    return Ok(None);
-                }
+            if let Some(pos) = find_explicit_select_alias(&sel.items, name)? {
                 order_plan.push((item_plan[pos], *asc));
                 continue;
             }
         }
-        if let Some(gk) = compile_vec_group_key(oexpr, base_schema, base_alias) {
+        let resolved = substitute_select_aliases(oexpr, &sel.items, &eval_schema, true)?;
+        if let Some(gk) = compile_vec_group_key(&resolved, base_schema, base_alias) {
             if let Some(gpos) = group_keys.iter().position(|&g| g == gk) {
                 order_plan.push((VecSelectItem::GroupCol(gpos), *asc));
                 continue;
@@ -6083,12 +6090,20 @@ fn execute_select_with_ctes(
             SelectItem::Wildcard(_) => false,
         });
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum OutColKind {
+        Alias,
+        Column,
+        Synthetic,
+    }
     let mut out_cols = Vec::new();
+    let mut out_col_kinds = Vec::new();
     for item in &sel_eff.items {
         match item {
             SelectItem::Wildcard(None) => {
                 for &wi in &wildcard_indices {
                     out_cols.push(eval_schema.cols[wi].1.clone());
+                    out_col_kinds.push(OutColKind::Column);
                 }
             }
             SelectItem::Wildcard(Some(tbl)) => {
@@ -6096,6 +6111,7 @@ fn execute_select_with_ctes(
                 for (ta, cn) in &eval_schema.cols {
                     if ta.eq_ignore_ascii_case(tbl) {
                         out_cols.push(cn.clone());
+                        out_col_kinds.push(OutColKind::Column);
                         matched_any = true;
                     }
                 }
@@ -6108,6 +6124,13 @@ fn execute_select_with_ctes(
             }
             SelectItem::Expr { expr, alias } => {
                 out_cols.push(alias.clone().unwrap_or_else(|| default_expr_label(expr)));
+                out_col_kinds.push(if alias.is_some() {
+                    OutColKind::Alias
+                } else if matches!(expr, Expr::Column { .. }) {
+                    OutColKind::Column
+                } else {
+                    OutColKind::Synthetic
+                });
             }
         }
     }
@@ -6214,16 +6237,27 @@ fn execute_select_with_ctes(
             let mut skeys = Vec::with_capacity(sel_eff.order_by.len());
             for (raw_oexpr, sub_oexpr) in sel_eff.order_by.iter().zip(&order_resolved) {
                 if let Expr::Column { table: None, name } = &raw_oexpr.0 {
-                    let matches: Vec<usize> = out_cols
+                    if let Some(pos) = out_cols
                         .iter()
+                        .zip(&out_col_kinds)
+                        .position(|(c, &k)| k == OutColKind::Alias && c.eq_ignore_ascii_case(name))
+                    {
+                        skeys.push(proj[pos].clone());
+                        continue;
+                    }
+                    let col_matches: Vec<usize> = out_cols
+                        .iter()
+                        .zip(&out_col_kinds)
                         .enumerate()
-                        .filter(|(_, c)| c.eq_ignore_ascii_case(name))
+                        .filter(|(_, (c, &k))| {
+                            k == OutColKind::Column && c.eq_ignore_ascii_case(name)
+                        })
                         .map(|(i, _)| i)
                         .collect();
-                    if matches.len() == 1 {
-                        skeys.push(proj[matches[0]].clone());
+                    if col_matches.len() == 1 {
+                        skeys.push(proj[col_matches[0]].clone());
                         continue;
-                    } else if matches.len() > 1 {
+                    } else if col_matches.len() > 1 {
                         return Err(Error::Sql(format!(
                             "Ambiguous column '{}' in ORDER BY",
                             name

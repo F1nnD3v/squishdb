@@ -735,3 +735,478 @@ fn parity_alter_add_column_missing_on_older_pages() {
     drop(db);
     cleanup(&p);
 }
+
+#[test]
+fn parity_having_and_order_by_expr_label_and_alias_shadowing() {
+    let p = temp_db("parity_expr_alias_shadow");
+    let mut db = open_small_pages(&p);
+
+    // Table with a real column named `expr` (opposite ordering from `ts + 1`).
+    db.execute("CREATE TABLE has_expr (ts INTEGER, expr INTEGER);")
+        .unwrap();
+    db.execute(
+        "INSERT INTO has_expr VALUES
+            (10, 100),
+            (10, 100),
+            (20, 40),
+            (30, 60),
+            (40, 20);",
+    )
+    .unwrap();
+    db.execute("CHECKPOINT;").unwrap();
+
+    // Unaliased `ts + 1` must not expose synthetic `expr` to HAVING or ORDER BY.
+    assert_parity(
+        &mut db,
+        "SELECT ts + 1, COUNT(*) FROM has_expr GROUP BY ts + 1, expr HAVING expr > 50 ORDER BY expr",
+        "SELECT ts + 1, COUNT(*) FROM has_expr WHERE 1 = 1 OR 0 = 1 GROUP BY ts + 1, expr HAVING expr > 50 ORDER BY expr",
+    );
+    let filtered = rows(
+        &mut db,
+        "SELECT ts + 1, COUNT(*) FROM has_expr GROUP BY ts + 1, expr HAVING expr > 50 ORDER BY expr",
+    );
+    assert_dbg!(
+        filtered,
+        vec![
+            vec![Value::Integer(31), Value::Integer(1)],
+            vec![Value::Integer(11), Value::Integer(2)],
+        ]
+    );
+
+    assert_parity(
+        &mut db,
+        "SELECT ts + 1, COUNT(*) FROM has_expr GROUP BY ts + 1, expr ORDER BY expr DESC",
+        "SELECT ts + 1, COUNT(*) FROM has_expr WHERE 1 = 1 OR 0 = 1 GROUP BY ts + 1, expr ORDER BY expr DESC",
+    );
+    let ordered = rows(
+        &mut db,
+        "SELECT ts + 1, COUNT(*) FROM has_expr GROUP BY ts + 1, expr ORDER BY expr DESC",
+    );
+    assert_dbg!(
+        ordered,
+        vec![
+            vec![Value::Integer(11), Value::Integer(2)],
+            vec![Value::Integer(31), Value::Integer(1)],
+            vec![Value::Integer(21), Value::Integer(1)],
+            vec![Value::Integer(41), Value::Integer(1)],
+        ]
+    );
+
+    // Explicit `AS expr` alias wins in HAVING and ORDER BY, matching the scalar hash path.
+    assert_parity(
+        &mut db,
+        "SELECT ts + 1 AS expr, COUNT(*) FROM has_expr GROUP BY ts + 1, has_expr.expr HAVING expr > 25 ORDER BY expr",
+        "SELECT ts + 1 AS expr, COUNT(*) FROM has_expr WHERE 1 = 1 OR 0 = 1 GROUP BY ts + 1, has_expr.expr HAVING expr > 25 ORDER BY expr",
+    );
+
+    // Without a real column named `expr`, HAVING expr and ORDER BY expr must fail with Unknown column 'expr'.
+    db.execute("CREATE TABLE no_expr (ts INTEGER, val INTEGER);")
+        .unwrap();
+    db.execute("INSERT INTO no_expr VALUES (10, 1), (20, 2);")
+        .unwrap();
+    db.execute("CHECKPOINT;").unwrap();
+
+    for (vec_q, hash_q) in [
+        (
+            "SELECT ts + 1, COUNT(*) FROM no_expr GROUP BY ts + 1 HAVING expr > 0",
+            "SELECT ts + 1, COUNT(*) FROM no_expr WHERE 1 = 1 OR 0 = 1 GROUP BY ts + 1 HAVING expr > 0",
+        ),
+        (
+            "SELECT ts + 1, COUNT(*) FROM no_expr GROUP BY ts + 1 ORDER BY expr",
+            "SELECT ts + 1, COUNT(*) FROM no_expr WHERE 1 = 1 OR 0 = 1 GROUP BY ts + 1 ORDER BY expr",
+        ),
+    ] {
+        let vec_err = db.execute(vec_q).unwrap_err().to_string();
+        let hash_err = db.execute(hash_q).unwrap_err().to_string();
+        assert_eq!(vec_err, hash_err);
+        assert!(
+            vec_err.contains("Unknown column 'expr'"),
+            "unexpected error for {}: {}",
+            vec_q,
+            vec_err
+        );
+    }
+
+    // Compound HAVING and ORDER BY expressions referencing an alias that shadows a real column.
+    db.execute("CREATE TABLE shadow (ts INTEGER, b INTEGER);")
+        .unwrap();
+    db.execute(
+        "INSERT INTO shadow VALUES
+            (10, 900),
+            (20, 800),
+            (60, 1),
+            (70, 2);",
+    )
+    .unwrap();
+    db.execute("CHECKPOINT;").unwrap();
+
+    // When `ts + 1` is in GROUP BY, vectorized mode substitutes `b -> ts` and stays vectorized.
+    assert_parity(
+        &mut db,
+        "SELECT ts AS b, COUNT(*) FROM shadow GROUP BY ts, ts + 1 HAVING b + 1 > 50 ORDER BY b + 1",
+        "SELECT ts AS b, COUNT(*) FROM shadow WHERE 1 = 1 OR 0 = 1 GROUP BY ts, ts + 1 HAVING b + 1 > 50 ORDER BY b + 1",
+    );
+    let shadow_vec = rows(
+        &mut db,
+        "SELECT ts AS b, COUNT(*) FROM shadow GROUP BY ts, ts + 1 HAVING b + 1 > 50 ORDER BY b + 1",
+    );
+    assert_dbg!(
+        shadow_vec,
+        vec![
+            vec![Value::Integer(60), Value::Integer(1)],
+            vec![Value::Integer(70), Value::Integer(1)],
+        ]
+    );
+
+    // When GROUP BY uses real column `b + 1`, HAVING `b + 1 > 50` and ORDER BY `b + 1` still
+    // resolve alias `b` to `ts`, so they evaluate `ts + 1` rather than `shadow.b + 1`.
+    let having_shadow_rows = rows(
+        &mut db,
+        "SELECT ts AS b, COUNT(*) FROM shadow GROUP BY ts, b + 1 HAVING b + 1 > 50 ORDER BY b + 1",
+    );
+    let having_shadow_hash = rows(
+        &mut db,
+        "SELECT ts AS b, COUNT(*) FROM shadow WHERE 1 = 1 OR 0 = 1 GROUP BY ts, b + 1 HAVING b + 1 > 50 ORDER BY b + 1",
+    );
+    assert_dbg!(having_shadow_rows, having_shadow_hash);
+    assert_dbg!(
+        having_shadow_rows,
+        vec![
+            vec![Value::Integer(60), Value::Integer(1)],
+            vec![Value::Integer(70), Value::Integer(1)],
+        ]
+    );
+
+    let order_shadow_rows = rows(
+        &mut db,
+        "SELECT ts AS b, COUNT(*) FROM shadow GROUP BY ts, b + 1 ORDER BY b + 1 DESC",
+    );
+    let order_shadow_hash = rows(
+        &mut db,
+        "SELECT ts AS b, COUNT(*) FROM shadow WHERE 1 = 1 OR 0 = 1 GROUP BY ts, b + 1 ORDER BY b + 1 DESC",
+    );
+    assert_dbg!(order_shadow_rows, order_shadow_hash);
+    assert_dbg!(
+        order_shadow_rows,
+        vec![
+            vec![Value::Integer(70), Value::Integer(1)],
+            vec![Value::Integer(60), Value::Integer(1)],
+            vec![Value::Integer(20), Value::Integer(1)],
+            vec![Value::Integer(10), Value::Integer(1)],
+        ]
+    );
+
+    drop(db);
+    cleanup(&p);
+}
+
+#[test]
+fn parity_time_bucket_i64_max_and_int_arith_wrapping_overflow() {
+    let p = temp_db("parity_i64_max_and_wrap");
+    let mut db = open_small_pages(&p);
+    db.execute("CREATE TABLE extremes (id INTEGER, ts INTEGER, v INTEGER);")
+        .unwrap();
+
+    // Populate >4 pages plus hot-buffer rows with boundary i64 values and NULLs.
+    let mut batch = Vec::new();
+    let special = [
+        i64::MAX,
+        i64::MAX - 1,
+        i64::MAX - 2,
+        0,
+        1,
+        -1,
+        i64::MIN + 1,
+        i64::MIN,
+    ];
+    for id in 1..=260i64 {
+        let ts = if id % 13 == 0 {
+            Value::Null
+        } else {
+            Value::Integer(special[(id as usize) % special.len()])
+        };
+        batch.push(vec![Value::Integer(id), ts, Value::Integer(id)]);
+    }
+    db.insert_batch("extremes", batch).unwrap();
+    db.execute("CHECKPOINT;").unwrap();
+    db.insert_batch(
+        "extremes",
+        vec![
+            vec![Value::Integer(9001), Value::Integer(i64::MAX), Value::Integer(1)],
+            vec![Value::Integer(9002), Value::Integer(i64::MAX - 1), Value::Integer(2)],
+            vec![Value::Integer(9003), Value::Integer(i64::MIN), Value::Integer(3)],
+            vec![Value::Integer(9004), Value::Null, Value::Integer(4)],
+        ],
+    )
+    .unwrap();
+
+    // TIME_BUCKET with width = i64::MAX on ts near and equal to i64::MAX (plus negative -1).
+    let max_w = i64::MAX;
+    assert_parity(
+        &mut db,
+        &format!(
+            "SELECT TIME_BUCKET({}, ts) AS b, COUNT(*) FROM extremes WHERE ts >= 0 GROUP BY b ORDER BY b",
+            max_w
+        ),
+        &format!(
+            "SELECT TIME_BUCKET({}, ts) AS b, COUNT(*) FROM extremes WHERE ts >= 0 AND (1 = 1 OR 0 = 1) GROUP BY b ORDER BY b",
+            max_w
+        ),
+    );
+    let max_buckets = rows(
+        &mut db,
+        &format!(
+            "SELECT TIME_BUCKET({}, ts) AS b, COUNT(*) FROM extremes WHERE ts >= 0 GROUP BY b ORDER BY b",
+            max_w
+        ),
+    );
+    assert_eq!(max_buckets.len(), 2);
+    assert_dbg!(max_buckets[0][0], Value::Integer(0));
+    assert_dbg!(max_buckets[1][0], Value::Integer(i64::MAX));
+
+    assert_parity(
+        &mut db,
+        &format!(
+            "SELECT TIME_BUCKET({}, ts) AS b, COUNT(*) FROM extremes WHERE ts >= -1 GROUP BY b ORDER BY b",
+            max_w
+        ),
+        &format!(
+            "SELECT TIME_BUCKET({}, ts) AS b, COUNT(*) FROM extremes WHERE ts >= -1 AND (1 = 1 OR 0 = 1) GROUP BY b ORDER BY b",
+            max_w
+        ),
+    );
+
+    // IntArith wrapping overflow on both dense and filtered selection-vector paths.
+    for expr in ["ts + 1", "ts - 1", "ts * -1"] {
+        assert_parity(
+            &mut db,
+            &format!(
+                "SELECT {} AS k, COUNT(*), SUM(v) FROM extremes GROUP BY k ORDER BY k",
+                expr
+            ),
+            &format!(
+                "SELECT {} AS k, COUNT(*), SUM(v) FROM extremes WHERE 1 = 1 OR 0 = 1 GROUP BY k ORDER BY k",
+                expr
+            ),
+        );
+        assert_parity(
+            &mut db,
+            &format!(
+                "SELECT {} AS k, COUNT(*), SUM(v) FROM extremes WHERE id > 10 GROUP BY k ORDER BY k",
+                expr
+            ),
+            &format!(
+                "SELECT {} AS k, COUNT(*), SUM(v) FROM extremes WHERE id > 10 AND (1 = 1 OR 0 = 1) GROUP BY k ORDER BY k",
+                expr
+            ),
+        );
+    }
+
+    drop(db);
+    cleanup(&p);
+}
+
+#[test]
+fn parity_first_last_real_special_floats_empty_and_all_null_ts() {
+    let p = temp_db("parity_first_last_real_edge");
+    let mut db = open_small_pages(&p);
+
+    // Empty table parity for global and grouped FIRST/LAST.
+    db.execute("CREATE TABLE empty_t (grp TEXT, ts REAL, v TEXT);")
+        .unwrap();
+    assert_parity(
+        &mut db,
+        "SELECT FIRST(v, ts), LAST(v, ts), COUNT(*) FROM empty_t",
+        "SELECT FIRST(v, ts), LAST(v, ts), COUNT(*) FROM empty_t WHERE 1 = 1 OR 0 = 1",
+    );
+    assert_dbg!(
+        rows(&mut db, "SELECT FIRST(v, ts), LAST(v, ts), COUNT(*) FROM empty_t"),
+        vec![vec![Value::Null, Value::Null, Value::Integer(0)]]
+    );
+    assert_parity(
+        &mut db,
+        "SELECT grp, FIRST(v, ts), LAST(v, ts) FROM empty_t GROUP BY grp ORDER BY grp",
+        "SELECT grp, FIRST(v, ts), LAST(v, ts) FROM empty_t WHERE 1 = 1 OR 0 = 1 GROUP BY grp ORDER BY grp",
+    );
+    assert!(
+        rows(
+            &mut db,
+            "SELECT grp, FIRST(v, ts), LAST(v, ts) FROM empty_t GROUP BY grp ORDER BY grp"
+        )
+        .is_empty()
+    );
+
+    // REAL timestamps with -0.0, +0.0, NaN, and an all-NULL ts group across multiple pages.
+    db.execute("CREATE TABLE real_ts (id INTEGER, grp TEXT, ts REAL, v TEXT);")
+        .unwrap();
+    let mut batch = Vec::new();
+    for id in 1..=260i64 {
+        let (grp, ts, v) = match id % 4 {
+            0 => {
+                let t = if (id / 4) % 2 == 0 { -0.0f64 } else { 0.0f64 };
+                ("zeros", Value::Real(t), format!("z-{}", id))
+            }
+            1 => {
+                let t = match (id / 4) % 5 {
+                    0 => Value::Real(f64::NAN),
+                    1 => Value::Real(-0.0),
+                    2 => Value::Real(0.0),
+                    3 => Value::Real(-1.5),
+                    _ => Value::Real(2.5),
+                };
+                ("nans", t, format!("n-{}", id))
+            }
+            2 => ("all_null_ts", Value::Null, format!("null-ts-{}", id)),
+            _ => {
+                let t = match (id / 4) % 4 {
+                    0 => Value::Null,
+                    1 => Value::Real(f64::NAN),
+                    2 => Value::Real(-0.0),
+                    _ => Value::Real(0.0),
+                };
+                ("mixed", t, format!("m-{}", id))
+            }
+        };
+        batch.push(vec![
+            Value::Integer(id),
+            Value::Text(grp.to_string()),
+            ts,
+            Value::Text(v),
+        ]);
+    }
+    db.insert_batch("real_ts", batch).unwrap();
+    db.execute("CHECKPOINT;").unwrap();
+    // Append unflushed hot-buffer rows with -0.0, +0.0, NaN, and NULL ts.
+    db.insert_batch(
+        "real_ts",
+        vec![
+            vec![
+                Value::Integer(9001),
+                Value::Text("zeros".into()),
+                Value::Real(-0.0),
+                Value::Text("hot-neg-zero".into()),
+            ],
+            vec![
+                Value::Integer(9002),
+                Value::Text("zeros".into()),
+                Value::Real(0.0),
+                Value::Text("hot-pos-zero".into()),
+            ],
+            vec![
+                Value::Integer(9003),
+                Value::Text("nans".into()),
+                Value::Real(f64::NAN),
+                Value::Text("hot-nan".into()),
+            ],
+            vec![
+                Value::Integer(9004),
+                Value::Text("all_null_ts".into()),
+                Value::Null,
+                Value::Text("hot-null-ts".into()),
+            ],
+        ],
+    )
+    .unwrap();
+
+    assert_parity(
+        &mut db,
+        "SELECT grp, FIRST(v, ts), LAST(v, ts), COUNT(*) FROM real_ts GROUP BY grp ORDER BY grp",
+        "SELECT grp, FIRST(v, ts), LAST(v, ts), COUNT(*) FROM real_ts WHERE 1 = 1 OR 0 = 1 GROUP BY grp ORDER BY grp",
+    );
+    assert_parity(
+        &mut db,
+        "SELECT FIRST(v, ts), LAST(v, ts), COUNT(*) FROM real_ts",
+        "SELECT FIRST(v, ts), LAST(v, ts), COUNT(*) FROM real_ts WHERE 1 = 1 OR 0 = 1",
+    );
+    assert_parity(
+        &mut db,
+        "SELECT grp, FIRST(v, ts), LAST(v, ts), COUNT(*) FROM real_ts WHERE id > 5 GROUP BY grp ORDER BY grp",
+        "SELECT grp, FIRST(v, ts), LAST(v, ts), COUNT(*) FROM real_ts WHERE id > 5 AND (1 = 1 OR 0 = 1) GROUP BY grp ORDER BY grp",
+    );
+
+    let grouped = rows(
+        &mut db,
+        "SELECT grp, FIRST(v, ts), LAST(v, ts) FROM real_ts GROUP BY grp ORDER BY grp",
+    );
+    let all_null_row = grouped
+        .iter()
+        .find(|r| matches!(&r[0], Value::Text(g) if g == "all_null_ts"))
+        .expect("missing all_null_ts group");
+    assert_dbg!(all_null_row[1], Value::Null);
+    assert_dbg!(all_null_row[2], Value::Null);
+
+    drop(db);
+    cleanup(&p);
+}
+
+#[test]
+fn direct_vector_api_guards_against_invalid_width_and_div_by_zero() {
+    use squishdb::vector::{
+        eval_int_arith_i64, eval_time_bucket_i64, ColumnBatch, ColumnVector, VecAggKind,
+        VecGroupKey, VecIntOp, VectorGroupTable,
+    };
+
+    // Direct helper checks return Err(Error::Sql(...)) instead of panicking.
+    for bad_w in [0i64, -1, -60, i64::MIN] {
+        let err = eval_time_bucket_i64(100, bad_w).unwrap_err();
+        assert!(err.to_string().contains("positive"), "{}", err);
+        let err_min = eval_time_bucket_i64(i64::MIN, bad_w).unwrap_err();
+        assert!(err_min.to_string().contains("positive"), "{}", err_min);
+    }
+    assert_eq!(eval_time_bucket_i64(i64::MAX, i64::MAX).unwrap(), i64::MAX);
+
+    let div0 = eval_int_arith_i64(42, VecIntOp::Div, 0).unwrap_err();
+    assert!(div0.to_string().contains("Division by zero"), "{}", div0);
+    let div0_zero = eval_int_arith_i64(0, VecIntOp::Div, 0).unwrap_err();
+    assert!(
+        div0_zero.to_string().contains("Division by zero"),
+        "{}",
+        div0_zero
+    );
+    let div_ovf = eval_int_arith_i64(i64::MIN, VecIntOp::Div, -1).unwrap_err();
+    assert!(div_ovf.to_string().contains("overflow"), "{}", div_ovf);
+    assert_eq!(
+        eval_int_arith_i64(i64::MAX, VecIntOp::Add, 1).unwrap(),
+        i64::MIN
+    );
+    assert_eq!(
+        eval_int_arith_i64(i64::MIN, VecIntOp::Sub, 1).unwrap(),
+        i64::MAX
+    );
+    assert_eq!(
+        eval_int_arith_i64(i64::MIN, VecIntOp::Mul, -1).unwrap(),
+        i64::MIN
+    );
+
+    // Direct VectorGroupTable callers also get Err instead of panicking on dense and sel paths.
+    let batch = ColumnBatch {
+        row_count: 3,
+        rowids: vec![1, 2, 3],
+        columns: vec![Some(ColumnVector::Int64 {
+            data: vec![10, 20, 30],
+            valid: None,
+        })],
+    };
+
+    for bad_key in [
+        VecGroupKey::TimeBucket { col: 0, width: 0 },
+        VecGroupKey::TimeBucket { col: 0, width: -10 },
+        VecGroupKey::IntArith {
+            col: 0,
+            op: VecIntOp::Div,
+            rhs: 0,
+        },
+    ] {
+        let mut dense_tbl = VectorGroupTable::new(vec![bad_key], vec![VecAggKind::CountStar]);
+        assert!(dense_tbl.ingest_batch(&batch, &[], None).is_err());
+
+        let mut sel_tbl = VectorGroupTable::new(vec![bad_key], vec![VecAggKind::CountStar]);
+        assert!(sel_tbl.ingest_batch(&batch, &[0], None).is_err());
+
+        let mut multi_tbl = VectorGroupTable::new(
+            vec![VecGroupKey::Column(0), bad_key],
+            vec![VecAggKind::CountStar],
+        );
+        assert!(multi_tbl.ingest_batch(&batch, &[], None).is_err());
+    }
+}
