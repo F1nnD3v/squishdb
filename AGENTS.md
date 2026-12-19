@@ -18,6 +18,7 @@ Every merge request or pull request must update the README benchmark charts befo
 ## Engineering rules
 
 - Make the smallest change that fully solves the task. Skip options, wrappers, and boilerplate nobody asked for.
+- When resolving `CHANGELOG.md` conflicts, keep each unreleased entry once under its original heading.
 - Reuse existing modules and patterns in the codebase. Keep pure-Rust dependencies minimal; do not introduce C toolchains or heavy crates when `std` solves the job.
 - Finish every caller, test, binding, and doc your change affects.
 - Every non-trivial feature or bug fix needs focused tests covering edge cases and crash or concurrency behavior where relevant.
