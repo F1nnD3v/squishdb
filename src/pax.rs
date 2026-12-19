@@ -16,8 +16,8 @@ use crate::types::{
 };
 use crate::vector::ColumnVector;
 
-/// Default rows per PAX page: balances strong intra-column compression with fast random access.
-pub const DEFAULT_PAGE_ROWS: usize = 4096;
+/// Default rows per PAX page: balances columnar compression density against random access and pruning.
+pub const DEFAULT_PAGE_ROWS: usize = 16_384;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -441,17 +441,8 @@ pub fn encode_pax_page(
         }
         zone_maps.push(ColumnZoneMap::from_value_refs(col_def.col_type, &col_refs));
 
-        let bloom = if !col_def.primary_key
-            && matches!(col_def.col_type, ColumnType::Integer | ColumnType::Text)
-            && !is_monotonic_refs(&col_refs)
-        {
-            BloomFilter::build_for_column_refs(&col_refs)
-        } else {
-            None
-        };
-        blooms.push(bloom);
-
         if Some(c_idx) == int_pk_col {
+            blooms.push(None);
             col_chunks.push(ColumnChunkMeta {
                 algo: CompressionAlgo::None,
                 raw_len: 0,
@@ -471,6 +462,20 @@ pub fn encode_pax_page(
         let (c_algo, stored_col) = compress_bytes(&raw_col, profile)?;
         let stored_col_len = u32::try_from(stored_col.len())
             .map_err(|_| Error::InvalidData("PAX column stored chunk exceeds 4 GiB".into()))?;
+
+        // Bound per-column Bloom filter overhead to at most ~6.25% of the compressed column chunk
+        // (with a 256-byte floor for small pages) so catalog metadata stays compact.
+        let bloom = if !col_def.primary_key
+            && matches!(col_def.col_type, ColumnType::Integer | ColumnType::Text)
+            && !is_monotonic_refs(&col_refs)
+        {
+            let budget = (stored_col.len() / 16).max(256);
+            BloomFilter::build_for_column_refs_budgeted(&col_refs, Some(budget))
+        } else {
+            None
+        };
+        blooms.push(bloom);
+
         let next_rel_off = rel_off
             .checked_add(stored_col_len)
             .ok_or_else(|| Error::InvalidData("PAX page payload exceeds 4 GiB".into()))?;

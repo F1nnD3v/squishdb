@@ -291,8 +291,15 @@ pub fn key_matches_spec(key: &[Value], spec: &BTreeScanSpec, desc: &[bool]) -> b
 }
 
 // ============================================================================
-// Per-Page Compact Bloom Filter (~6 bits/unique value -> ~5.6% FP rate)
+// Per-Page Compact Adaptive Bloom Filter
 // ============================================================================
+
+/// Maximum value byte length eligible for per-page Bloom filters (matches ColumnZoneMap).
+const BLOOM_MAX_VALUE_BYTES: usize = 64;
+/// Default upper cap per column-page Bloom filter when no chunk budget is provided.
+const BLOOM_DEFAULT_MAX_BYTES: usize = 8192;
+/// Minimum byte budget floor so small pages keep low false-positive rates.
+const BLOOM_MIN_BUDGET_BYTES: usize = 256;
 
 #[derive(Debug, Clone)]
 pub struct BloomFilter {
@@ -307,30 +314,93 @@ impl BloomFilter {
     }
 
     pub fn build_for_column_refs(values: &[&Value]) -> Option<Self> {
+        Self::build_for_column_refs_budgeted(values, None)
+    }
+
+    /// Builds an adaptive per-page Bloom filter when equality pruning is likely to pay off.
+    ///
+    /// Skips columns where Bloom filters bloat the catalog with little pruning benefit:
+    /// - values longer than 64 bytes (JSON payloads, articles, large blobs),
+    /// - fewer than 16 distinct values or heavily repeated low-cardinality columns (`uniq * 32 < non_null`),
+    /// - dense integer domains where >= 12.5% of `[min, max]` appears on the page (`span <= uniq * 8`),
+    /// - columns where the byte budget cannot provide at least 2 bits per distinct value.
+    pub fn build_for_column_refs_budgeted(
+        values: &[&Value],
+        max_bytes: Option<usize>,
+    ) -> Option<Self> {
         let mut uniq: HashSet<u64> = HashSet::new();
+        let mut non_null = 0usize;
+        let mut all_int = true;
+        let mut min_int = i64::MAX;
+        let mut max_int = i64::MIN;
+
         for &v in values {
-            if let Value::Blob(b) = v {
-                if b.len() > 256 {
-                    return None;
+            match v {
+                Value::Null => continue,
+                Value::Integer(i) => {
+                    if *i < min_int {
+                        min_int = *i;
+                    }
+                    if *i > max_int {
+                        max_int = *i;
+                    }
+                }
+                Value::Real(_) => {
+                    all_int = false;
+                }
+                Value::Text(s) => {
+                    if s.len() > BLOOM_MAX_VALUE_BYTES {
+                        return None;
+                    }
+                    all_int = false;
+                }
+                Value::Blob(b) => {
+                    if b.len() > BLOOM_MAX_VALUE_BYTES {
+                        return None;
+                    }
+                    all_int = false;
                 }
             }
-            if let Value::Text(s) = v {
-                if s.len() > 256 {
-                    return None;
-                }
-            }
+            non_null += 1;
             if let Some(h) = hash_value(v) {
                 uniq.insert(h);
             }
         }
-        if uniq.len() < 16 {
+
+        let n = uniq.len();
+        if n < 16 {
+            return None;
+        }
+        // Skip heavily repeated low-cardinality columns (< 3.125% distinct ratio).
+        if n.saturating_mul(32) < non_null {
+            return None;
+        }
+        // Skip dense integer ranges where zone maps already bound the domain and most in-range
+        // values are present on the page (>= 12.5% domain fill).
+        if all_int && min_int <= max_int {
+            let span = (max_int as i128 - min_int as i128) as u128 + 1;
+            if span <= (n as u128).saturating_mul(8) {
+                return None;
+            }
+        }
+
+        let budget_bytes = max_bytes
+            .unwrap_or(BLOOM_DEFAULT_MAX_BYTES)
+            .clamp(BLOOM_MIN_BUDGET_BYTES, BLOOM_DEFAULT_MAX_BYTES);
+        let budget_bits = budget_bytes * 8;
+        // Require at least 2 bits/key; below that the false-positive rate exceeds ~39%.
+        if budget_bits < n.saturating_mul(2) {
             return None;
         }
 
-        let num_bits = (uniq.len() * 6).max(64);
-        let num_bytes = num_bits.div_ceil(8);
+        let target_bpk = if n <= 512 { 6 } else { 4 };
+        let num_bits = (n * target_bpk).max(64).min(budget_bits);
+        let num_bytes = num_bits.div_ceil(8).min(budget_bytes);
         let total_bits = (num_bytes * 8) as u64;
-        let num_hashes: u8 = 4;
+        let actual_bpk = (total_bits as f64) / (n as f64);
+        let num_hashes = (actual_bpk * std::f64::consts::LN_2)
+            .round()
+            .clamp(1.0, 6.0) as u8;
         let mut bits = vec![0u8; num_bytes];
 
         for h in uniq {

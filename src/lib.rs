@@ -67,8 +67,8 @@ impl Default for DbOptions {
             page_rows: DEFAULT_PAGE_ROWS,
             compression: CompressionProfile::Balanced,
             sync_wal: false,
-            auto_checkpoint_rows: DEFAULT_PAGE_ROWS * 4,
-            cache_pages: 128,
+            auto_checkpoint_rows: DEFAULT_PAGE_ROWS * 2,
+            cache_pages: 64,
             index_cache_blocks: 64,
             parallel_workers: 0,
         }
@@ -2139,9 +2139,13 @@ impl Database {
 
         let pages = self.catalog.tables[t_idx].pages.clone();
 
-        // Parallel page scan for index build when >= 4 pages (1 File handle per shard, not per page!)
+        // Parallel page scan for index build when >= 4 pages or >= 2 pages with >= 16,384 rows
+        // (1 File handle per shard, not per page!).
+        let total_index_rows: usize = pages.iter().map(|p| p.row_count as usize).sum();
         let extracted: Vec<Result<Vec<(Vec<Value>, u64, u32)>>> =
-            if pages.len() >= 4 && self.pool.worker_count() > 1 {
+            if (pages.len() >= 4 || (pages.len() >= 2 && total_index_rows >= 16_384))
+                && self.pool.worker_count() > 1
+            {
                 let path = self.path.clone();
                 let schema_ref = &schema;
                 let needed_ref = &needed;
@@ -3863,7 +3867,13 @@ impl Database {
 
         // Parallel vectorized scan + partial aggregation across worker pool!
         let num_workers = self.pool.worker_count();
-        if candidate_indices.len() >= 4 && num_workers > 1 {
+        let cand_rows: usize = candidate_indices
+            .iter()
+            .map(|&pi| pages[pi].row_count as usize)
+            .sum();
+        if (candidate_indices.len() >= 4 || (candidate_indices.len() >= 2 && cand_rows >= 16_384))
+            && num_workers > 1
+        {
             let eff_workers = num_workers.min(candidate_indices.len());
             metrics.parallel_workers = eff_workers;
             let path = self.path.clone();
@@ -4193,13 +4203,17 @@ impl Database {
         let use_cache_fill = where_clause.is_some()
             && (allowed_locs.is_some()
                 || candidate_pages.len() * 2 < pages.len().max(1)
-                || pages.len() <= 2);
+                || pages.len() <= 4);
 
         let mut results = Vec::new();
 
-        // Parallel Sequential Scan & Filter when scanning >= 4 pages without cache-fill!
+        // Parallel Sequential Scan & Filter when scanning >= 4 pages (or >= 2 pages totaling >= 16,384 rows) without cache-fill!
         let num_workers = self.pool.worker_count();
-        if candidate_pages.len() >= 4
+        let cand_rows: usize = candidate_pages
+            .iter()
+            .map(|&(pi, _)| pages[pi].row_count as usize)
+            .sum();
+        if (candidate_pages.len() >= 4 || (candidate_pages.len() >= 2 && cand_rows >= 16_384))
             && num_workers > 1
             && !use_cache_fill
             && allowed_locs.is_none()
