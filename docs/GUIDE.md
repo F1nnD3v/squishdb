@@ -112,16 +112,16 @@ squishdb bench-lookup demo.sqdb < queries.sql
 use squishdb::{Database, DbOptions};
 use squishdb::pax::CompressionProfile;
 
-// Default: Balanced compression, 4,096 rows per page, buffered WAL
+// Default: Balanced compression, 16,384 rows per page, buffered WAL
 let mut db = Database::open("data.sqdb")?;
 
 // Strict durability, higher compression, and 4 parallel query workers
 let opts = DbOptions {
-    page_rows: 4096,
+    page_rows: 16_384,
     compression: CompressionProfile::Max,
     sync_wal: true,
-    auto_checkpoint_rows: 16384,
-    cache_pages: 128,
+    auto_checkpoint_rows: 32_768,
+    cache_pages: 64,
     index_cache_blocks: 64,
     parallel_workers: 4,
 };
@@ -307,7 +307,7 @@ BACKUP TO 'snapshot.sqdb';         -- atomic online backup
 
 ## Compression tips
 
-SquishDB picks the smallest lossless codec per column per 4,096-row page, so default tables compress well already. Four choices push files from 6x smaller into the 10x to 20x range:
+SquishDB picks the smallest lossless codec per column per 16,384-row page, so default tables compress well already. Four choices push files from 6x smaller into the 10x to 20x range:
 
 1. **Cluster on low-cardinality columns first, then timestamp.** For example, `CLUSTER BY (device_id, ts)` or `CLUSTER BY (service, level, ts)`. Grouping identical prefixes together improves Delta, RLE, front-coded dictionaries, and zone-map page pruning at the same time. Run `VACUUM;` after loading unsorted data.
 2. **Use `INTEGER PRIMARY KEY`.** SquishDB maps it directly onto the page's internal delta-encoded `rowid` stream, so that column takes zero extra bytes on disk.
@@ -316,7 +316,7 @@ SquishDB picks the smallest lossless codec per column per 4,096-row page, so def
    - `CompressionProfile::Max`: strongest compression for archival tables, roughly 5% to 15% smaller on text and JSON at higher write CPU cost.
    - `CompressionProfile::Fast`: Zlib fast mode for write-heavy workloads.
    - `CompressionProfile::None`: columnar encodings only (Delta, FOR, RLE, Dictionary) with no general-purpose compressor.
-4. **Run `CHECKPOINT;` after bulk writes.** Uncheckpointed rows sit uncompressed in `.sqdb-wal` until `auto_checkpoint_rows` (default 16,384) or an explicit `CHECKPOINT;`.
+4. **Run `CHECKPOINT;` after bulk writes.** Uncheckpointed rows sit uncompressed in `.sqdb-wal` until `auto_checkpoint_rows` (default 32,768) or an explicit `CHECKPOINT;`.
 
 ## Files, locking, and durability
 
