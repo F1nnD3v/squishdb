@@ -3714,6 +3714,57 @@ fn alias_matches(table: &Option<String>, base_alias: &str) -> bool {
     }
 }
 
+fn compile_vec_cmp(
+    col_type: ColumnType,
+    ci: usize,
+    cmp: BinOp,
+    lit: &Value,
+) -> Option<VecFilter> {
+    match (col_type, cmp, lit) {
+        (ColumnType::Text, BinOp::Eq, Value::Text(s)) => Some(VecFilter::EqStr(ci, s.clone())),
+        (ColumnType::Text, BinOp::Ge, Value::Text(s)) => Some(VecFilter::GeStr(ci, s.clone())),
+        (ColumnType::Text, BinOp::Le, Value::Text(s)) => Some(VecFilter::LeStr(ci, s.clone())),
+        (ColumnType::Integer, BinOp::Eq, Value::Integer(v)) => Some(VecFilter::EqInt(ci, *v)),
+        (ColumnType::Integer, BinOp::Gt, Value::Integer(v)) => Some(VecFilter::GtInt(ci, *v)),
+        (ColumnType::Integer, BinOp::Ge, Value::Integer(v)) => Some(VecFilter::GeInt(ci, *v)),
+        (ColumnType::Integer, BinOp::Lt, Value::Integer(v)) => Some(VecFilter::LtInt(ci, *v)),
+        (ColumnType::Integer, BinOp::Le, Value::Integer(v)) => Some(VecFilter::LeInt(ci, *v)),
+        (ColumnType::Real, BinOp::Gt, Value::Real(v)) if !v.is_nan() => {
+            Some(VecFilter::GtReal(ci, *v))
+        }
+        (ColumnType::Real, BinOp::Gt, Value::Integer(v))
+            if Value::Integer(*v).sql_cmp(&Value::Real(*v as f64)).is_eq() =>
+        {
+            Some(VecFilter::GtReal(ci, *v as f64))
+        }
+        (ColumnType::Real, BinOp::Ge, Value::Real(v)) if !v.is_nan() => {
+            Some(VecFilter::GeReal(ci, *v))
+        }
+        (ColumnType::Real, BinOp::Ge, Value::Integer(v))
+            if Value::Integer(*v).sql_cmp(&Value::Real(*v as f64)).is_eq() =>
+        {
+            Some(VecFilter::GeReal(ci, *v as f64))
+        }
+        (ColumnType::Real, BinOp::Lt, Value::Real(v)) if !v.is_nan() => {
+            Some(VecFilter::LtReal(ci, *v))
+        }
+        (ColumnType::Real, BinOp::Lt, Value::Integer(v))
+            if Value::Integer(*v).sql_cmp(&Value::Real(*v as f64)).is_eq() =>
+        {
+            Some(VecFilter::LtReal(ci, *v as f64))
+        }
+        (ColumnType::Real, BinOp::Le, Value::Real(v)) if !v.is_nan() => {
+            Some(VecFilter::LeReal(ci, *v))
+        }
+        (ColumnType::Real, BinOp::Le, Value::Integer(v))
+            if Value::Integer(*v).sql_cmp(&Value::Real(*v as f64)).is_eq() =>
+        {
+            Some(VecFilter::LeReal(ci, *v as f64))
+        }
+        _ => None,
+    }
+}
+
 fn compile_vec_filter(expr: &Expr, schema: &TableSchema, base_alias: &str) -> Option<VecFilter> {
     match expr {
         Expr::Binary {
@@ -3747,43 +3798,27 @@ fn compile_vec_filter(expr: &Expr, schema: &TableSchema, base_alias: &str) -> Op
                 _ => return None,
             };
             let ci = schema.col_index(col_name)?;
-            match (schema.columns[ci].col_type, cmp, lit) {
-                (ColumnType::Text, BinOp::Eq, Value::Text(s)) => {
-                    Some(VecFilter::EqStr(ci, s.clone()))
-                }
-                (ColumnType::Integer, BinOp::Eq, Value::Integer(v)) => {
-                    Some(VecFilter::EqInt(ci, *v))
-                }
-                (ColumnType::Integer, BinOp::Gt, Value::Integer(v)) => {
-                    Some(VecFilter::GtInt(ci, *v))
-                }
-                (ColumnType::Integer, BinOp::Ge, Value::Integer(v)) => {
-                    Some(VecFilter::GeInt(ci, *v))
-                }
-                (ColumnType::Integer, BinOp::Lt, Value::Integer(v)) => {
-                    Some(VecFilter::LtInt(ci, *v))
-                }
-                (ColumnType::Integer, BinOp::Le, Value::Integer(v)) => {
-                    Some(VecFilter::LeInt(ci, *v))
-                }
-                (ColumnType::Real, BinOp::Gt, Value::Real(v)) if !v.is_nan() => {
-                    Some(VecFilter::GtReal(ci, *v))
-                }
-                (ColumnType::Real, BinOp::Gt, Value::Integer(v))
-                    if Value::Integer(*v).sql_cmp(&Value::Real(*v as f64)).is_eq() =>
-                {
-                    Some(VecFilter::GtReal(ci, *v as f64))
-                }
-                (ColumnType::Real, BinOp::Lt, Value::Real(v)) if !v.is_nan() => {
-                    Some(VecFilter::LtReal(ci, *v))
-                }
-                (ColumnType::Real, BinOp::Lt, Value::Integer(v))
-                    if Value::Integer(*v).sql_cmp(&Value::Real(*v as f64)).is_eq() =>
-                {
-                    Some(VecFilter::LtReal(ci, *v as f64))
-                }
-                _ => None,
+            compile_vec_cmp(schema.columns[ci].col_type, ci, cmp, lit)
+        }
+        Expr::Between {
+            expr,
+            low,
+            high,
+            negated: false,
+        } => {
+            let (Expr::Column { table, name }, Expr::Literal(lv), Expr::Literal(hv)) =
+                (expr.as_ref(), low.as_ref(), high.as_ref())
+            else {
+                return None;
+            };
+            if !alias_matches(table, base_alias) || lv.is_null() || hv.is_null() {
+                return None;
             }
+            let ci = schema.col_index(name)?;
+            let col_type = schema.columns[ci].col_type;
+            let lo = compile_vec_cmp(col_type, ci, BinOp::Ge, lv)?;
+            let hi = compile_vec_cmp(col_type, ci, BinOp::Le, hv)?;
+            Some(VecFilter::And(Box::new(lo), Box::new(hi)))
         }
         _ => None,
     }
