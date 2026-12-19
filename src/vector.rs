@@ -1,10 +1,187 @@
 use std::collections::HashMap;
+use std::hash::{BuildHasher, Hasher};
 
 use crate::index::{hash_blob, hash_f64, hash_i64, hash_str, hash_value, splitmix64};
 use crate::types::{ColumnType, Value};
 
+// ============================================================================
+// Fast Non-Cryptographic Hashing (for internal GROUP BY hash tables only)
+// ============================================================================
+
+#[inline]
+fn fast_hash_bytes(bytes: &[u8]) -> u64 {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+    let len = bytes.len();
+    let mut h = (len as u64).wrapping_mul(K);
+    let mut i = 0;
+    while i + 8 <= len {
+        let word = u64::from_ne_bytes([
+            bytes[i],
+            bytes[i + 1],
+            bytes[i + 2],
+            bytes[i + 3],
+            bytes[i + 4],
+            bytes[i + 5],
+            bytes[i + 6],
+            bytes[i + 7],
+        ]);
+        h = (h.rotate_left(5) ^ word).wrapping_mul(K);
+        i += 8;
+    }
+    if i + 4 <= len {
+        let word = u32::from_ne_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]) as u64;
+        h = (h.rotate_left(5) ^ word).wrapping_mul(K);
+        i += 4;
+    }
+    if i + 2 <= len {
+        let word = u16::from_ne_bytes([bytes[i], bytes[i + 1]]) as u64;
+        h = (h.rotate_left(5) ^ word).wrapping_mul(K);
+        i += 2;
+    }
+    if i < len {
+        h = (h.rotate_left(5) ^ (bytes[i] as u64)).wrapping_mul(K);
+    }
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    h ^= h >> 33;
+    h
+}
+
+#[inline]
+fn fast_hash_i64(v: i64) -> u64 {
+    splitmix64(v as u64)
+}
+
+#[derive(Default, Clone, Copy)]
+struct IdentityU64Hasher(u64);
+
+impl Hasher for IdentityU64Hasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        self.0 = fast_hash_bytes(bytes);
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = i;
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+struct IdentityBuildHasher;
+
+impl BuildHasher for IdentityBuildHasher {
+    type Hasher = IdentityU64Hasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        IdentityU64Hasher(0)
+    }
+}
+
+// ============================================================================
+// Contiguous Arrow-Style UTF-8 Text Buffer (zero per-string heap allocations)
+// ============================================================================
+
+#[derive(Debug, Clone)]
+pub struct TextBuffer {
+    data: String,
+    offsets: Vec<usize>,
+}
+
+impl TextBuffer {
+    pub fn empty() -> Self {
+        TextBuffer {
+            data: String::new(),
+            offsets: vec![0],
+        }
+    }
+
+    pub fn from_single(s: String) -> Self {
+        let len = s.len();
+        TextBuffer {
+            data: s,
+            offsets: vec![0, len],
+        }
+    }
+
+    pub fn from_raw_parts(data: String, offsets: Vec<usize>) -> Self {
+        debug_assert!(!offsets.is_empty() && offsets[0] == 0);
+        debug_assert_eq!(*offsets.last().unwrap(), data.len());
+        TextBuffer { data, offsets }
+    }
+
+    pub fn with_capacity(count: usize, bytes: usize) -> Self {
+        let mut offsets = Vec::with_capacity(count + 1);
+        offsets.push(0);
+        TextBuffer {
+            data: String::with_capacity(bytes),
+            offsets,
+        }
+    }
+
+    #[inline]
+    pub fn push(&mut self, s: &str) {
+        self.data.push_str(s);
+        self.offsets.push(self.data.len());
+    }
+
+    #[inline]
+    pub fn push_empty(&mut self) {
+        self.offsets.push(self.data.len());
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.offsets.len().saturating_sub(1)
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    pub fn byte_len(&self) -> usize {
+        self.data.len()
+    }
+
+    #[inline]
+    pub fn get(&self, idx: usize) -> Option<&str> {
+        let start = *self.offsets.get(idx)?;
+        let end = *self.offsets.get(idx + 1)?;
+        Some(&self.data[start..end])
+    }
+
+    #[inline]
+    pub fn as_str_at(&self, idx: usize) -> &str {
+        let start = self.offsets[idx];
+        let end = self.offsets[idx + 1];
+        &self.data[start..end]
+    }
+
+    #[inline]
+    pub fn position(&self, target: &str) -> Option<usize> {
+        let target_bytes = target.as_bytes();
+        let data_bytes = self.data.as_bytes();
+        for i in 0..self.len() {
+            let s = self.offsets[i];
+            let e = self.offsets[i + 1];
+            if &data_bytes[s..e] == target_bytes {
+                return Some(i);
+            }
+        }
+        None
+    }
+}
+
 /// Typed columnar array for a single column inside a decoded PAX page.
-/// Supports dictionary-native `DictText` for zero-String-allocation filtering & flat-array GROUP BY!
+/// Supports dictionary-native `DictText` and contiguous `TextBuffer` for zero per-row String allocations.
 #[derive(Debug, Clone)]
 pub enum ColumnVector {
     Int64 {
@@ -15,14 +192,15 @@ pub enum ColumnVector {
         data: Vec<f64>,
         valid: Option<Vec<bool>>,
     },
-    /// Native dictionary-encoded text vector: ZERO per-row String heap allocations!
+    /// Native dictionary-encoded text vector backed by a contiguous `TextBuffer`.
     DictText {
-        dict: Vec<String>,
+        dict: TextBuffer,
         codes: Vec<u32>,
         valid: Option<Vec<bool>>,
     },
+    /// Contiguous raw text vector backed by a single `TextBuffer`.
     Text {
-        data: Vec<String>,
+        data: TextBuffer,
         valid: Option<Vec<bool>>,
     },
     Blob {
@@ -100,7 +278,14 @@ impl ColumnVector {
                 ColumnVector::Float64 { data, valid }
             }
             ColumnType::Text => {
-                let mut data = Vec::with_capacity(n);
+                let total_bytes: usize = values
+                    .iter()
+                    .map(|v| match v {
+                        Value::Text(s) => s.len(),
+                        _ => 0,
+                    })
+                    .sum();
+                let mut data = TextBuffer::with_capacity(n, total_bytes);
                 let mut valid = if has_invalid {
                     Some(Vec::with_capacity(n))
                 } else {
@@ -109,13 +294,13 @@ impl ColumnVector {
                 for v in values {
                     match v {
                         Value::Text(s) => {
-                            data.push(s);
+                            data.push(&s);
                             if let Some(ref mut bm) = valid {
                                 bm.push(true);
                             }
                         }
                         _ => {
-                            data.push(String::new());
+                            data.push_empty();
                             if let Some(ref mut bm) = valid {
                                 bm.push(false);
                             }
@@ -175,12 +360,12 @@ impl ColumnVector {
                 valid: Some(vec![false; row_count]),
             },
             (ColumnType::Text, Some(Value::Text(s))) => ColumnVector::DictText {
-                dict: vec![s.clone()],
+                dict: TextBuffer::from_single(s.clone()),
                 codes: vec![0; row_count],
                 valid: None,
             },
             (ColumnType::Text, _) => ColumnVector::DictText {
-                dict: Vec::new(),
+                dict: TextBuffer::empty(),
                 codes: vec![0; row_count],
                 valid: Some(vec![false; row_count]),
             },
@@ -235,9 +420,9 @@ impl ColumnVector {
             ColumnVector::Float64 { data, .. } => Value::Real(data[row]),
             ColumnVector::DictText { dict, codes, .. } => dict
                 .get(codes[row] as usize)
-                .map(|s| Value::Text(s.clone()))
+                .map(|s| Value::Text(s.to_owned()))
                 .unwrap_or(Value::Null),
-            ColumnVector::Text { data, .. } => Value::Text(data[row].clone()),
+            ColumnVector::Text { data, .. } => Value::Text(data.as_str_at(row).to_owned()),
             ColumnVector::Blob { data, .. } => Value::Blob(data[row].clone()),
         }
     }
@@ -258,8 +443,8 @@ impl ColumnVector {
             }
             (ColumnVector::DictText { dict, codes, .. }, Value::Text(s)) => dict
                 .get(codes[row] as usize)
-                .is_some_and(|d| d.as_str() == s.as_str()),
-            (ColumnVector::Text { data, .. }, Value::Text(s)) => data[row].as_str() == s.as_str(),
+                .is_some_and(|d| d == s.as_str()),
+            (ColumnVector::Text { data, .. }, Value::Text(s)) => data.as_str_at(row) == s.as_str(),
             (ColumnVector::Blob { data, .. }, Value::Blob(b)) => {
                 data[row].as_slice() == b.as_slice()
             }
@@ -277,9 +462,11 @@ impl ColumnVector {
             }
             (ColumnVector::DictText { dict, codes, .. }, Value::Text(b)) => dict
                 .get(codes[row] as usize)
-                .map(|s| s.as_str().cmp(b.as_str()))
+                .map(|s| s.cmp(b.as_str()))
                 .unwrap_or(std::cmp::Ordering::Less),
-            (ColumnVector::Text { data, .. }, Value::Text(b)) => data[row].as_str().cmp(b.as_str()),
+            (ColumnVector::Text { data, .. }, Value::Text(b)) => {
+                data.as_str_at(row).cmp(b.as_str())
+            }
             (ColumnVector::Blob { data, .. }, Value::Blob(b)) => {
                 data[row].as_slice().cmp(b.as_slice())
             }
@@ -311,9 +498,9 @@ impl ColumnVector {
             ColumnVector::Float64 { data, .. } => hash_f64(data[row]),
             ColumnVector::DictText { dict, codes, .. } => dict
                 .get(codes[row] as usize)
-                .map(|s| hash_str(s))
+                .map(hash_str)
                 .unwrap_or(NULL_HASH),
-            ColumnVector::Text { data, .. } => hash_str(&data[row]),
+            ColumnVector::Text { data, .. } => hash_str(data.as_str_at(row)),
             ColumnVector::Blob { data, .. } => hash_blob(&data[row]),
         }
     }
@@ -335,7 +522,7 @@ fn hash_value_tuple(vals: &[Value]) -> u64 {
     acc
 }
 
-/// Decoded columnar batch for a single PAX page (zero row transposition!).
+/// Decoded columnar batch for a single PAX page (zero row transposition).
 #[derive(Debug)]
 pub struct ColumnBatch {
     pub row_count: usize,
@@ -344,7 +531,7 @@ pub struct ColumnBatch {
 }
 
 // ============================================================================
-// Vectorized Streaming Hash Aggregator (with Dictionary-Code Flat-Array Fast Path!)
+// Vectorized Aggregate Accumulators (Scalar + Columnar Slab)
 // ============================================================================
 
 #[derive(Debug, Clone, Copy)]
@@ -718,7 +905,1440 @@ impl VecAggAcc {
     }
 }
 
-/// Vectorized filter predicate (automatically resolves dictionary codes ONCE per batch!).
+// ============================================================================
+// Columnar Accumulator Storage (eliminates per-group Vec<VecAggAcc> heap allocs)
+// ============================================================================
+
+#[inline]
+fn f64_sql_lt(v: f64, cur: f64) -> bool {
+    if v < cur {
+        true
+    } else {
+        cur.is_nan() && !v.is_nan()
+    }
+}
+
+#[inline]
+fn f64_sql_gt(v: f64, cur: f64) -> bool {
+    if v > cur {
+        true
+    } else {
+        v.is_nan() && !cur.is_nan()
+    }
+}
+
+#[derive(Debug, Clone)]
+enum SumCol {
+    Empty(usize),
+    Int {
+        has: Vec<u8>,
+        sum: Vec<i64>,
+    },
+    Real {
+        has: Vec<u8>,
+        sum: Vec<f64>,
+    },
+    Mixed {
+        has: Vec<u8>,
+        is_real: Vec<u8>,
+        sum_i: Vec<i64>,
+        sum_f: Vec<f64>,
+    },
+}
+
+impl SumCol {
+    #[inline]
+    fn resize_empty(&mut self, new_len: usize) {
+        match self {
+            SumCol::Empty(n) => *n = new_len,
+            SumCol::Int { has, sum } => {
+                has.resize(new_len, 0);
+                sum.resize(new_len, 0);
+            }
+            SumCol::Real { has, sum } => {
+                has.resize(new_len, 0);
+                sum.resize(new_len, 0.0);
+            }
+            SumCol::Mixed {
+                has,
+                is_real,
+                sum_i,
+                sum_f,
+            } => {
+                has.resize(new_len, 0);
+                is_real.resize(new_len, 0);
+                sum_i.resize(new_len, 0);
+                sum_f.resize(new_len, 0.0);
+            }
+        }
+    }
+
+    fn ensure_int(&mut self) {
+        match self {
+            SumCol::Empty(n) => {
+                let len = *n;
+                *self = SumCol::Int {
+                    has: vec![0; len],
+                    sum: vec![0; len],
+                };
+            }
+            SumCol::Real { has, sum } => {
+                let len = has.len();
+                let mut is_real = Vec::with_capacity(len);
+                for &h in has.iter() {
+                    is_real.push(h);
+                }
+                let has_owned = std::mem::take(has);
+                let sum_f = std::mem::take(sum);
+                *self = SumCol::Mixed {
+                    has: has_owned,
+                    is_real,
+                    sum_i: vec![0; len],
+                    sum_f,
+                };
+            }
+            SumCol::Int { .. } | SumCol::Mixed { .. } => {}
+        }
+    }
+
+    fn ensure_real(&mut self) {
+        match self {
+            SumCol::Empty(n) => {
+                let len = *n;
+                *self = SumCol::Real {
+                    has: vec![0; len],
+                    sum: vec![0.0; len],
+                };
+            }
+            SumCol::Int { has, sum } => {
+                let len = has.len();
+                let has_owned = std::mem::take(has);
+                let sum_i = std::mem::take(sum);
+                *self = SumCol::Mixed {
+                    has: has_owned,
+                    is_real: vec![0; len],
+                    sum_i,
+                    sum_f: vec![0.0; len],
+                };
+            }
+            SumCol::Real { .. } | SumCol::Mixed { .. } => {}
+        }
+    }
+
+    fn ensure_mixed(&mut self) {
+        match self {
+            SumCol::Empty(n) => {
+                let len = *n;
+                *self = SumCol::Mixed {
+                    has: vec![0; len],
+                    is_real: vec![0; len],
+                    sum_i: vec![0; len],
+                    sum_f: vec![0.0; len],
+                };
+            }
+            SumCol::Int { has, sum } => {
+                let len = has.len();
+                let has_owned = std::mem::take(has);
+                let sum_i = std::mem::take(sum);
+                *self = SumCol::Mixed {
+                    has: has_owned,
+                    is_real: vec![0; len],
+                    sum_i,
+                    sum_f: vec![0.0; len],
+                };
+            }
+            SumCol::Real { has, sum } => {
+                let len = has.len();
+                let is_real = has.clone();
+                let has_owned = std::mem::take(has);
+                let sum_f = std::mem::take(sum);
+                *self = SumCol::Mixed {
+                    has: has_owned,
+                    is_real,
+                    sum_i: vec![0; len],
+                    sum_f,
+                };
+            }
+            SumCol::Mixed { .. } => {}
+        }
+    }
+
+    #[inline]
+    fn finalize_at(&self, gid: usize) -> Value {
+        match self {
+            SumCol::Empty(_) => Value::Null,
+            SumCol::Int { has, sum } => {
+                if has[gid] == 0 {
+                    Value::Null
+                } else {
+                    Value::Integer(sum[gid])
+                }
+            }
+            SumCol::Real { has, sum } => {
+                if has[gid] == 0 {
+                    Value::Null
+                } else {
+                    Value::Real(sum[gid])
+                }
+            }
+            SumCol::Mixed {
+                has,
+                is_real,
+                sum_i,
+                sum_f,
+            } => {
+                if has[gid] == 0 {
+                    Value::Null
+                } else if is_real[gid] != 0 {
+                    Value::Real(sum_f[gid])
+                } else {
+                    Value::Integer(sum_i[gid])
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum MinMaxCol {
+    Empty(usize),
+    Int64 { has: Vec<u8>, val: Vec<i64> },
+    Float64 { has: Vec<u8>, val: Vec<f64> },
+    General(Vec<Option<Value>>),
+}
+
+impl MinMaxCol {
+    #[inline]
+    fn resize_empty(&mut self, new_len: usize) {
+        match self {
+            MinMaxCol::Empty(n) => *n = new_len,
+            MinMaxCol::Int64 { has, val } => {
+                has.resize(new_len, 0);
+                val.resize(new_len, 0);
+            }
+            MinMaxCol::Float64 { has, val } => {
+                has.resize(new_len, 0);
+                val.resize(new_len, 0.0);
+            }
+            MinMaxCol::General(v) => v.resize(new_len, None),
+        }
+    }
+
+    fn upgrade_to_general(&mut self) {
+        match self {
+            MinMaxCol::Empty(n) => {
+                *self = MinMaxCol::General(vec![None; *n]);
+            }
+            MinMaxCol::Int64 { has, val } => {
+                let mut g = Vec::with_capacity(has.len());
+                for (&h, &v) in has.iter().zip(val.iter()) {
+                    g.push(if h != 0 { Some(Value::Integer(v)) } else { None });
+                }
+                *self = MinMaxCol::General(g);
+            }
+            MinMaxCol::Float64 { has, val } => {
+                let mut g = Vec::with_capacity(has.len());
+                for (&h, &v) in has.iter().zip(val.iter()) {
+                    g.push(if h != 0 { Some(Value::Real(v)) } else { None });
+                }
+                *self = MinMaxCol::General(g);
+            }
+            MinMaxCol::General(_) => {}
+        }
+    }
+
+    #[inline]
+    fn finalize_at(&self, gid: usize) -> Value {
+        match self {
+            MinMaxCol::Empty(_) => Value::Null,
+            MinMaxCol::Int64 { has, val } => {
+                if has[gid] == 0 {
+                    Value::Null
+                } else {
+                    Value::Integer(val[gid])
+                }
+            }
+            MinMaxCol::Float64 { has, val } => {
+                if has[gid] == 0 {
+                    Value::Null
+                } else {
+                    Value::Real(val[gid])
+                }
+            }
+            MinMaxCol::General(v) => v[gid].clone().unwrap_or(Value::Null),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum VecAggCol {
+    Count(Vec<i64>),
+    Sum(SumCol),
+    Avg { cnt: Vec<u64>, sum: Vec<f64> },
+    Min(MinMaxCol),
+    Max(MinMaxCol),
+}
+
+const NULL_GID: u32 = u32::MAX;
+
+impl VecAggCol {
+    fn new(kind: VecAggKind) -> Self {
+        match kind {
+            VecAggKind::CountStar | VecAggKind::Count(_) => VecAggCol::Count(Vec::new()),
+            VecAggKind::Sum(_) => VecAggCol::Sum(SumCol::Empty(0)),
+            VecAggKind::Avg(_) => VecAggCol::Avg {
+                cnt: Vec::new(),
+                sum: Vec::new(),
+            },
+            VecAggKind::Min(_) => VecAggCol::Min(MinMaxCol::Empty(0)),
+            VecAggKind::Max(_) => VecAggCol::Max(MinMaxCol::Empty(0)),
+        }
+    }
+
+    #[inline]
+    fn resize_empty(&mut self, new_len: usize) {
+        match self {
+            VecAggCol::Count(c) => c.resize(new_len, 0),
+            VecAggCol::Sum(s) => s.resize_empty(new_len),
+            VecAggCol::Avg { cnt, sum } => {
+                cnt.resize(new_len, 0);
+                sum.resize(new_len, 0.0);
+            }
+            VecAggCol::Min(m) | VecAggCol::Max(m) => m.resize_empty(new_len),
+        }
+    }
+
+    #[inline]
+    fn finalize_at(&self, gid: usize) -> Value {
+        match self {
+            VecAggCol::Count(c) => Value::Integer(c[gid]),
+            VecAggCol::Sum(s) => s.finalize_at(gid),
+            VecAggCol::Avg { cnt, sum } => {
+                let c = cnt[gid];
+                if c == 0 {
+                    Value::Null
+                } else {
+                    Value::Real(sum[gid] / (c as f64))
+                }
+            }
+            VecAggCol::Min(m) | VecAggCol::Max(m) => m.finalize_at(gid),
+        }
+    }
+
+    fn update_rows(
+        &mut self,
+        kind: VecAggKind,
+        batch: &ColumnBatch,
+        sel: Option<&[usize]>,
+        row_gids: &[u32],
+        has_null: bool,
+        mut null_acc: Option<&mut VecAggAcc>,
+    ) {
+        match (self, kind) {
+            (VecAggCol::Count(counts), VecAggKind::CountStar) => {
+                if !has_null {
+                    for &gid in row_gids {
+                        counts[gid as usize] += 1;
+                    }
+                } else {
+                    let mut nc = 0i64;
+                    for &gid in row_gids {
+                        if gid == NULL_GID {
+                            nc += 1;
+                        } else {
+                            counts[gid as usize] += 1;
+                        }
+                    }
+                    if let Some(VecAggAcc::Count(c)) = null_acc {
+                        *c += nc;
+                    }
+                }
+            }
+            (VecAggCol::Count(counts), VecAggKind::Count(ci)) => {
+                let Some(ref cv) = batch.columns[ci] else {
+                    return;
+                };
+                let valid = match cv {
+                    ColumnVector::Int64 { valid, .. }
+                    | ColumnVector::Float64 { valid, .. }
+                    | ColumnVector::DictText { valid, .. }
+                    | ColumnVector::Text { valid, .. }
+                    | ColumnVector::Blob { valid, .. } => valid.as_deref(),
+                };
+                match (valid, sel, has_null) {
+                    (None, _, false) => {
+                        for &gid in row_gids {
+                            counts[gid as usize] += 1;
+                        }
+                    }
+                    (None, _, true) => {
+                        let mut nc = 0i64;
+                        for &gid in row_gids {
+                            if gid == NULL_GID {
+                                nc += 1;
+                            } else {
+                                counts[gid as usize] += 1;
+                            }
+                        }
+                        if let Some(VecAggAcc::Count(c)) = null_acc {
+                            *c += nc;
+                        }
+                    }
+                    (Some(bm), None, false) => {
+                        for (&ok, &gid) in bm.iter().zip(row_gids) {
+                            if ok {
+                                counts[gid as usize] += 1;
+                            }
+                        }
+                    }
+                    (Some(bm), None, true) => {
+                        let mut nc = 0i64;
+                        for (&ok, &gid) in bm.iter().zip(row_gids) {
+                            if ok {
+                                if gid == NULL_GID {
+                                    nc += 1;
+                                } else {
+                                    counts[gid as usize] += 1;
+                                }
+                            }
+                        }
+                        if let Some(VecAggAcc::Count(c)) = null_acc {
+                            *c += nc;
+                        }
+                    }
+                    (Some(bm), Some(rows), false) => {
+                        for (&row, &gid) in rows.iter().zip(row_gids) {
+                            if bm[row] {
+                                counts[gid as usize] += 1;
+                            }
+                        }
+                    }
+                    (Some(bm), Some(rows), true) => {
+                        let mut nc = 0i64;
+                        for (&row, &gid) in rows.iter().zip(row_gids) {
+                            if bm[row] {
+                                if gid == NULL_GID {
+                                    nc += 1;
+                                } else {
+                                    counts[gid as usize] += 1;
+                                }
+                            }
+                        }
+                        if let Some(VecAggAcc::Count(c)) = null_acc {
+                            *c += nc;
+                        }
+                    }
+                }
+            }
+            (VecAggCol::Sum(sum_col), VecAggKind::Sum(ci)) => {
+                let Some(ref cv) = batch.columns[ci] else {
+                    return;
+                };
+                match cv {
+                    ColumnVector::Int64 { data, valid } => {
+                        sum_col.ensure_int();
+                        match sum_col {
+                            SumCol::Int { has, sum } => {
+                                macro_rules! run_int_sum {
+                                    ($iter:expr) => {
+                                        for (row, &gid) in $iter {
+                                            let v = data[row];
+                                            if gid == NULL_GID {
+                                                if let Some(ref mut na) = null_acc {
+                                                    na.update_batch(kind, batch, row);
+                                                }
+                                            } else {
+                                                let g = gid as usize;
+                                                has[g] = 1;
+                                                sum[g] = sum[g].wrapping_add(v);
+                                            }
+                                        }
+                                    };
+                                }
+                                match (valid.as_deref(), sel, has_null) {
+                                    (None, None, false) => {
+                                        for (&v, &gid) in data.iter().zip(row_gids) {
+                                            let g = gid as usize;
+                                            has[g] = 1;
+                                            sum[g] = sum[g].wrapping_add(v);
+                                        }
+                                    }
+                                    (Some(bm), None, false) => {
+                                        for ((&v, &ok), &gid) in
+                                            data.iter().zip(bm.iter()).zip(row_gids)
+                                        {
+                                            if ok {
+                                                let g = gid as usize;
+                                                has[g] = 1;
+                                                sum[g] = sum[g].wrapping_add(v);
+                                            }
+                                        }
+                                    }
+                                    (None, Some(rows), false) => {
+                                        for (&row, &gid) in rows.iter().zip(row_gids) {
+                                            let g = gid as usize;
+                                            has[g] = 1;
+                                            sum[g] = sum[g].wrapping_add(data[row]);
+                                        }
+                                    }
+                                    (Some(bm), Some(rows), false) => {
+                                        for (&row, &gid) in rows.iter().zip(row_gids) {
+                                            if bm[row] {
+                                                let g = gid as usize;
+                                                has[g] = 1;
+                                                sum[g] = sum[g].wrapping_add(data[row]);
+                                            }
+                                        }
+                                    }
+                                    (None, None, true) => run_int_sum!(row_gids.iter().enumerate()),
+                                    (Some(bm), None, true) => {
+                                        run_int_sum!(row_gids
+                                            .iter()
+                                            .enumerate()
+                                            .filter(|&(r, _)| bm[r]));
+                                    }
+                                    (None, Some(rows), true) => {
+                                        run_int_sum!(rows.iter().copied().zip(row_gids));
+                                    }
+                                    (Some(bm), Some(rows), true) => {
+                                        run_int_sum!(rows
+                                            .iter()
+                                            .copied()
+                                            .zip(row_gids)
+                                            .filter(|&(r, _)| bm[r]));
+                                    }
+                                }
+                            }
+                            SumCol::Mixed {
+                                has,
+                                is_real,
+                                sum_i,
+                                sum_f,
+                            } => {
+                                let iter_len = row_gids.len();
+                                for i in 0..iter_len {
+                                    let row = sel.map(|s| s[i]).unwrap_or(i);
+                                    if valid.as_ref().is_some_and(|bm| !bm[row]) {
+                                        continue;
+                                    }
+                                    let gid = row_gids[i];
+                                    if gid == NULL_GID {
+                                        if let Some(ref mut na) = null_acc {
+                                            na.update_batch(kind, batch, row);
+                                        }
+                                    } else {
+                                        let g = gid as usize;
+                                        let v = data[row];
+                                        has[g] = 1;
+                                        sum_i[g] = sum_i[g].wrapping_add(v);
+                                        if is_real[g] != 0 {
+                                            sum_f[g] += v as f64;
+                                        }
+                                    }
+                                }
+                            }
+                            _ => unreachable!(),
+                        }
+                    }
+                    ColumnVector::Float64 { data, valid } => {
+                        sum_col.ensure_real();
+                        match sum_col {
+                            SumCol::Real { has, sum } => {
+                                match (valid.as_deref(), sel, has_null) {
+                                    (None, None, false) => {
+                                        for (&v, &gid) in data.iter().zip(row_gids) {
+                                            let g = gid as usize;
+                                            has[g] = 1;
+                                            sum[g] += v;
+                                        }
+                                    }
+                                    (Some(bm), None, false) => {
+                                        for ((&v, &ok), &gid) in
+                                            data.iter().zip(bm.iter()).zip(row_gids)
+                                        {
+                                            if ok {
+                                                let g = gid as usize;
+                                                has[g] = 1;
+                                                sum[g] += v;
+                                            }
+                                        }
+                                    }
+                                    (None, Some(rows), false) => {
+                                        for (&row, &gid) in rows.iter().zip(row_gids) {
+                                            let g = gid as usize;
+                                            has[g] = 1;
+                                            sum[g] += data[row];
+                                        }
+                                    }
+                                    (Some(bm), Some(rows), false) => {
+                                        for (&row, &gid) in rows.iter().zip(row_gids) {
+                                            if bm[row] {
+                                                let g = gid as usize;
+                                                has[g] = 1;
+                                                sum[g] += data[row];
+                                            }
+                                        }
+                                    }
+                                    _ => {
+                                        for i in 0..row_gids.len() {
+                                            let row = sel.map(|s| s[i]).unwrap_or(i);
+                                            if valid.as_ref().is_some_and(|bm| !bm[row]) {
+                                                continue;
+                                            }
+                                            let gid = row_gids[i];
+                                            if gid == NULL_GID {
+                                                if let Some(ref mut na) = null_acc {
+                                                    na.update_batch(kind, batch, row);
+                                                }
+                                            } else {
+                                                let g = gid as usize;
+                                                has[g] = 1;
+                                                sum[g] += data[row];
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            SumCol::Mixed {
+                                has,
+                                is_real,
+                                sum_i,
+                                sum_f,
+                            } => {
+                                for i in 0..row_gids.len() {
+                                    let row = sel.map(|s| s[i]).unwrap_or(i);
+                                    if valid.as_ref().is_some_and(|bm| !bm[row]) {
+                                        continue;
+                                    }
+                                    let gid = row_gids[i];
+                                    if gid == NULL_GID {
+                                        if let Some(ref mut na) = null_acc {
+                                            na.update_batch(kind, batch, row);
+                                        }
+                                    } else {
+                                        let g = gid as usize;
+                                        if has[g] != 0 && is_real[g] == 0 {
+                                            sum_f[g] = sum_i[g] as f64;
+                                        }
+                                        has[g] = 1;
+                                        is_real[g] = 1;
+                                        sum_f[g] += data[row];
+                                    }
+                                }
+                            }
+                            _ => unreachable!(),
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            (VecAggCol::Avg { cnt, sum }, VecAggKind::Avg(ci)) => {
+                let Some(ref cv) = batch.columns[ci] else {
+                    return;
+                };
+                match cv {
+                    ColumnVector::Float64 { data, valid } => match (valid.as_deref(), sel, has_null)
+                    {
+                        (None, None, false) => {
+                            for (&v, &gid) in data.iter().zip(row_gids) {
+                                let g = gid as usize;
+                                cnt[g] += 1;
+                                sum[g] += v;
+                            }
+                        }
+                        (Some(bm), None, false) => {
+                            for ((&v, &ok), &gid) in data.iter().zip(bm.iter()).zip(row_gids) {
+                                if ok {
+                                    let g = gid as usize;
+                                    cnt[g] += 1;
+                                    sum[g] += v;
+                                }
+                            }
+                        }
+                        (None, Some(rows), false) => {
+                            for (&row, &gid) in rows.iter().zip(row_gids) {
+                                let g = gid as usize;
+                                cnt[g] += 1;
+                                sum[g] += data[row];
+                            }
+                        }
+                        (Some(bm), Some(rows), false) => {
+                            for (&row, &gid) in rows.iter().zip(row_gids) {
+                                if bm[row] {
+                                    let g = gid as usize;
+                                    cnt[g] += 1;
+                                    sum[g] += data[row];
+                                }
+                            }
+                        }
+                        _ => {
+                            for i in 0..row_gids.len() {
+                                let row = sel.map(|s| s[i]).unwrap_or(i);
+                                if valid.as_ref().is_some_and(|bm| !bm[row]) {
+                                    continue;
+                                }
+                                let gid = row_gids[i];
+                                if gid == NULL_GID {
+                                    if let Some(ref mut na) = null_acc {
+                                        na.update_batch(kind, batch, row);
+                                    }
+                                } else {
+                                    let g = gid as usize;
+                                    cnt[g] += 1;
+                                    sum[g] += data[row];
+                                }
+                            }
+                        }
+                    },
+                    ColumnVector::Int64 { data, valid } => match (valid.as_deref(), sel, has_null) {
+                        (None, None, false) => {
+                            for (&v, &gid) in data.iter().zip(row_gids) {
+                                let g = gid as usize;
+                                cnt[g] += 1;
+                                sum[g] += v as f64;
+                            }
+                        }
+                        (Some(bm), None, false) => {
+                            for ((&v, &ok), &gid) in data.iter().zip(bm.iter()).zip(row_gids) {
+                                if ok {
+                                    let g = gid as usize;
+                                    cnt[g] += 1;
+                                    sum[g] += v as f64;
+                                }
+                            }
+                        }
+                        (None, Some(rows), false) => {
+                            for (&row, &gid) in rows.iter().zip(row_gids) {
+                                let g = gid as usize;
+                                cnt[g] += 1;
+                                sum[g] += data[row] as f64;
+                            }
+                        }
+                        (Some(bm), Some(rows), false) => {
+                            for (&row, &gid) in rows.iter().zip(row_gids) {
+                                if bm[row] {
+                                    let g = gid as usize;
+                                    cnt[g] += 1;
+                                    sum[g] += data[row] as f64;
+                                }
+                            }
+                        }
+                        _ => {
+                            for i in 0..row_gids.len() {
+                                let row = sel.map(|s| s[i]).unwrap_or(i);
+                                if valid.as_ref().is_some_and(|bm| !bm[row]) {
+                                    continue;
+                                }
+                                let gid = row_gids[i];
+                                if gid == NULL_GID {
+                                    if let Some(ref mut na) = null_acc {
+                                        na.update_batch(kind, batch, row);
+                                    }
+                                } else {
+                                    let g = gid as usize;
+                                    cnt[g] += 1;
+                                    sum[g] += data[row] as f64;
+                                }
+                            }
+                        }
+                    },
+                    _ => {}
+                }
+            }
+            (VecAggCol::Min(mm), VecAggKind::Min(ci)) => {
+                Self::update_minmax(mm, true, kind, ci, batch, sel, row_gids, has_null, null_acc);
+            }
+            (VecAggCol::Max(mm), VecAggKind::Max(ci)) => {
+                Self::update_minmax(mm, false, kind, ci, batch, sel, row_gids, has_null, null_acc);
+            }
+            _ => {}
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn update_minmax(
+        mm: &mut MinMaxCol,
+        is_min: bool,
+        kind: VecAggKind,
+        ci: usize,
+        batch: &ColumnBatch,
+        sel: Option<&[usize]>,
+        row_gids: &[u32],
+        has_null: bool,
+        mut null_acc: Option<&mut VecAggAcc>,
+    ) {
+        let Some(ref cv) = batch.columns[ci] else {
+            return;
+        };
+        match cv {
+            ColumnVector::Int64 { data, valid } => {
+                if let MinMaxCol::Empty(n) = *mm {
+                    *mm = MinMaxCol::Int64 {
+                        has: vec![0; n],
+                        val: vec![0; n],
+                    };
+                }
+                if !matches!(mm, MinMaxCol::Int64 { .. }) {
+                    mm.upgrade_to_general();
+                }
+                if let MinMaxCol::Int64 { has, val } = mm {
+                    if !has_null && valid.is_none() && sel.is_none() {
+                        if is_min {
+                            for (&v, &gid) in data.iter().zip(row_gids) {
+                                let g = gid as usize;
+                                if has[g] == 0 || v < val[g] {
+                                    has[g] = 1;
+                                    val[g] = v;
+                                }
+                            }
+                        } else {
+                            for (&v, &gid) in data.iter().zip(row_gids) {
+                                let g = gid as usize;
+                                if has[g] == 0 || v > val[g] {
+                                    has[g] = 1;
+                                    val[g] = v;
+                                }
+                            }
+                        }
+                        return;
+                    }
+                    for i in 0..row_gids.len() {
+                        let row = sel.map(|s| s[i]).unwrap_or(i);
+                        if valid.as_ref().is_some_and(|bm| !bm[row]) {
+                            continue;
+                        }
+                        let gid = row_gids[i];
+                        if gid == NULL_GID {
+                            if let Some(ref mut na) = null_acc {
+                                na.update_batch(kind, batch, row);
+                            }
+                        } else {
+                            let g = gid as usize;
+                            let v = data[row];
+                            if has[g] == 0 || if is_min { v < val[g] } else { v > val[g] } {
+                                has[g] = 1;
+                                val[g] = v;
+                            }
+                        }
+                    }
+                    return;
+                }
+            }
+            ColumnVector::Float64 { data, valid } => {
+                if let MinMaxCol::Empty(n) = *mm {
+                    *mm = MinMaxCol::Float64 {
+                        has: vec![0; n],
+                        val: vec![0.0; n],
+                    };
+                }
+                if !matches!(mm, MinMaxCol::Float64 { .. }) {
+                    mm.upgrade_to_general();
+                }
+                if let MinMaxCol::Float64 { has, val } = mm {
+                    if !has_null && valid.is_none() && sel.is_none() {
+                        if is_min {
+                            for (&v, &gid) in data.iter().zip(row_gids) {
+                                let g = gid as usize;
+                                if has[g] == 0 || f64_sql_lt(v, val[g]) {
+                                    has[g] = 1;
+                                    val[g] = v;
+                                }
+                            }
+                        } else {
+                            for (&v, &gid) in data.iter().zip(row_gids) {
+                                let g = gid as usize;
+                                if has[g] == 0 || f64_sql_gt(v, val[g]) {
+                                    has[g] = 1;
+                                    val[g] = v;
+                                }
+                            }
+                        }
+                        return;
+                    }
+                    for i in 0..row_gids.len() {
+                        let row = sel.map(|s| s[i]).unwrap_or(i);
+                        if valid.as_ref().is_some_and(|bm| !bm[row]) {
+                            continue;
+                        }
+                        let gid = row_gids[i];
+                        if gid == NULL_GID {
+                            if let Some(ref mut na) = null_acc {
+                                na.update_batch(kind, batch, row);
+                            }
+                        } else {
+                            let g = gid as usize;
+                            let v = data[row];
+                            let better = if is_min {
+                                f64_sql_lt(v, val[g])
+                            } else {
+                                f64_sql_gt(v, val[g])
+                            };
+                            if has[g] == 0 || better {
+                                has[g] = 1;
+                                val[g] = v;
+                            }
+                        }
+                    }
+                    return;
+                }
+            }
+            _ => {
+                mm.upgrade_to_general();
+            }
+        }
+
+        if let MinMaxCol::General(best_vec) = mm {
+            for i in 0..row_gids.len() {
+                let row = sel.map(|s| s[i]).unwrap_or(i);
+                if !cv.is_valid(row) {
+                    continue;
+                }
+                let gid = row_gids[i];
+                if gid == NULL_GID {
+                    if let Some(ref mut na) = null_acc {
+                        na.update_batch(kind, batch, row);
+                    }
+                } else {
+                    let best = &mut best_vec[gid as usize];
+                    match best {
+                        None => *best = Some(cv.get_value(row)),
+                        Some(cur) => {
+                            let ord = cv.cmp_value_at(row, cur);
+                            if (is_min && ord.is_lt()) || (!is_min && ord.is_gt()) {
+                                *best = Some(cv.get_value(row));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn merge_from_mapped(&mut self, other: &VecAggCol, dst_gids: &[u32]) {
+        match (self, other) {
+            (VecAggCol::Count(dst), VecAggCol::Count(src)) => {
+                for (&sv, &dg) in src.iter().zip(dst_gids) {
+                    dst[dg as usize] += sv;
+                }
+            }
+            (
+                VecAggCol::Avg {
+                    cnt: d_cnt,
+                    sum: d_sum,
+                },
+                VecAggCol::Avg {
+                    cnt: s_cnt,
+                    sum: s_sum,
+                },
+            ) => {
+                for ((&sc, &ss), &dg) in s_cnt.iter().zip(s_sum.iter()).zip(dst_gids) {
+                    let d = dg as usize;
+                    d_cnt[d] += sc;
+                    d_sum[d] += ss;
+                }
+            }
+            (VecAggCol::Sum(dst), VecAggCol::Sum(src)) => match src {
+                SumCol::Empty(_) => {}
+                SumCol::Int {
+                    has: s_has,
+                    sum: s_sum,
+                } => {
+                    dst.ensure_int();
+                    match dst {
+                        SumCol::Int {
+                            has: d_has,
+                            sum: d_sum,
+                        } => {
+                            for ((&sh, &sv), &dg) in s_has.iter().zip(s_sum.iter()).zip(dst_gids) {
+                                if sh != 0 {
+                                    let d = dg as usize;
+                                    d_has[d] = 1;
+                                    d_sum[d] = d_sum[d].wrapping_add(sv);
+                                }
+                            }
+                        }
+                        SumCol::Mixed {
+                            has: d_has,
+                            is_real: d_real,
+                            sum_i: d_i,
+                            sum_f: d_f,
+                        } => {
+                            for ((&sh, &sv), &dg) in s_has.iter().zip(s_sum.iter()).zip(dst_gids) {
+                                if sh != 0 {
+                                    let d = dg as usize;
+                                    d_has[d] = 1;
+                                    d_i[d] = d_i[d].wrapping_add(sv);
+                                    if d_real[d] != 0 {
+                                        d_f[d] += sv as f64;
+                                    }
+                                }
+                            }
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+                SumCol::Real {
+                    has: s_has,
+                    sum: s_sum,
+                } => {
+                    dst.ensure_real();
+                    match dst {
+                        SumCol::Real {
+                            has: d_has,
+                            sum: d_sum,
+                        } => {
+                            for ((&sh, &sv), &dg) in s_has.iter().zip(s_sum.iter()).zip(dst_gids) {
+                                if sh != 0 {
+                                    let d = dg as usize;
+                                    d_has[d] = 1;
+                                    d_sum[d] += sv;
+                                }
+                            }
+                        }
+                        SumCol::Mixed {
+                            has: d_has,
+                            is_real: d_real,
+                            sum_i: d_i,
+                            sum_f: d_f,
+                        } => {
+                            for ((&sh, &sv), &dg) in s_has.iter().zip(s_sum.iter()).zip(dst_gids) {
+                                if sh != 0 {
+                                    let d = dg as usize;
+                                    if d_has[d] != 0 && d_real[d] == 0 {
+                                        d_f[d] = d_i[d] as f64;
+                                    }
+                                    d_has[d] = 1;
+                                    d_real[d] = 1;
+                                    d_f[d] += sv;
+                                }
+                            }
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+                SumCol::Mixed {
+                    has: s_has,
+                    is_real: s_real,
+                    sum_i: s_i,
+                    sum_f: s_f,
+                } => {
+                    dst.ensure_mixed();
+                    if let SumCol::Mixed {
+                        has: d_has,
+                        is_real: d_real,
+                        sum_i: d_i,
+                        sum_f: d_f,
+                    } = dst
+                    {
+                        for (src_gid, &dg) in dst_gids.iter().enumerate() {
+                            if s_has[src_gid] == 0 {
+                                continue;
+                            }
+                            let d = dg as usize;
+                            let prev_dr = d_real[d] != 0;
+                            let sr = s_real[src_gid] != 0;
+                            d_has[d] = 1;
+                            if prev_dr || sr {
+                                if !prev_dr {
+                                    d_f[d] = d_i[d] as f64;
+                                }
+                                d_real[d] = 1;
+                                d_f[d] += if sr {
+                                    s_f[src_gid]
+                                } else {
+                                    s_i[src_gid] as f64
+                                };
+                            }
+                            d_i[d] = d_i[d].wrapping_add(s_i[src_gid]);
+                        }
+                    }
+                }
+            },
+            (VecAggCol::Min(dst), VecAggCol::Min(src)) => {
+                Self::merge_minmax(dst, src, dst_gids, true);
+            }
+            (VecAggCol::Max(dst), VecAggCol::Max(src)) => {
+                Self::merge_minmax(dst, src, dst_gids, false);
+            }
+            _ => {}
+        }
+    }
+
+    fn merge_minmax(dst: &mut MinMaxCol, src: &MinMaxCol, dst_gids: &[u32], is_min: bool) {
+        match src {
+            MinMaxCol::Empty(_) => {}
+            MinMaxCol::Int64 {
+                has: s_has,
+                val: s_val,
+            } => {
+                if let MinMaxCol::Empty(n) = *dst {
+                    *dst = MinMaxCol::Int64 {
+                        has: vec![0; n],
+                        val: vec![0; n],
+                    };
+                }
+                if let MinMaxCol::Int64 {
+                    has: d_has,
+                    val: d_val,
+                } = dst
+                {
+                    if is_min {
+                        for ((&sh, &sv), &dg) in s_has.iter().zip(s_val.iter()).zip(dst_gids) {
+                            if sh != 0 {
+                                let d = dg as usize;
+                                if d_has[d] == 0 || sv < d_val[d] {
+                                    d_has[d] = 1;
+                                    d_val[d] = sv;
+                                }
+                            }
+                        }
+                    } else {
+                        for ((&sh, &sv), &dg) in s_has.iter().zip(s_val.iter()).zip(dst_gids) {
+                            if sh != 0 {
+                                let d = dg as usize;
+                                if d_has[d] == 0 || sv > d_val[d] {
+                                    d_has[d] = 1;
+                                    d_val[d] = sv;
+                                }
+                            }
+                        }
+                    }
+                    return;
+                }
+                dst.upgrade_to_general();
+                if let MinMaxCol::General(d_vec) = dst {
+                    for ((&sh, &sv), &dg) in s_has.iter().zip(s_val.iter()).zip(dst_gids) {
+                        if sh != 0 {
+                            let val = Value::Integer(sv);
+                            let slot = &mut d_vec[dg as usize];
+                            match slot {
+                                None => *slot = Some(val),
+                                Some(cur)
+                                    if (is_min && val.sql_cmp(cur).is_lt())
+                                        || (!is_min && val.sql_cmp(cur).is_gt()) =>
+                                {
+                                    *slot = Some(val)
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+            MinMaxCol::Float64 {
+                has: s_has,
+                val: s_val,
+            } => {
+                if let MinMaxCol::Empty(n) = *dst {
+                    *dst = MinMaxCol::Float64 {
+                        has: vec![0; n],
+                        val: vec![0.0; n],
+                    };
+                }
+                if let MinMaxCol::Float64 {
+                    has: d_has,
+                    val: d_val,
+                } = dst
+                {
+                    if is_min {
+                        for ((&sh, &sv), &dg) in s_has.iter().zip(s_val.iter()).zip(dst_gids) {
+                            if sh != 0 {
+                                let d = dg as usize;
+                                if d_has[d] == 0 || f64_sql_lt(sv, d_val[d]) {
+                                    d_has[d] = 1;
+                                    d_val[d] = sv;
+                                }
+                            }
+                        }
+                    } else {
+                        for ((&sh, &sv), &dg) in s_has.iter().zip(s_val.iter()).zip(dst_gids) {
+                            if sh != 0 {
+                                let d = dg as usize;
+                                if d_has[d] == 0 || f64_sql_gt(sv, d_val[d]) {
+                                    d_has[d] = 1;
+                                    d_val[d] = sv;
+                                }
+                            }
+                        }
+                    }
+                    return;
+                }
+                dst.upgrade_to_general();
+                if let MinMaxCol::General(d_vec) = dst {
+                    for ((&sh, &sv), &dg) in s_has.iter().zip(s_val.iter()).zip(dst_gids) {
+                        if sh != 0 {
+                            let val = Value::Real(sv);
+                            let slot = &mut d_vec[dg as usize];
+                            match slot {
+                                None => *slot = Some(val),
+                                Some(cur)
+                                    if (is_min && val.sql_cmp(cur).is_lt())
+                                        || (!is_min && val.sql_cmp(cur).is_gt()) =>
+                                {
+                                    *slot = Some(val)
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+            MinMaxCol::General(s_vec) => {
+                dst.upgrade_to_general();
+                if let MinMaxCol::General(d_vec) = dst {
+                    for (sv_opt, &dg) in s_vec.iter().zip(dst_gids) {
+                        if let Some(ref sv) = sv_opt {
+                            let slot = &mut d_vec[dg as usize];
+                            match slot {
+                                None => *slot = Some(sv.clone()),
+                                Some(cur)
+                                    if (is_min && sv.sql_cmp(cur).is_lt())
+                                        || (!is_min && sv.sql_cmp(cur).is_gt()) =>
+                                {
+                                    *slot = Some(sv.clone())
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Arena-Backed Open-Addressing String & Integer Group Key Maps
+// ============================================================================
+
+const EMPTY_SLOT: u32 = u32::MAX;
+const EMPTY_STR_ENTRY: u64 = u64::MAX;
+const STR_TAG_MASK: u64 = 0xFFFF_FFFF_0000_0000;
+const STR_GID_MASK: u64 = 0x0000_0000_FFFF_FFFF;
+
+#[derive(Debug, Clone)]
+struct StrGroupMap {
+    key_bytes: String,
+    offsets: Vec<usize>,
+    hashes: Vec<u64>,
+    /// Packed open-addressing table: `(hash & STR_TAG_MASK) | gid`, or `EMPTY_STR_ENTRY`.
+    /// Eliminates random `hashes[gid]` lookups on probe collisions.
+    slots: Vec<u64>,
+    mask: usize,
+}
+
+impl StrGroupMap {
+    fn new() -> Self {
+        StrGroupMap {
+            key_bytes: String::new(),
+            offsets: Vec::new(),
+            hashes: Vec::new(),
+            slots: Vec::new(),
+            mask: 0,
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.hashes.len()
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.hashes.is_empty()
+    }
+
+    #[inline]
+    fn key(&self, gid: usize) -> &str {
+        let s = self.offsets[gid];
+        let e = self.offsets[gid + 1];
+        &self.key_bytes[s..e]
+    }
+
+    #[inline]
+    fn hash(&self, gid: usize) -> u64 {
+        self.hashes[gid]
+    }
+
+    fn reserve_for(&mut self, expected_total: usize, extra_bytes: usize) {
+        self.reserve_slots_for(expected_total);
+        if self.hashes.len() < expected_total {
+            let add = expected_total - self.hashes.len();
+            self.hashes.reserve(add);
+            self.offsets.reserve(add + 1);
+            if self.key_bytes.len() < extra_bytes {
+                self.key_bytes.reserve(extra_bytes - self.key_bytes.len());
+            }
+        }
+    }
+
+    fn reserve_slots_for(&mut self, expected_total: usize) {
+        let needed = (expected_total.saturating_mul(3) / 2 + 1)
+            .max(64)
+            .next_power_of_two();
+        if self.slots.len() >= needed {
+            return;
+        }
+        self.rehash_to(needed);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn grow(&mut self) {
+        let new_cap = if self.slots.is_empty() {
+            64
+        } else {
+            self.slots.len() * 2
+        };
+        self.rehash_to(new_cap);
+    }
+
+    fn rehash_to(&mut self, new_cap: usize) {
+        if self.offsets.is_empty() {
+            self.offsets.push(0);
+        }
+        let mut new_slots = vec![EMPTY_STR_ENTRY; new_cap];
+        let new_mask = new_cap - 1;
+        for (gid, &h) in self.hashes.iter().enumerate() {
+            let mut idx = (h as usize) & new_mask;
+            while new_slots[idx] != EMPTY_STR_ENTRY {
+                idx = (idx + 1) & new_mask;
+            }
+            new_slots[idx] = (h & STR_TAG_MASK) | (gid as u64);
+        }
+        self.slots = new_slots;
+        self.mask = new_mask;
+    }
+
+    #[inline]
+    fn get_or_insert(&mut self, key: &str) -> (usize, bool) {
+        let h = fast_hash_bytes(key.as_bytes());
+        self.get_or_insert_with_hash(key, h)
+    }
+
+    #[inline]
+    fn get_or_insert_with_hash(&mut self, key: &str, h: u64) -> (usize, bool) {
+        if (self.hashes.len() + 1) * 3 > self.slots.len() * 2 {
+            self.grow();
+        }
+        let tag = h & STR_TAG_MASK;
+        let key_b = key.as_bytes();
+        let arena_b = self.key_bytes.as_bytes();
+        let mask = self.mask;
+        let mut idx = (h as usize) & mask;
+        loop {
+            let entry = self.slots[idx];
+            if entry == EMPTY_STR_ENTRY {
+                let gid = self.hashes.len();
+                self.key_bytes.push_str(key);
+                self.offsets.push(self.key_bytes.len());
+                self.hashes.push(h);
+                self.slots[idx] = tag | (gid as u64);
+                return (gid, true);
+            }
+            if (entry & STR_TAG_MASK) == tag {
+                let gid = (entry & STR_GID_MASK) as usize;
+                let s = self.offsets[gid];
+                let e = self.offsets[gid + 1];
+                if &arena_b[s..e] == key_b {
+                    return (gid, false);
+                }
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct IntGroupMap {
+    keys: Vec<i64>,
+    slots: Vec<u32>,
+    mask: usize,
+}
+
+impl IntGroupMap {
+    fn new() -> Self {
+        IntGroupMap {
+            keys: Vec::new(),
+            slots: Vec::new(),
+            mask: 0,
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.keys.len()
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.keys.is_empty()
+    }
+
+    fn reserve_slots_for(&mut self, expected_total: usize) {
+        let needed = (expected_total.saturating_mul(3) / 2 + 1)
+            .max(64)
+            .next_power_of_two();
+        if self.slots.len() >= needed {
+            return;
+        }
+        self.rehash_to(needed);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn grow(&mut self) {
+        let new_cap = if self.slots.is_empty() {
+            64
+        } else {
+            self.slots.len() * 2
+        };
+        self.rehash_to(new_cap);
+    }
+
+    fn rehash_to(&mut self, new_cap: usize) {
+        let mut new_slots = vec![EMPTY_SLOT; new_cap];
+        let new_mask = new_cap - 1;
+        for (gid, &k) in self.keys.iter().enumerate() {
+            let mut idx = (fast_hash_i64(k) as usize) & new_mask;
+            while new_slots[idx] != EMPTY_SLOT {
+                idx = (idx + 1) & new_mask;
+            }
+            new_slots[idx] = gid as u32;
+        }
+        self.slots = new_slots;
+        self.mask = new_mask;
+    }
+
+    #[inline]
+    fn get_or_insert(&mut self, key: i64) -> (usize, bool) {
+        if (self.keys.len() + 1) * 3 > self.slots.len() * 2 {
+            self.grow();
+        }
+        let h = fast_hash_i64(key);
+        let mask = self.mask;
+        let mut idx = (h as usize) & mask;
+        loop {
+            let slot = self.slots[idx];
+            if slot == EMPTY_SLOT {
+                let gid = self.keys.len();
+                self.keys.push(key);
+                self.slots[idx] = gid as u32;
+                return (gid, true);
+            }
+            let gid = slot as usize;
+            if self.keys[gid] == key {
+                return (gid, false);
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+}
+
+// ============================================================================
+// Vectorized Filter Predicate (resolves DictText codes once per batch)
+// ============================================================================
+
 #[derive(Debug, Clone)]
 pub enum VecFilter {
     EqStr(usize, String),
@@ -732,7 +2352,6 @@ pub enum VecFilter {
     And(Box<VecFilter>, Box<VecFilter>),
 }
 
-/// Pre-bound filter for a specific `ColumnBatch`: converts `EqStr` on `DictText` into a single `u32` code!
 enum BoundFilter<'a> {
     AlwaysFalse,
     EqDictCode(usize, u32),
@@ -751,12 +2370,10 @@ impl VecFilter {
     fn bind<'a>(&'a self, batch: &ColumnBatch) -> BoundFilter<'a> {
         match self {
             VecFilter::EqStr(ci, target) => match &batch.columns[*ci] {
-                Some(ColumnVector::DictText { dict, .. }) => {
-                    match dict.iter().position(|s| s == target) {
-                        Some(code) => BoundFilter::EqDictCode(*ci, code as u32),
-                        None => BoundFilter::AlwaysFalse, // Entire page skipped in O(1)!
-                    }
-                }
+                Some(ColumnVector::DictText { dict, .. }) => match dict.position(target) {
+                    Some(code) => BoundFilter::EqDictCode(*ci, code as u32),
+                    None => BoundFilter::AlwaysFalse,
+                },
                 _ => BoundFilter::EqStrRaw(*ci, target.as_str()),
             },
             VecFilter::EqInt(ci, v) => BoundFilter::EqInt(*ci, *v),
@@ -786,9 +2403,11 @@ impl<'a> BoundFilter<'a> {
         match self {
             BoundFilter::AlwaysFalse => false,
             BoundFilter::EqDictCode(ci, target_code) => match &batch.columns[*ci] {
-                Some(ColumnVector::DictText { codes, valid: None, .. }) => {
-                    codes[row] == *target_code
-                }
+                Some(ColumnVector::DictText {
+                    codes,
+                    valid: None,
+                    ..
+                }) => codes[row] == *target_code,
                 Some(ColumnVector::DictText {
                     codes,
                     valid: Some(bm),
@@ -798,7 +2417,7 @@ impl<'a> BoundFilter<'a> {
             },
             BoundFilter::EqStrRaw(ci, target) => match &batch.columns[*ci] {
                 Some(ColumnVector::Text { data, valid }) => {
-                    valid.as_ref().map(|v| v[row]).unwrap_or(true) && data[row].as_str() == *target
+                    valid.as_ref().map(|v| v[row]).unwrap_or(true) && data.as_str_at(row) == *target
                 }
                 _ => false,
             },
@@ -867,20 +2486,32 @@ impl<'a> BoundFilter<'a> {
     }
 }
 
-/// Streaming vectorized GROUP BY accumulator (single-column AND multi-column!).
-/// - Single `DictText` column: accumulates in an L1-cache-resident flat array indexed directly by `dict_code`.
-/// - Multiple `DictText` columns with small combined cardinality (<= 4096): accumulates in a flat
-///   multi-dimensional code array with zero per-row hashing or String allocations.
-/// - General single or multi-column keys: hashes directly from `ColumnVector` slices without
-///   transposing rows or cloning Strings on hash hits.
+// ============================================================================
+// Streaming Vectorized GROUP BY Table (Arena Hash + Columnar Accumulators)
+// ============================================================================
+
+/// Streaming vectorized GROUP BY accumulator (single-column and multi-column).
+/// - Single `DictText` / `Text` column: resolves page dictionary codes once per distinct code into
+///   an arena-backed open-addressing hash map (`StrGroupMap`), then updates contiguous columnar
+///   accumulators (`VecAggCol`) with zero per-group heap allocations and zero rehashing on merge.
+/// - Single `Int64` column: open-addressing integer group map + columnar accumulators.
+/// - Multi-column keys: flat multi-dimensional code array when combined DictText cardinality <= 4096,
+///   otherwise direct `ColumnVector` hash + probe.
 pub struct VectorGroupTable {
     pub group_cols: Vec<usize>,
     pub agg_kinds: Vec<VecAggKind>,
-    pub str_groups: HashMap<String, Vec<VecAggAcc>>,
-    pub int_groups: HashMap<i64, Vec<VecAggAcc>>,
-    pub null_group: Option<Vec<VecAggAcc>>,
-    pub global_group: Option<Vec<VecAggAcc>>,
-    pub multi_groups: HashMap<u64, Vec<(Vec<Value>, Vec<VecAggAcc>)>>,
+    str_keys: StrGroupMap,
+    str_aggs: Vec<VecAggCol>,
+    int_keys: IntGroupMap,
+    int_aggs: Vec<VecAggCol>,
+    null_group: Option<Vec<VecAggAcc>>,
+    global_group: Option<Vec<VecAggAcc>>,
+    multi_groups: HashMap<u64, Vec<(Vec<Value>, Vec<VecAggAcc>)>, IdentityBuildHasher>,
+    // Reusable per-worker scratch buffers (zero per-page allocations)
+    scratch_code_to_gid: Vec<u32>,
+    scratch_code_used: Vec<u8>,
+    scratch_row_gids: Vec<u32>,
+    scratch_sel: Vec<usize>,
 }
 
 impl VectorGroupTable {
@@ -890,14 +2521,30 @@ impl VectorGroupTable {
         } else {
             None
         };
+        let str_aggs = if group_cols.len() == 1 {
+            agg_kinds.iter().map(|&k| VecAggCol::new(k)).collect()
+        } else {
+            Vec::new()
+        };
+        let int_aggs = if group_cols.len() == 1 {
+            agg_kinds.iter().map(|&k| VecAggCol::new(k)).collect()
+        } else {
+            Vec::new()
+        };
         VectorGroupTable {
             group_cols,
             agg_kinds,
-            str_groups: HashMap::new(),
-            int_groups: HashMap::new(),
+            str_keys: StrGroupMap::new(),
+            str_aggs,
+            int_keys: IntGroupMap::new(),
+            int_aggs,
             null_group: None,
             global_group,
-            multi_groups: HashMap::new(),
+            multi_groups: HashMap::with_hasher(IdentityBuildHasher),
+            scratch_code_to_gid: Vec::new(),
+            scratch_code_used: Vec::new(),
+            scratch_row_gids: Vec::new(),
+            scratch_sel: Vec::new(),
         }
     }
 
@@ -905,12 +2552,7 @@ impl VectorGroupTable {
         let h = hash_value_tuple(&key);
         let bucket = self.multi_groups.entry(h).or_default();
         for (ek, eaccs) in bucket.iter_mut() {
-            if ek.len() == key.len()
-                && ek
-                    .iter()
-                    .zip(&key)
-                    .all(|(a, b)| a.sql_cmp(b).is_eq())
-            {
+            if ek.len() == key.len() && ek.iter().zip(&key).all(|(a, b)| a.sql_cmp(b).is_eq()) {
                 for (ga, la) in eaccs.iter_mut().zip(&accs) {
                     ga.merge_from(la);
                 }
@@ -926,13 +2568,18 @@ impl VectorGroupTable {
         deleted_slots: &[u32],
         filter: Option<&VecFilter>,
     ) {
+        if batch.row_count == 0 {
+            return;
+        }
         let bound_filter = filter.map(|f| f.bind(batch));
         if matches!(bound_filter, Some(BoundFilter::AlwaysFalse)) {
             return;
         }
 
-        // Fast dense global aggregation: zero SelectionVector allocation, column-major loops!
-        if self.group_cols.is_empty() && bound_filter.is_none() && deleted_slots.is_empty() {
+        let unfiltered = bound_filter.is_none() && deleted_slots.is_empty();
+
+        // Fast dense global aggregation: zero SelectionVector allocation, column-major loops.
+        if self.group_cols.is_empty() && unfiltered {
             let accs = self.global_group.as_mut().unwrap();
             for (acc, &kind) in accs.iter_mut().zip(&self.agg_kinds) {
                 acc.update_batch_dense(kind, batch);
@@ -940,183 +2587,406 @@ impl VectorGroupTable {
             return;
         }
 
-        // Build tight SelectionVector of surviving row indices!
-        let mut sel: Vec<usize> = Vec::with_capacity(batch.row_count);
-        let mut del_idx = 0usize;
-        match &bound_filter {
-            None if deleted_slots.is_empty() => {
-                sel.extend(0..batch.row_count);
-            }
-            Some(bf) => {
-                for row in 0..batch.row_count {
-                    if del_idx < deleted_slots.len() && deleted_slots[del_idx] == row as u32 {
-                        del_idx += 1;
-                        continue;
+        // Build selection vector only when filtered or when deleted_slots is non-empty.
+        let use_sel = !unfiltered;
+        if use_sel {
+            self.scratch_sel.clear();
+            let mut del_idx = 0usize;
+            match &bound_filter {
+                Some(bf) => {
+                    for row in 0..batch.row_count {
+                        if del_idx < deleted_slots.len() && deleted_slots[del_idx] == row as u32 {
+                            del_idx += 1;
+                            continue;
+                        }
+                        if bf.eval_row(batch, row) {
+                            self.scratch_sel.push(row);
+                        }
                     }
-                    if bf.eval_row(batch, row) {
-                        sel.push(row);
+                }
+                None => {
+                    for row in 0..batch.row_count {
+                        if del_idx < deleted_slots.len() && deleted_slots[del_idx] == row as u32 {
+                            del_idx += 1;
+                            continue;
+                        }
+                        self.scratch_sel.push(row);
                     }
                 }
             }
-            None => {
-                for row in 0..batch.row_count {
-                    if del_idx < deleted_slots.len() && deleted_slots[del_idx] == row as u32 {
-                        del_idx += 1;
-                        continue;
-                    }
-                    sel.push(row);
-                }
+            if self.scratch_sel.is_empty() {
+                return;
             }
-        }
-        if sel.is_empty() {
-            return;
         }
 
-        // GLOBAL GROUPING (0 group columns)
+        // GLOBAL GROUPING (0 group columns, filtered or with deleted_slots)
         if self.group_cols.is_empty() {
             let accs = self.global_group.as_mut().unwrap();
             for (acc, &kind) in accs.iter_mut().zip(&self.agg_kinds) {
-                for &row in &sel {
+                for &row in &self.scratch_sel {
                     acc.update_batch(kind, batch, row);
                 }
             }
             return;
         }
 
-        // SINGLE-COLUMN GROUPING (preserves L1 flat-array DictText fast path!)
+        // SINGLE-COLUMN GROUPING (arena hash + columnar accumulators)
         if self.group_cols.len() == 1 {
             let gc = self.group_cols[0];
             match &batch.columns[gc] {
                 None => {
-                    // Missing/all-NULL column routes into `null_group` so NULL is never duplicated in `multi_groups`.
                     let accs = self.null_group.get_or_insert_with(|| {
                         self.agg_kinds.iter().map(|&k| VecAggAcc::new(k)).collect()
                     });
-                    for &row in &sel {
+                    if use_sel {
+                        for &row in &self.scratch_sel {
+                            for (acc, &kind) in accs.iter_mut().zip(&self.agg_kinds) {
+                                acc.update_batch(kind, batch, row);
+                            }
+                        }
+                    } else {
                         for (acc, &kind) in accs.iter_mut().zip(&self.agg_kinds) {
-                            acc.update_batch(kind, batch, row);
+                            acc.update_batch_dense(kind, batch);
                         }
                     }
                     return;
                 }
                 Some(ColumnVector::DictText { dict, codes, valid }) => {
                     let dlen = dict.len();
-                    let mut local: Vec<Option<Vec<VecAggAcc>>> = vec![None; dlen];
-                    let mut touched: Vec<usize> = Vec::new();
+                    if self.str_keys.is_empty() && dlen > 0 {
+                        self.str_keys.reserve_for(dlen, dict.byte_len());
+                    }
+                    let row_n = if use_sel {
+                        self.scratch_sel.len()
+                    } else {
+                        batch.row_count
+                    };
+                    self.scratch_row_gids.clear();
+                    self.scratch_row_gids.reserve(row_n);
 
-                    if let Some(bm) = valid {
-                        for &row in &sel {
-                            let code = codes[row] as usize;
-                            if !bm[row] || code >= dlen {
-                                let accs = self.null_group.get_or_insert_with(|| {
-                                    self.agg_kinds.iter().map(|&k| VecAggAcc::new(k)).collect()
-                                });
-                                for (acc, &kind) in accs.iter_mut().zip(&self.agg_kinds) {
-                                    acc.update_batch(kind, batch, row);
+                    let mut has_null = false;
+                    let code_to_gid = &mut self.scratch_code_to_gid;
+                    let code_used = &mut self.scratch_code_used;
+                    let row_gids = &mut self.scratch_row_gids;
+                    let str_keys = &mut self.str_keys;
+
+                    match (valid.as_deref(), use_sel) {
+                        (None, false) => {
+                            // Unfiltered non-null DictText: mark used codes, resolve dict sequentially
+                            // (eliminates per-code branch mispredictions), then map codes -> row_gids.
+                            code_used.clear();
+                            code_used.resize(dlen, 0);
+                            for &raw_code in &codes[..batch.row_count] {
+                                let c = raw_code as usize;
+                                if c < dlen {
+                                    code_used[c] = 1;
+                                } else {
+                                    has_null = true;
+                                }
+                            }
+                            code_to_gid.clear();
+                            code_to_gid.resize(dlen, EMPTY_SLOT);
+                            for code in 0..dlen {
+                                if code_used[code] != 0 {
+                                    let (g, _) = str_keys.get_or_insert(dict.as_str_at(code));
+                                    code_to_gid[code] = g as u32;
+                                }
+                            }
+                            if !has_null {
+                                for &raw_code in &codes[..batch.row_count] {
+                                    row_gids.push(code_to_gid[raw_code as usize]);
                                 }
                             } else {
-                                let slot = &mut local[code];
-                                if slot.is_none() {
-                                    touched.push(code);
-                                    *slot = Some(
-                                        self.agg_kinds.iter().map(|&k| VecAggAcc::new(k)).collect(),
-                                    );
-                                }
-                                let accs = slot.as_mut().unwrap();
-                                for (acc, &kind) in accs.iter_mut().zip(&self.agg_kinds) {
-                                    acc.update_batch(kind, batch, row);
+                                for &raw_code in &codes[..batch.row_count] {
+                                    let c = raw_code as usize;
+                                    if c < dlen {
+                                        row_gids.push(code_to_gid[c]);
+                                    } else {
+                                        row_gids.push(NULL_GID);
+                                    }
                                 }
                             }
                         }
-                    } else {
-                        for &row in &sel {
-                            let code = codes[row] as usize;
-                            if code >= dlen {
-                                let accs = self.null_group.get_or_insert_with(|| {
-                                    self.agg_kinds.iter().map(|&k| VecAggAcc::new(k)).collect()
-                                });
-                                for (acc, &kind) in accs.iter_mut().zip(&self.agg_kinds) {
-                                    acc.update_batch(kind, batch, row);
+                        (Some(bm), false) => {
+                            code_used.clear();
+                            code_used.resize(dlen, 0);
+                            for (&raw_code, &ok) in
+                                codes[..batch.row_count].iter().zip(&bm[..batch.row_count])
+                            {
+                                let c = raw_code as usize;
+                                if ok && c < dlen {
+                                    code_used[c] = 1;
+                                } else {
+                                    has_null = true;
                                 }
-                                continue;
                             }
-                            let slot = &mut local[code];
-                            if slot.is_none() {
-                                touched.push(code);
-                                *slot = Some(
-                                    self.agg_kinds.iter().map(|&k| VecAggAcc::new(k)).collect(),
-                                );
+                            code_to_gid.clear();
+                            code_to_gid.resize(dlen, EMPTY_SLOT);
+                            for code in 0..dlen {
+                                if code_used[code] != 0 {
+                                    let (g, _) = str_keys.get_or_insert(dict.as_str_at(code));
+                                    code_to_gid[code] = g as u32;
+                                }
                             }
-                            let accs = slot.as_mut().unwrap();
-                            for (acc, &kind) in accs.iter_mut().zip(&self.agg_kinds) {
-                                acc.update_batch(kind, batch, row);
+                            for (&raw_code, &ok) in
+                                codes[..batch.row_count].iter().zip(&bm[..batch.row_count])
+                            {
+                                let c = raw_code as usize;
+                                if ok && c < dlen {
+                                    row_gids.push(code_to_gid[c]);
+                                } else {
+                                    row_gids.push(NULL_GID);
+                                }
+                            }
+                        }
+                        (None, true) => {
+                            code_to_gid.clear();
+                            code_to_gid.resize(dlen, EMPTY_SLOT);
+                            for &row in &self.scratch_sel {
+                                let code = codes[row] as usize;
+                                if code < dlen {
+                                    let mut gid = code_to_gid[code];
+                                    if gid == EMPTY_SLOT {
+                                        let (g, _) = str_keys.get_or_insert(dict.as_str_at(code));
+                                        gid = g as u32;
+                                        code_to_gid[code] = gid;
+                                    }
+                                    row_gids.push(gid);
+                                } else {
+                                    has_null = true;
+                                    row_gids.push(NULL_GID);
+                                }
+                            }
+                        }
+                        (Some(bm), true) => {
+                            code_to_gid.clear();
+                            code_to_gid.resize(dlen, EMPTY_SLOT);
+                            for &row in &self.scratch_sel {
+                                let code = codes[row] as usize;
+                                if bm[row] && code < dlen {
+                                    let mut gid = code_to_gid[code];
+                                    if gid == EMPTY_SLOT {
+                                        let (g, _) = str_keys.get_or_insert(dict.as_str_at(code));
+                                        gid = g as u32;
+                                        code_to_gid[code] = gid;
+                                    }
+                                    row_gids.push(gid);
+                                } else {
+                                    has_null = true;
+                                    row_gids.push(NULL_GID);
+                                }
                             }
                         }
                     }
 
-                    for code in touched {
-                        let local_accs = local[code].take().unwrap();
-                        let key = &dict[code];
-                        if let Some(existing) = self.str_groups.get_mut(key.as_str()) {
-                            for (ga, la) in existing.iter_mut().zip(&local_accs) {
-                                ga.merge_from(la);
-                            }
-                        } else {
-                            self.str_groups.insert(key.clone(), local_accs);
-                        }
+                    let new_group_count = self.str_keys.len();
+                    for col in &mut self.str_aggs {
+                        col.resize_empty(new_group_count);
+                    }
+                    if has_null && self.null_group.is_none() {
+                        self.null_group = Some(
+                            self.agg_kinds.iter().map(|&k| VecAggAcc::new(k)).collect(),
+                        );
+                    }
+                    let sel_opt = if use_sel {
+                        Some(self.scratch_sel.as_slice())
+                    } else {
+                        None
+                    };
+                    for (ai, (agg_col, &kind)) in
+                        self.str_aggs.iter_mut().zip(&self.agg_kinds).enumerate()
+                    {
+                        let null_acc = self.null_group.as_mut().map(|v| &mut v[ai]);
+                        agg_col.update_rows(
+                            kind,
+                            batch,
+                            sel_opt,
+                            &self.scratch_row_gids,
+                            has_null,
+                            null_acc,
+                        );
                     }
                     return;
                 }
                 Some(ColumnVector::Text { data, valid }) => {
-                    for &row in &sel {
-                        let accs = if !valid.as_ref().map(|v| v[row]).unwrap_or(true) {
-                            self.null_group.get_or_insert_with(|| {
-                                self.agg_kinds.iter().map(|&k| VecAggAcc::new(k)).collect()
-                            })
-                        } else {
-                            let key = &data[row];
-                            if let Some(existing) = self.str_groups.get_mut(key.as_str()) {
-                                existing
-                            } else {
-                                let fresh: Vec<VecAggAcc> =
-                                    self.agg_kinds.iter().map(|&k| VecAggAcc::new(k)).collect();
-                                self.str_groups.entry(key.clone()).or_insert(fresh)
+                    if self.str_keys.is_empty() && batch.row_count > 0 {
+                        self.str_keys
+                            .reserve_for(batch.row_count / 2, data.byte_len() / 2);
+                    }
+                    let row_n = if use_sel {
+                        self.scratch_sel.len()
+                    } else {
+                        batch.row_count
+                    };
+                    self.scratch_row_gids.clear();
+                    self.scratch_row_gids.reserve(row_n);
+
+                    let mut has_null = false;
+                    let row_gids = &mut self.scratch_row_gids;
+                    let str_keys = &mut self.str_keys;
+
+                    match (valid.as_deref(), use_sel) {
+                        (None, false) => {
+                            for row in 0..batch.row_count {
+                                let (g, _) = str_keys.get_or_insert(data.as_str_at(row));
+                                row_gids.push(g as u32);
                             }
-                        };
-                        for (acc, &kind) in accs.iter_mut().zip(&self.agg_kinds) {
-                            acc.update_batch(kind, batch, row);
                         }
+                        (Some(bm), false) => {
+                            for (row, &ok) in bm[..batch.row_count].iter().enumerate() {
+                                if ok {
+                                    let (g, _) = str_keys.get_or_insert(data.as_str_at(row));
+                                    row_gids.push(g as u32);
+                                } else {
+                                    has_null = true;
+                                    row_gids.push(NULL_GID);
+                                }
+                            }
+                        }
+                        (None, true) => {
+                            for &row in &self.scratch_sel {
+                                let (g, _) = str_keys.get_or_insert(data.as_str_at(row));
+                                row_gids.push(g as u32);
+                            }
+                        }
+                        (Some(bm), true) => {
+                            for &row in &self.scratch_sel {
+                                if bm[row] {
+                                    let (g, _) = str_keys.get_or_insert(data.as_str_at(row));
+                                    row_gids.push(g as u32);
+                                } else {
+                                    has_null = true;
+                                    row_gids.push(NULL_GID);
+                                }
+                            }
+                        }
+                    }
+
+                    let new_group_count = self.str_keys.len();
+                    for col in &mut self.str_aggs {
+                        col.resize_empty(new_group_count);
+                    }
+                    if has_null && self.null_group.is_none() {
+                        self.null_group = Some(
+                            self.agg_kinds.iter().map(|&k| VecAggAcc::new(k)).collect(),
+                        );
+                    }
+                    let sel_opt = if use_sel {
+                        Some(self.scratch_sel.as_slice())
+                    } else {
+                        None
+                    };
+                    for (ai, (agg_col, &kind)) in
+                        self.str_aggs.iter_mut().zip(&self.agg_kinds).enumerate()
+                    {
+                        let null_acc = self.null_group.as_mut().map(|v| &mut v[ai]);
+                        agg_col.update_rows(
+                            kind,
+                            batch,
+                            sel_opt,
+                            &self.scratch_row_gids,
+                            has_null,
+                            null_acc,
+                        );
                     }
                     return;
                 }
                 Some(ColumnVector::Int64 { data, valid }) => {
-                    for &row in &sel {
-                        let accs = if !valid.as_ref().map(|v| v[row]).unwrap_or(true) {
-                            self.null_group.get_or_insert_with(|| {
-                                self.agg_kinds.iter().map(|&k| VecAggAcc::new(k)).collect()
-                            })
-                        } else {
-                            let k = data[row];
-                            self.int_groups.entry(k).or_insert_with(|| {
-                                self.agg_kinds.iter().map(|&ak| VecAggAcc::new(ak)).collect()
-                            })
-                        };
-                        for (acc, &kind) in accs.iter_mut().zip(&self.agg_kinds) {
-                            acc.update_batch(kind, batch, row);
+                    let row_n = if use_sel {
+                        self.scratch_sel.len()
+                    } else {
+                        batch.row_count
+                    };
+                    self.scratch_row_gids.clear();
+                    self.scratch_row_gids.reserve(row_n);
+
+                    let mut has_null = false;
+                    let row_gids = &mut self.scratch_row_gids;
+                    let int_keys = &mut self.int_keys;
+
+                    match (valid.as_deref(), use_sel) {
+                        (None, false) => {
+                            for &k in &data[..batch.row_count] {
+                                let (g, _) = int_keys.get_or_insert(k);
+                                row_gids.push(g as u32);
+                            }
                         }
+                        (Some(bm), false) => {
+                            for (&k, &ok) in
+                                data[..batch.row_count].iter().zip(&bm[..batch.row_count])
+                            {
+                                if ok {
+                                    let (g, _) = int_keys.get_or_insert(k);
+                                    row_gids.push(g as u32);
+                                } else {
+                                    has_null = true;
+                                    row_gids.push(NULL_GID);
+                                }
+                            }
+                        }
+                        (None, true) => {
+                            for &row in &self.scratch_sel {
+                                let (g, _) = int_keys.get_or_insert(data[row]);
+                                row_gids.push(g as u32);
+                            }
+                        }
+                        (Some(bm), true) => {
+                            for &row in &self.scratch_sel {
+                                if bm[row] {
+                                    let (g, _) = int_keys.get_or_insert(data[row]);
+                                    row_gids.push(g as u32);
+                                } else {
+                                    has_null = true;
+                                    row_gids.push(NULL_GID);
+                                }
+                            }
+                        }
+                    }
+
+                    let new_group_count = self.int_keys.len();
+                    for col in &mut self.int_aggs {
+                        col.resize_empty(new_group_count);
+                    }
+                    if has_null && self.null_group.is_none() {
+                        self.null_group = Some(
+                            self.agg_kinds.iter().map(|&k| VecAggAcc::new(k)).collect(),
+                        );
+                    }
+                    let sel_opt = if use_sel {
+                        Some(self.scratch_sel.as_slice())
+                    } else {
+                        None
+                    };
+                    for (ai, (agg_col, &kind)) in
+                        self.int_aggs.iter_mut().zip(&self.agg_kinds).enumerate()
+                    {
+                        let null_acc = self.null_group.as_mut().map(|v| &mut v[ai]);
+                        agg_col.update_rows(
+                            kind,
+                            batch,
+                            sel_opt,
+                            &self.scratch_row_gids,
+                            has_null,
+                            null_acc,
+                        );
                     }
                     return;
                 }
                 Some(_) => {
-                    // Float64 / Blob single-column grouping falls through to multi_groups below;
-                    // route NULLs to null_group only if null_group is already used, otherwise keep in multi_groups.
+                    // Float64 / Blob single-column grouping falls through to multi_groups below.
                 }
             }
         }
 
+        // Build scratch_sel for multi-column path if it wasn't populated yet.
+        if !use_sel {
+            self.scratch_sel.clear();
+            self.scratch_sel.extend(0..batch.row_count);
+        }
+
         // MULTI-COLUMN (or Float64/Blob single-column) VECTORIZED GROUPING
         // Fast path: all group columns are DictText with small combined cardinality <= 4096
-        let mut dict_dims: Option<Vec<(&[String], &[u32], Option<&[bool]>, usize)>> =
+        let mut dict_dims: Option<Vec<(&TextBuffer, &[u32], Option<&[bool]>, usize)>> =
             Some(Vec::with_capacity(self.group_cols.len()));
         let mut total_slots = 1usize;
         for &gc in &self.group_cols {
@@ -1126,7 +2996,7 @@ impl VectorGroupTable {
                     Some(next) if next <= 4096 => {
                         total_slots = next;
                         dict_dims.as_mut().unwrap().push((
-                            dict.as_slice(),
+                            dict,
                             codes.as_slice(),
                             valid.as_deref(),
                             stride,
@@ -1146,7 +3016,7 @@ impl VectorGroupTable {
         if let Some(dims) = dict_dims {
             let mut local: Vec<Option<Vec<VecAggAcc>>> = vec![None; total_slots];
             let mut touched: Vec<usize> = Vec::new();
-            for &row in &sel {
+            for &row in &self.scratch_sel {
                 let mut flat_idx = 0usize;
                 for &(dict, codes, valid, stride) in &dims {
                     let raw_c = codes[row] as usize;
@@ -1179,7 +3049,7 @@ impl VectorGroupTable {
                     let c = rem % stride;
                     rem /= stride;
                     if c < dict.len() {
-                        key[d_i] = Value::Text(dict[c].clone());
+                        key[d_i] = Value::Text(dict.as_str_at(c).to_owned());
                     }
                 }
                 self.merge_multi_entry(key, accs);
@@ -1187,9 +3057,10 @@ impl VectorGroupTable {
             return;
         }
 
-        // General multi-column path: zero-allocation direct ColumnVector hash + equality probe!
+        // General multi-column path: zero-allocation direct ColumnVector hash + equality probe.
         let gcols = self.group_cols.clone();
-        for &row in &sel {
+        for i in 0..self.scratch_sel.len() {
+            let row = self.scratch_sel[i];
             let mut h = 0x517c_c1b7_2722_0a95u64;
             for &gc in &gcols {
                 let ch = batch.columns[gc]
@@ -1247,22 +3118,46 @@ impl VectorGroupTable {
                 a.merge_from(b);
             }
         }
-        for (k, accs) in other.str_groups {
-            if let Some(existing) = self.str_groups.get_mut(&k) {
-                for (a, b) in existing.iter_mut().zip(&accs) {
-                    a.merge_from(b);
-                }
+        if !other.str_keys.is_empty() {
+            if self.str_keys.is_empty() {
+                self.str_keys = other.str_keys;
+                self.str_aggs = other.str_aggs;
             } else {
-                self.str_groups.insert(k, accs);
+                let other_len = other.str_keys.len();
+                self.str_keys
+                    .reserve_slots_for(self.str_keys.len().max(other_len));
+                let mut dst_gids: Vec<u32> = Vec::with_capacity(other_len);
+                for src_gid in 0..other_len {
+                    let k = other.str_keys.key(src_gid);
+                    let h = other.str_keys.hash(src_gid);
+                    let (dg, _) = self.str_keys.get_or_insert_with_hash(k, h);
+                    dst_gids.push(dg as u32);
+                }
+                let new_total = self.str_keys.len();
+                for (dst_col, src_col) in self.str_aggs.iter_mut().zip(&other.str_aggs) {
+                    dst_col.resize_empty(new_total);
+                    dst_col.merge_from_mapped(src_col, &dst_gids);
+                }
             }
         }
-        for (k, accs) in other.int_groups {
-            if let Some(existing) = self.int_groups.get_mut(&k) {
-                for (a, b) in existing.iter_mut().zip(&accs) {
-                    a.merge_from(b);
-                }
+        if !other.int_keys.is_empty() {
+            if self.int_keys.is_empty() {
+                self.int_keys = other.int_keys;
+                self.int_aggs = other.int_aggs;
             } else {
-                self.int_groups.insert(k, accs);
+                let other_len = other.int_keys.len();
+                self.int_keys
+                    .reserve_slots_for(self.int_keys.len().max(other_len));
+                let mut dst_gids: Vec<u32> = Vec::with_capacity(other_len);
+                for &k in &other.int_keys.keys {
+                    let (dg, _) = self.int_keys.get_or_insert(k);
+                    dst_gids.push(dg as u32);
+                }
+                let new_total = self.int_keys.len();
+                for (dst_col, src_col) in self.int_aggs.iter_mut().zip(&other.int_aggs) {
+                    dst_col.resize_empty(new_total);
+                    dst_col.merge_from_mapped(src_col, &dst_gids);
+                }
             }
         }
         if let Some(o_null) = other.null_group {
@@ -1282,32 +3177,45 @@ impl VectorGroupTable {
     }
 
     pub fn into_groups(self) -> Vec<(Vec<Value>, Vec<Value>)> {
-        let mut out = Vec::new();
         if let Some(g) = self.global_group {
-            out.push((Vec::new(), g.iter().map(|a| a.finalize()).collect()));
-            return out;
+            return vec![(Vec::new(), g.iter().map(|a| a.finalize()).collect())];
         }
-        for (k, accs) in self.str_groups {
-            out.push((
-                vec![Value::Text(k)],
-                accs.iter().map(|a| a.finalize()).collect(),
-            ));
+        let approx = self.str_keys.len()
+            + self.int_keys.len()
+            + usize::from(self.null_group.is_some())
+            + self.multi_groups.len();
+        let mut out = Vec::with_capacity(approx);
+        let num_aggs = self.agg_kinds.len();
+
+        for gid in 0..self.str_keys.len() {
+            let mut vals = Vec::with_capacity(num_aggs);
+            for col in &self.str_aggs {
+                vals.push(col.finalize_at(gid));
+            }
+            out.push((vec![Value::Text(self.str_keys.key(gid).to_owned())], vals));
         }
-        for (k, accs) in self.int_groups {
-            out.push((
-                vec![Value::Integer(k)],
-                accs.iter().map(|a| a.finalize()).collect(),
-            ));
+        for gid in 0..self.int_keys.len() {
+            let mut vals = Vec::with_capacity(num_aggs);
+            for col in &self.int_aggs {
+                vals.push(col.finalize_at(gid));
+            }
+            out.push((vec![Value::Integer(self.int_keys.keys[gid])], vals));
         }
         if let Some(accs) = self.null_group {
             if self.multi_groups.is_empty() {
-                out.push((vec![Value::Null], accs.iter().map(|a| a.finalize()).collect()));
+                out.push((
+                    vec![Value::Null],
+                    accs.iter().map(|a| a.finalize()).collect(),
+                ));
             } else {
                 // Merge into multi_groups so [Value::Null] can never be emitted twice.
                 let mut merged = self.multi_groups;
                 let h = hash_value_tuple(&[Value::Null]);
                 let bucket = merged.entry(h).or_default();
-                if let Some((_, existing)) = bucket.iter_mut().find(|(ek, _)| ek.len() == 1 && ek[0].is_null()) {
+                if let Some((_, existing)) = bucket
+                    .iter_mut()
+                    .find(|(ek, _)| ek.len() == 1 && ek[0].is_null())
+                {
                     for (ea, na) in existing.iter_mut().zip(&accs) {
                         ea.merge_from(na);
                     }

@@ -4,7 +4,7 @@ use crate::types::{
     read_exact, read_slice, read_u8, read_uvarint, read_zigzag_varint, write_uvarint,
     write_zigzag_varint, zigzag_decode, zigzag_encode, ColumnType, Error, Result, Value,
 };
-use crate::vector::ColumnVector;
+use crate::vector::{ColumnVector, TextBuffer};
 
 // ============================================================================
 // Validity (NULL) bitmap encoding
@@ -1127,7 +1127,7 @@ pub fn decode_column_vector(
                 valid: Some(vec![false; row_count]),
             },
             ColumnType::Text => ColumnVector::DictText {
-                dict: Vec::new(),
+                dict: TextBuffer::empty(),
                 codes: vec![0; row_count],
                 valid: Some(vec![false; row_count]),
             },
@@ -1193,13 +1193,13 @@ pub fn decode_column_vector(
                     let s = String::from_utf8(bytes.to_vec())
                         .map_err(|e| Error::Corruption(format!("Invalid UTF-8: {}", e)))?;
                     Ok(ColumnVector::DictText {
-                        dict: vec![s],
+                        dict: TextBuffer::from_single(s),
                         codes: vec![0u32; row_count],
                         valid: valid_opt,
                     })
                 }
                 1 => {
-                    // DictionaryFrontCoded -> native DictText (ZERO per-row String cloning!)
+                    // DictionaryFrontCoded -> contiguous TextBuffer DictText (2 allocations total!)
                     let dict_len = usize::try_from(read_uvarint(buf, pos)?)
                         .map_err(|_| Error::Corruption("Text dict length overflow".into()))?;
                     let rem = buf.len().saturating_sub(*pos);
@@ -1208,15 +1208,18 @@ pub fn decode_column_vector(
                             "Text dictionary length exceeds remaining bytes".into(),
                         ));
                     }
-                    let mut dict: Vec<String> = Vec::with_capacity(dict_len);
+                    let mut dict_bytes: Vec<u8> = Vec::with_capacity(dict_len.saturating_mul(8));
+                    let mut offsets: Vec<usize> = Vec::with_capacity(dict_len + 1);
+                    offsets.push(0);
+                    let mut prev_start = 0usize;
+                    let mut prev_len = 0usize;
                     for _ in 0..dict_len {
                         let pfx = usize::try_from(read_uvarint(buf, pos)?)
                             .map_err(|_| Error::Corruption("Front-coded prefix overflow".into()))?;
                         let sfx_len = usize::try_from(read_uvarint(buf, pos)?)
                             .map_err(|_| Error::Corruption("Front-coded suffix overflow".into()))?;
                         let sfx = read_slice(buf, pos, sfx_len)?;
-                        let prev = dict.last().map(|s| s.as_bytes()).unwrap_or(&[]);
-                        if pfx > prev.len() {
+                        if pfx > prev_len {
                             return Err(Error::Corruption(
                                 "Front-coded prefix exceeds prev len".into(),
                             ));
@@ -1224,13 +1227,23 @@ pub fn decode_column_vector(
                         let total_len = pfx.checked_add(sfx_len).ok_or_else(|| {
                             Error::Corruption("Front-coded entry length overflow".into())
                         })?;
-                        let mut entry = Vec::with_capacity(total_len);
-                        entry.extend_from_slice(&prev[..pfx]);
-                        entry.extend_from_slice(sfx);
-                        let s = String::from_utf8(entry)
-                            .map_err(|e| Error::Corruption(format!("Invalid UTF-8: {}", e)))?;
-                        dict.push(s);
+                        let entry_start = dict_bytes.len();
+                        dict_bytes.extend_from_within(prev_start..prev_start + pfx);
+                        dict_bytes.extend_from_slice(sfx);
+                        offsets.push(dict_bytes.len());
+                        prev_start = entry_start;
+                        prev_len = total_len;
                     }
+                    let dict_str = String::from_utf8(dict_bytes)
+                        .map_err(|e| Error::Corruption(format!("Invalid UTF-8: {}", e)))?;
+                    for &off in &offsets {
+                        if !dict_str.is_char_boundary(off) {
+                            return Err(Error::Corruption(
+                                "Invalid UTF-8 boundary in front-coded dictionary".into(),
+                            ));
+                        }
+                    }
+                    let dict = TextBuffer::from_raw_parts(dict_str, offsets);
                     let indices = decode_i64_stream(buf, pos, non_null)?;
                     let mut codes = vec![0u32; row_count];
                     if let Some(ref bm) = valid_opt {
@@ -1240,7 +1253,7 @@ pub fn decode_column_vector(
                                 let raw_idx = it.next().unwrap();
                                 let idx = usize::try_from(raw_idx)
                                     .map_err(|_| Error::Corruption("Dict idx out of bounds".into()))?;
-                                if idx >= dict.len() {
+                                if idx >= dict_len {
                                     return Err(Error::Corruption("Dict idx out of bounds".into()));
                                 }
                                 codes[i] = idx as u32;
@@ -1250,7 +1263,7 @@ pub fn decode_column_vector(
                         for (i, raw_idx) in indices.into_iter().enumerate() {
                             let u = usize::try_from(raw_idx)
                                 .map_err(|_| Error::Corruption("Dict idx out of bounds".into()))?;
-                            if u >= dict.len() {
+                            if u >= dict_len {
                                 return Err(Error::Corruption("Dict idx out of bounds".into()));
                             }
                             codes[i] = u as u32;
@@ -1263,39 +1276,46 @@ pub fn decode_column_vector(
                     })
                 }
                 2 => {
-                    // RawSplit
+                    // RawSplit -> contiguous TextBuffer (2 allocations total!)
                     let lengths = decode_i64_stream(buf, pos, non_null)?;
-                    let mut data = Vec::with_capacity(row_count);
+                    let mut total_bytes = 0usize;
+                    for &raw_len in &lengths {
+                        let len = usize::try_from(raw_len).map_err(|_| {
+                            Error::Corruption(format!("Negative text length: {}", raw_len))
+                        })?;
+                        total_bytes = total_bytes.checked_add(len).ok_or_else(|| {
+                            Error::Corruption("RawSplit total text length overflow".into())
+                        })?;
+                    }
+                    let payload = read_slice(buf, pos, total_bytes)?;
+                    let mut offsets = Vec::with_capacity(row_count + 1);
+                    offsets.push(0);
+                    let mut cur = 0usize;
                     if let Some(ref bm) = valid_opt {
                         let mut it = lengths.into_iter();
                         for &is_valid in bm {
                             if is_valid {
-                                let raw_len = it.next().unwrap();
-                                let len = usize::try_from(raw_len).map_err(|_| {
-                                    Error::Corruption(format!("Negative text length: {}", raw_len))
-                                })?;
-                                let bytes = read_slice(buf, pos, len)?;
-                                let s = String::from_utf8(bytes.to_vec()).map_err(|e| {
-                                    Error::Corruption(format!("Invalid UTF-8: {}", e))
-                                })?;
-                                data.push(s);
-                            } else {
-                                data.push(String::new());
+                                cur += it.next().unwrap() as usize;
                             }
+                            offsets.push(cur);
                         }
                     } else {
                         for raw_len in lengths {
-                            let len = usize::try_from(raw_len).map_err(|_| {
-                                Error::Corruption(format!("Negative text length: {}", raw_len))
-                            })?;
-                            let bytes = read_slice(buf, pos, len)?;
-                            let s = String::from_utf8(bytes.to_vec())
-                                .map_err(|e| Error::Corruption(format!("Invalid UTF-8: {}", e)))?;
-                            data.push(s);
+                            cur += raw_len as usize;
+                            offsets.push(cur);
+                        }
+                    }
+                    let data_str = std::str::from_utf8(payload)
+                        .map_err(|e| Error::Corruption(format!("Invalid UTF-8: {}", e)))?;
+                    for &off in &offsets {
+                        if !data_str.is_char_boundary(off) {
+                            return Err(Error::Corruption(
+                                "Invalid UTF-8 boundary in RawSplit text column".into(),
+                            ));
                         }
                     }
                     Ok(ColumnVector::Text {
-                        data,
+                        data: TextBuffer::from_raw_parts(data_str.to_owned(), offsets),
                         valid: valid_opt,
                     })
                 }
