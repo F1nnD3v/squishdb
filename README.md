@@ -4,7 +4,7 @@
 [![Crates.io](https://img.shields.io/crates/v/squishdb?include_prereleases)](https://crates.io/crates/squishdb)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-SquishDB is a single-file embedded SQL database written in Rust. It stores rows in 4,096-row columnar pages and picks the smallest lossless codec for each column on each page. On our benchmark suite, database files come out 6x to 19.4x smaller than vacuumed SQLite files, and smaller than Parquet at Zstd level 9, with bit-exact round-trips for integers, IEEE-754 floats, text, and blobs.
+SquishDB is a single-file embedded SQL database written in Rust. It stores rows in 16,384-row columnar pages and picks the smallest lossless codec for each column on each page. On our benchmark suite, relational database files come out 5.4x to 18.6x smaller than vacuumed SQLite files (7.3x overall), and smaller than Parquet at Zstd level 9, with bit-exact round-trips for integers, IEEE-754 floats, text, and blobs.
 
 This release is `v0.5.0-alpha.3` (`SQSHDB05`). Existing `SQSHDB04` databases migrate forward automatically on open. Keep separate backups if you put production data in an alpha release. Read the [documentation](https://f1nnd3v.github.io/squishdb/) and [CHANGELOG.md](CHANGELOG.md).
 
@@ -186,8 +186,8 @@ See [docs/BINDINGS.md](docs/BINDINGS.md) for install commands, full CI status ma
 | Dimension | SQLite | DuckDB | SquishDB |
 |---|---|---|---|
 | Typical binary size | ~1 MB C library | ~40 to 60 MB C++ library | ~3 MB pure-Rust binary (~1.5 MB compressed download, no C toolchain) |
-| Storage layout | 4 KB row-oriented B-tree pages | Columnar row groups (~122,880 rows) | Hybrid 4,096-row PAX-v4 columnar pages + compressed B-tree secondary indexes |
-| Disk footprint on structured data | Baseline (uncompressed pages) | Compact columnar files | 6x to 19.4x smaller than vacuumed SQLite on our benchmark suite |
+| Storage layout | 4 KB row-oriented B-tree pages | Columnar row groups (~122,880 rows) | Hybrid 16,384-row PAX-v4 columnar pages + compressed B-tree secondary indexes |
+| Disk footprint on structured data | Baseline (uncompressed pages) | Compact columnar files | 5.4x to 18.6x smaller than vacuumed SQLite on our benchmark suite (7.3x overall) |
 | Direct SQLite migration | Native | Via SQLite scanner extension | Built-in `squishdb migrate` in pure Rust (no `libsqlite3`) |
 | Best fit | Heavy OLTP, random point updates, production reliability | Multi-GB OLAP, Parquet/CSV federation, complex analytical SQL | Embedded single-file archives, telemetry, market data, and local analytics where disk size and binary size matter |
 
@@ -195,7 +195,7 @@ SQLite remains the better choice when your workload is heavy random-update OLTP 
 
 ## Current limitations (Alpha)
 
-- **Write amplification on point updates and deletes.** Persisted PAX-v4 pages store up to 4,096 rows per page. Updating or deleting a single row marks its slot deleted in catalog metadata and appends the replacement row to the hot buffer. Dead slots occupy space until a page becomes empty or you run `VACUUM`. High-churn random-update OLTP workloads are better served by SQLite.
+- **Write amplification on point updates and deletes.** Persisted PAX-v4 pages store up to 16,384 rows per page by default (configurable via `DbOptions.page_rows`). Updating or deleting a single row marks its slot deleted in catalog metadata and appends the replacement row to the hot buffer. Dead slots occupy space until a page becomes empty or you run `VACUUM`. High-churn random-update OLTP workloads are better served by SQLite.
 - **Local filesystem locking only.** Cross-process coordination uses `flock` on Unix and `LockFileEx` on Windows in [src/lock.rs](src/lock.rs). These advisory locks require a local disk and are not safe over NFS, SMB, or cloud-synced directories.
 - **Crash recovery and fuzzing maturity.** The test suite covers byte-by-byte WAL truncation, every-byte WAL bit-flips, A/B superblock failover on torn checkpoints, atomic `VACUUM` with stale WAL recovery, PAX page CRC32 verification, a 2,000-vector randomized codec test, and a 350-step OLTP oracle test. SquishDB has not yet undergone multi-day coverage-guided fuzzing (AFL/libFuzzer) or kernel power-loss fault injection (`dm-flakey`).
 - **SQL dialect scope.** SquishDB implements a practical subset of SQLite-style SQL, not complete SQLite compatibility. Triggers, views, virtual tables, FTS, JSON SQL functions, recursive CTEs, and `PRAGMA` statements are not implemented.
@@ -205,7 +205,7 @@ SQLite remains the better choice when your workload is heavy random-update OLTP 
 
 A database lives in one `.sqdb` file with double-buffered A/B CRC32 superblocks, a CRC32-framed `.sqdb-wal` write-ahead log, and OS file locking (`LockFileEx` on Windows, `flock` on Unix) in [src/lock.rs](src/lock.rs).
 
-**PAX-v4 columnar pages and forward format migration.** Each 4,096-row page stores a CRC32-verified chunk offset table followed by independently compressed column chunks in [src/pax.rs](src/pax.rs) and [src/storage.rs](src/storage.rs). Queries only read, verify, and decompress the columns they touch. Format `SQSHDB05` reads `SQSHDB04` files directly and upgrades them atomically through the inactive A/B superblock slot.
+**PAX-v4 columnar pages and forward format migration.** Each 16,384-row page stores a CRC32-verified chunk offset table followed by independently compressed column chunks in [src/pax.rs](src/pax.rs) and [src/storage.rs](src/storage.rs). Queries only read, verify, and decompress the columns they touch. Format `SQSHDB05` reads `SQSHDB04` files directly and upgrades them atomically through the inactive A/B superblock slot.
 
 **Per-column lossless codecs.** The encoder in [src/encoding.rs](src/encoding.rs) tries codecs per column and keeps the smallest output. Integers use Constant, FOR + Bitpack, Delta + ZigZag + Bitpack, Delta + Varint, RLE, Dictionary + Bitpack, or Raw, and `INTEGER PRIMARY KEY` aliases `rowid` for zero duplicate bytes. Floats use Constant, ScaledDecimal verified bit-for-bit via `.to_bits()`, 8-lane ByteShuffle, or Raw. Text and blobs use Constant, lexicographically sorted front-coded dictionaries, or split-length Raw.
 
@@ -213,11 +213,11 @@ A database lives in one `.sqdb` file with double-buffered A/B CRC32 superblocks,
 
 **Cross-process multi-writer MVCC and nested savepoints.** [src/mvcc.rs](src/mvcc.rs) provides `SharedDatabase` and `MvccConnection` with Snapshot Isolation across threads and across separate OS processes. Readers never block writers and writers never block readers. Disjoint row or table writes commit concurrently using incremental WAL sync and a CRC32-framed MVCC commit log, while overlapping writes enforce First-Committer-Wins conflict detection. Both `Database` and `MvccConnection` support nested `SAVEPOINT`, `RELEASE SAVEPOINT`, and `ROLLBACK TO SAVEPOINT`.
 
-**Composite and range B-tree secondary indexes.** [src/index.rs](src/index.rs) writes 4,096-entry front-coded compressed B-tree leaf blocks (and optional `USING HASH` blocks) with a sparse directory in the catalog, an LRU block cache in [src/cache.rs](src/cache.rs), and automatic 6-bit-per-key per-page Bloom filters. B-tree indexes handle equality, `<`, `<=`, `>`, `>=`, `BETWEEN`, `UNIQUE`, `ASC`/`DESC`, and leftmost composite prefixes.
+**Composite and range B-tree secondary indexes.** [src/index.rs](src/index.rs) writes 4,096-entry front-coded compressed B-tree leaf blocks (and optional `USING HASH` blocks) with a sparse directory in the catalog, an LRU block cache in [src/cache.rs](src/cache.rs), and adaptive budgeted per-page Bloom filters. B-tree indexes handle equality, `<`, `<=`, `>`, `>=`, `BETWEEN`, `UNIQUE`, `ASC`/`DESC`, and leftmost composite prefixes.
 
 **Direct SQLite 3 migration.** [src/sqlite_import.rs](src/sqlite_import.rs) parses SQLite 3 table and `WITHOUT ROWID` index B-tree pages, overflow chains, record serial types, and `-wal` files in pure Rust without linking `libsqlite3`, copying tables, constraints, and indexes straight into compressed PAX pages.
 
-**SQL engine.** [src/sql.rs](src/sql.rs) implements `WITH` CTEs, `FROM` and `IN` subqueries, window functions (`ROW_NUMBER()`, `RANK()`, `SUM`/`AVG`/`COUNT` `OVER`), cost-based join reordering with predicate pushdown and multi-column hash `INNER` and `LEFT JOIN`, single-column and multi-column vectorized `GROUP BY`/`HAVING`, `FOREIGN KEY` (`RESTRICT`, `CASCADE`, `SET NULL`, `SET DEFAULT`), `CHECK`, `UNIQUE`, `DEFAULT`, nested `SAVEPOINT`s, `ALTER TABLE ADD COLUMN`, `DROP COLUMN`, and `RENAME COLUMN`, `CLUSTER BY`, `VACUUM [SORT BY ...]`, `BACKUP TO`, and `EXPLAIN`.
+**SQL engine.** [src/sql.rs](src/sql.rs) implements `WITH` CTEs, `FROM` and `IN` subqueries, window functions (`ROW_NUMBER()`, `RANK()`, `SUM`/`AVG`/`COUNT` `OVER`), cost-based join reordering with predicate pushdown and multi-column hash `INNER` and `LEFT JOIN`, single-column and multi-column vectorized `GROUP BY`/`HAVING`, time-series `TIME_BUCKET`, `FIRST`, `LAST`, and `NOW`, `INSERT ... SELECT`, `FOREIGN KEY` (`RESTRICT`, `CASCADE`, `SET NULL`, `SET DEFAULT`), `CHECK`, `UNIQUE`, `DEFAULT`, nested `SAVEPOINT`s, `ALTER TABLE ADD COLUMN`, `DROP COLUMN`, and `RENAME COLUMN`, `CLUSTER BY`, `VACUUM [SORT BY ...]`, `BACKUP TO`, and `EXPLAIN`.
 
 ## Benchmarks
 
@@ -229,21 +229,21 @@ Measured against vacuumed SQLite C and Apache Parquet with Zstd level 9 on the s
 
 | Benchmark | SQLite C | Parquet (Zstd L9) | SquishDB v0.5 | Comparison |
 |---|---:|---:|---:|---:|
-| GROUP BY + SUM/AVG/COUNT (100k rows) | 15.68 ms, 9.21 MB | n/a | 1.66 ms, 1.29 MB | 9.47x faster, 7.14x smaller |
-| 200 random UUID lookups (40k rows, B-tree) | 13.95 ms, 4.64 MB | n/a | 12.33 ms, 2.45 MB | 1.13x faster, 1.90x smaller |
-| UUID B-tree index disk overhead (40k rows) | +1,752 KB | n/a | +948 KB | 1.85x smaller B-tree index |
-| Multi-device IoT clustered (150k rows) | 7.82 MB | 1.50 MB | 0.40 MB | 19.44x smaller than SQLite, 3.74x smaller than Parquet |
-| JSON telemetry logs (80k rows) | 14.81 MB | 1.47 MB | 1.05 MB | 14.09x smaller than SQLite |
+| GROUP BY + SUM/AVG/COUNT (100k rows) | 18.16 ms, 9.21 MB | n/a | 2.34 ms, 1.16 MB | 7.75x faster, 7.97x smaller |
+| 200 random UUID lookups (40k rows, B-tree) | 11.55 ms, 4.64 MB | n/a | 12.81 ms, 2.41 MB | 1.93x smaller |
+| UUID B-tree index disk overhead (40k rows) | +1,752 KB | n/a | +932 KB | 1.88x smaller B-tree index |
+| Multi-device IoT clustered (150k rows) | 7.82 MB | 1.50 MB | 0.49 MB | 16.02x smaller than SQLite, 3.08x smaller than Parquet |
+| JSON telemetry logs (80k rows) | 14.81 MB | 1.47 MB | 1.04 MB | 14.28x smaller than SQLite |
 | Random 4 KB blobs (incompressible) | 8.80 MB | 7.85 MB | 7.81 MB | +0.58 B/row overhead |
 
 ### Insert throughput
 
 Measured in release mode:
 
-- Single-row auto-commit with `sync_wal = true` (fsync per row) measured 1,260 rows/sec.
-- Single-row auto-commit with `sync_wal = false` (buffered WAL) measured 234,039 rows/sec.
-- Batched WAL transaction at 1,000 rows per `COMMIT` with `sync_wal = true` measured 464,071 rows/sec.
-- Direct bulk PAX-v4 load plus parallel Brotli checkpoint over 50,000 rows measured 2,279,743 rows/sec.
+- Single-row auto-commit with `sync_wal = true` (fsync per row) measured 1,007 rows/sec.
+- Single-row auto-commit with `sync_wal = false` (buffered WAL) measured 119,168 rows/sec.
+- Batched WAL transaction at 1,000 rows per `COMMIT` with `sync_wal = true` measured 310,356 rows/sec.
+- Direct bulk PAX-v4 load plus parallel Brotli checkpoint over 50,000 rows measured 1,266,961 rows/sec.
 
 Single-row fsynced writes are bound by disk fsync latency, so wrap bulk writes in `BEGIN` / `COMMIT` or call `insert_batch` or `bulk_insert`.
 
@@ -260,6 +260,16 @@ python3 benchmarks/verify_real_dataset.py \
 ```
 
 Use your own CSV or SQLite dataset with the verifier. It checks the row count and a random bit-exact sample, then reports file sizes and query latencies. For a CSV source, add `--build-sqlite` to create a temporary vacuumed SQLite comparison file.
+
+[benchmarks/real_world.py](benchmarks/real_world.py) loads one CSV or Parquet file into SquishDB, SQLite, and DuckDB and writes Parquet (Zstd level 9) as a size reference. It reports disk size, ingest time, and warm query latency for a full scan, a time range, `GROUP BY`, a time-bucket `GROUP BY`, and a text filter, and it checks every query result against SQLite. Presets cover the nycflights13 flights table, one month of NYC TLC yellow taxi trips, and XAUUSD tick exports:
+
+```bash
+cargo build --release
+python3 -m pip install duckdb pyarrow
+python3 benchmarks/real_world.py --preset flights --file flights.csv
+python3 benchmarks/real_world.py --preset nyc-taxi --file yellow_tripdata_2024-01.parquet
+python3 benchmarks/real_world.py --preset xauusd --file XAUUSD_ticks.csv --ts-col time --ts-unit ms
+```
 
 ## Backups
 

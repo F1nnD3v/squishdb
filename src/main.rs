@@ -513,7 +513,7 @@ fn run_import_bin(
     }
 
     let num_rows = read_u64_le(&mut reader)?;
-    let chunk_size = 4096usize;
+    let chunk_size = squishdb::pax::DEFAULT_PAGE_ROWS * 4;
     let mut batch: Vec<Vec<Value>> = Vec::with_capacity(chunk_size);
 
     for _ in 0..num_rows {

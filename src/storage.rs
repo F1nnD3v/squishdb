@@ -1492,7 +1492,13 @@ impl StorageFile {
             return Err(Error::Sql("Database is opened read-only".into()));
         }
         let raw_cat = catalog.serialize();
-        let (algo, stored_cat) = compress_bytes(&raw_cat, profile)?;
+        // Catalog commits happen once per checkpoint or vacuum, so use Brotli quality 6
+        // for Balanced/Max profiles to shrink zone maps and page metadata further.
+        let cat_profile = match profile {
+            CompressionProfile::Balanced => CompressionProfile::Max,
+            other => other,
+        };
+        let (algo, stored_cat) = compress_bytes(&raw_cat, cat_profile)?;
         let crc = crc32fast::hash(&stored_cat);
         let stored_len = u32::try_from(stored_cat.len())
             .map_err(|_| Error::InvalidData("Catalog exceeds 4 GiB".into()))?;

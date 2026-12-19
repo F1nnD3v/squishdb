@@ -6,6 +6,11 @@ All notable changes to SquishDB are listed here. The format follows Keep a Chang
 
 ### Added
 
+- `TIME_BUCKET(width, ts [, unit])` rounds an `INTEGER` Unix timestamp down to the start of its bucket. `width` is an integer or a duration string such as `'5m'` or `'1 hour'`, and `unit` is `'s'`, `'ms'`, `'us'`, or `'ns'`.
+- `NOW([unit])` returns the current Unix time for retention deletes such as `DELETE FROM t WHERE ts < NOW('ms') - 30 * 86400000`.
+- `FIRST(value, ts)` and `LAST(value, ts)` aggregates for open and close prices in OHLC rollups.
+- `INSERT INTO t [(cols)] SELECT ...` to store downsampled rollups in a table.
+- `GROUP BY` resolves `SELECT` aliases when no real column has that name.
 - `squishdb import` and `squishdb export` CLI commands for CSV, TSV, Parquet, and Arrow IPC files.
 - `import_csv`, `export_csv`, and `export_csv_file` in the library. CSV support uses `std` only. Import checks the whole file before it writes a row, and infers INTEGER, REAL, or TEXT for new tables.
 - Optional `arrow` and `parquet` Cargo features with `squishdb::arrow_io::{import_arrow, export_arrow, import_parquet, export_parquet}`. Parquet reads Snappy, LZ4, gzip, and Brotli pages in pure Rust. The `parquet-zstd` feature adds Zstd pages and needs a C compiler.
