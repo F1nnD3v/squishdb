@@ -112,16 +112,16 @@ squishdb bench-lookup demo.sqdb < queries.sql
 use squishdb::{Database, DbOptions};
 use squishdb::pax::CompressionProfile;
 
-// Default: Balanced compression, 4,096 rows per page, buffered WAL
+// Default: Balanced compression, 16,384 rows per page, buffered WAL
 let mut db = Database::open("data.sqdb")?;
 
 // Strict durability, higher compression, and 4 parallel query workers
 let opts = DbOptions {
-    page_rows: 4096,
+    page_rows: 16_384,
     compression: CompressionProfile::Max,
     sync_wal: true,
-    auto_checkpoint_rows: 16384,
-    cache_pages: 128,
+    auto_checkpoint_rows: 32_768,
+    cache_pages: 64,
     index_cache_blocks: 64,
     parallel_workers: 4,
 };
@@ -278,11 +278,56 @@ Supported query syntax:
 - `SELECT [DISTINCT]`, column and table aliases, qualified wildcards (`t.*`), and quoted identifiers (`"a""b"`).
 - `INNER JOIN` and `LEFT [OUTER] JOIN` with cost-based join reordering, single-table predicate pushdown, multi-column smaller-side hash join, and nested-loop fallback. `RIGHT`, `FULL`, `CROSS`, and `NATURAL` joins return an explicit error.
 - `WHERE` with 3-valued `NULL` logic: `AND`, `OR`, `NOT`, `IS [NOT] NULL`, `[NOT] BETWEEN`, `[NOT] IN (...)`, `[NOT] IN (SELECT ...)`, `[NOT] LIKE`, and `CASE WHEN ... THEN ... ELSE ... END`.
-- Single-column and multi-column vectorized `GROUP BY`, `HAVING`, `COUNT(*)`, `COUNT([DISTINCT] expr)`, `SUM`, `AVG`, `MIN`, and `MAX`.
+- Single-column and multi-column vectorized `GROUP BY`, `HAVING`, `COUNT(*)`, `COUNT([DISTINCT] expr)`, `SUM`, `AVG`, `MIN`, and `MAX`. `GROUP BY` also takes expressions and `SELECT` aliases.
+- Time-series functions `TIME_BUCKET`, `NOW`, `FIRST`, and `LAST`. See [Time series](#time-series).
+- `INSERT INTO t [(cols)] SELECT ...`.
 - Window functions: `ROW_NUMBER()`, `RANK()`, `COUNT(*) OVER (...)`, `SUM(...) OVER (...)`, and `AVG(...) OVER (...)` with SQL `RANGE` peer-tie semantics when `ORDER BY` is present.
 - `ORDER BY ... [ASC|DESC]`, `LIMIT`, and `OFFSET`.
 - `EXPLAIN <SELECT>` to print the execution plan and pruning counts.
 - `PRAGMA STATS;` to print the storage and cache report.
+
+### Time series
+
+SquishDB stores timestamps as `INTEGER` Unix time. Pick one unit per column (seconds, milliseconds, microseconds, or nanoseconds) and pass it to the functions below. Seconds is the default.
+
+```sql
+CREATE TABLE ticks (ts INTEGER NOT NULL, price REAL, volume INTEGER) CLUSTER BY (ts);
+
+-- 1-minute OHLC candles from millisecond ticks
+SELECT TIME_BUCKET('1m', ts, 'ms') AS bucket,
+       FIRST(price, ts) AS open,
+       MAX(price)       AS high,
+       MIN(price)       AS low,
+       LAST(price, ts)  AS close,
+       SUM(volume)      AS volume
+FROM ticks
+GROUP BY bucket
+ORDER BY bucket;
+
+-- Store the rollup in its own table
+CREATE TABLE candles_1m (bucket INTEGER PRIMARY KEY, open REAL, high REAL, low REAL, close REAL, volume INTEGER);
+INSERT INTO candles_1m
+SELECT TIME_BUCKET('1m', ts, 'ms') AS b, FIRST(price, ts), MAX(price), MIN(price), LAST(price, ts), SUM(volume)
+FROM ticks WHERE ts >= ? GROUP BY b;
+
+-- Keep 30 days of raw ticks
+DELETE FROM ticks WHERE ts < NOW('ms') - 30 * 86400000;
+```
+
+| Function | Result |
+|---|---|
+| `TIME_BUCKET(width, ts [, unit])` | Start of the bucket that holds `ts`, as an `INTEGER` in the same unit. `width` is an integer in `ts` units or a duration string. Buckets align to 1970-01-01 and round toward negative infinity. |
+| `NOW([unit])` | Current Unix time as an `INTEGER`. |
+| `FIRST(value, ts)` | `value` from the row with the smallest non-`NULL` `ts`. On a tie, the first row in scan order wins. |
+| `LAST(value, ts)` | `value` from the row with the largest non-`NULL` `ts`. On a tie, the last row in scan order wins. |
+
+Scan order is insertion order while rows remain in the hot buffer. Page flushes during `bulk_insert` and `CHECKPOINT` sort each flushed batch by the table's `CLUSTER BY` keys, and `VACUUM` re-sorts the entire table by those keys.
+
+Units are `'s'`, `'ms'`, `'us'`, and `'ns'`. Duration strings take a whole number and a unit: `ns`, `us`, `ms`, `s`, `m`, `h`, `d`, or `w`, and the long forms `seconds`, `minutes`, `hours`, `days`, and `weeks`. `'5m'`, `'15 minutes'`, and `'1 hour'` all work. Months and years return an error because their length varies.
+
+`GROUP BY` accepts a `SELECT` alias such as `bucket`. A real column with the same name takes precedence over the alias. `INSERT INTO t [(cols)] SELECT ...` runs the `SELECT` to completion before the first insert, so it can read from its own target table.
+
+Grouping by `TIME_BUCKET` uses the hash aggregate path, not the vectorized `GROUP BY`. Empty buckets do not appear in the output.
 
 ### Transactions and maintenance
 
@@ -307,7 +352,7 @@ BACKUP TO 'snapshot.sqdb';         -- atomic online backup
 
 ## Compression tips
 
-SquishDB picks the smallest lossless codec per column per 4,096-row page, so default tables compress well already. Four choices push files from 6x smaller into the 10x to 20x range:
+SquishDB picks the smallest lossless codec per column per 16,384-row page, so default tables compress well already. Four choices push files from 6x smaller into the 10x to 20x range:
 
 1. **Cluster on low-cardinality columns first, then timestamp.** For example, `CLUSTER BY (device_id, ts)` or `CLUSTER BY (service, level, ts)`. Grouping identical prefixes together improves Delta, RLE, front-coded dictionaries, and zone-map page pruning at the same time. Run `VACUUM;` after loading unsorted data.
 2. **Use `INTEGER PRIMARY KEY`.** SquishDB maps it directly onto the page's internal delta-encoded `rowid` stream, so that column takes zero extra bytes on disk.
@@ -316,7 +361,7 @@ SquishDB picks the smallest lossless codec per column per 4,096-row page, so def
    - `CompressionProfile::Max`: strongest compression for archival tables, roughly 5% to 15% smaller on text and JSON at higher write CPU cost.
    - `CompressionProfile::Fast`: Zlib fast mode for write-heavy workloads.
    - `CompressionProfile::None`: columnar encodings only (Delta, FOR, RLE, Dictionary) with no general-purpose compressor.
-4. **Run `CHECKPOINT;` after bulk writes.** Uncheckpointed rows sit uncompressed in `.sqdb-wal` until `auto_checkpoint_rows` (default 16,384) or an explicit `CHECKPOINT;`.
+4. **Run `CHECKPOINT;` after bulk writes.** Uncheckpointed rows sit uncompressed in `.sqdb-wal` until `auto_checkpoint_rows` (default 32,768) or an explicit `CHECKPOINT;`.
 
 ## Files, locking, and durability
 

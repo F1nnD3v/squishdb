@@ -2202,7 +2202,8 @@ pub fn migrate_sqlite<P1: AsRef<Path>, P2: AsRef<Path>>(
             .iter()
             .map(|c| c.default_value.clone().unwrap_or(Value::Null))
             .collect();
-        let mut batch: Vec<Vec<Value>> = Vec::with_capacity(4096);
+        let batch_limit = crate::pax::DEFAULT_PAGE_ROWS * 4;
+        let mut batch: Vec<Vec<Value>> = Vec::with_capacity(batch_limit);
 
         if tbl.without_rowid {
             // In SQLite WITHOUT ROWID index B-trees, record fields are ordered as:
@@ -2234,7 +2235,7 @@ pub fn migrate_sqlite<P1: AsRef<Path>, P2: AsRef<Path>>(
                 }
                 batch.push(vals);
                 total_rows += 1;
-                if batch.len() >= 4096 {
+                if batch.len() >= batch_limit {
                     db.bulk_insert(&tbl.name, std::mem::take(&mut batch))?;
                 }
                 Ok(())
@@ -2261,7 +2262,7 @@ pub fn migrate_sqlite<P1: AsRef<Path>, P2: AsRef<Path>>(
                 }
                 batch.push(vals);
                 total_rows += 1;
-                if batch.len() >= 4096 {
+                if batch.len() >= batch_limit {
                     db.bulk_insert(&tbl.name, std::mem::take(&mut batch))?;
                 }
                 Ok(())
