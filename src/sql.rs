@@ -7,7 +7,7 @@ use crate::types::{
     CheckConstraint, ColumnDef, ColumnType, Error, FkAction, ForeignKeyDef, Result, Row,
     TableSchema, Value,
 };
-use crate::vector::{VecAggKind, VecFilter};
+use crate::vector::{VecAggKind, VecFilter, VecGroupKey, VecIntOp};
 use crate::{Database, QueryResult};
 
 // ============================================================================
@@ -3795,7 +3795,102 @@ enum VecSelectItem {
     Agg(usize),
 }
 
-/// Attempts to run a single-table GROUP BY query (0, 1, or N group columns) through the
+/// Compiles a GROUP BY or SELECT expression into a `VecGroupKey` for the vectorized engine.
+/// Returns `None` for unsupported, non-literal, NULL-width, or invalid expressions so the
+/// query falls back to the scalar hash aggregate path with identical error and NULL behavior.
+fn compile_vec_group_key(
+    expr: &Expr,
+    schema: &TableSchema,
+    base_alias: &str,
+) -> Option<VecGroupKey> {
+    match expr {
+        Expr::Column { table, name } => {
+            if !alias_matches(table, base_alias) {
+                return None;
+            }
+            let ci = schema.col_index(name)?;
+            Some(VecGroupKey::Column(ci))
+        }
+        Expr::Function {
+            func: ScalarFunc::TimeBucket,
+            args,
+        } => {
+            if args.len() < 2 || args.len() > 3 {
+                return None;
+            }
+            let (table, name) = match &args[1] {
+                Expr::Column { table, name } => (table, name),
+                _ => return None,
+            };
+            if !alias_matches(table, base_alias) {
+                return None;
+            }
+            let ci = schema.col_index(name)?;
+            if schema.columns[ci].col_type != ColumnType::Integer {
+                return None;
+            }
+            let unit_nanos = match args.get(2) {
+                Some(Expr::Literal(u)) => timestamp_unit_nanos(u).ok()?,
+                Some(_) => return None,
+                None => 1_000_000_000,
+            };
+            let width: i64 = match &args[0] {
+                Expr::Literal(Value::Integer(w)) => *w,
+                Expr::Literal(Value::Text(d)) => {
+                    let nanos = parse_duration_nanos(d).ok()?;
+                    if nanos % unit_nanos != 0 {
+                        return None;
+                    }
+                    i64::try_from(nanos / unit_nanos).ok()?
+                }
+                _ => return None,
+            };
+            if width <= 0 {
+                return None;
+            }
+            Some(VecGroupKey::TimeBucket { col: ci, width })
+        }
+        Expr::Binary { left, op, right } => {
+            let vec_op = match op {
+                BinOp::Add => VecIntOp::Add,
+                BinOp::Sub => VecIntOp::Sub,
+                BinOp::Mul => VecIntOp::Mul,
+                BinOp::Div => VecIntOp::Div,
+                _ => return None,
+            };
+            let (ci, rhs) = match (left.as_ref(), right.as_ref()) {
+                (Expr::Column { table, name }, Expr::Literal(Value::Integer(rhs)))
+                    if alias_matches(table, base_alias) =>
+                {
+                    let ci = schema.col_index(name)?;
+                    (ci, *rhs)
+                }
+                (Expr::Literal(Value::Integer(lhs)), Expr::Column { table, name })
+                    if matches!(vec_op, VecIntOp::Add | VecIntOp::Mul)
+                        && alias_matches(table, base_alias) =>
+                {
+                    let ci = schema.col_index(name)?;
+                    (ci, *lhs)
+                }
+                _ => return None,
+            };
+            if schema.columns[ci].col_type != ColumnType::Integer {
+                return None;
+            }
+            if matches!(vec_op, VecIntOp::Div) && rhs == 0 {
+                return None;
+            }
+            Some(VecGroupKey::IntArith {
+                col: ci,
+                op: vec_op,
+                rhs,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Attempts to run a single-table GROUP BY query (0, 1, or N group keys) through the
 /// zero-transposition parallel vectorized batch engine.
 fn try_vectorized_group_by(
     db: &mut Database,
@@ -3807,20 +3902,20 @@ fn try_vectorized_group_by(
         return Ok(None);
     }
 
-    // Collect 0, 1, or N group-by column indices on `base_schema`.
-    let mut group_cols: Vec<usize> = Vec::with_capacity(sel.group_by.len());
+    // Collect 0, 1, or N group-by keys on `base_schema`, resolving SELECT aliases
+    // (real columns take precedence over aliases, matching SQLite and the hash path).
+    let eval_schema = EvalSchema::from_single(base_alias, base_schema);
+    let mut group_keys: Vec<VecGroupKey> = Vec::with_capacity(sel.group_by.len());
     for gexpr in &sel.group_by {
-        if let Expr::Column { table, name } = gexpr {
-            if !alias_matches(table, base_alias) {
-                return Ok(None);
-            }
-            let ci = match base_schema.col_index(name) {
-                Some(i) => i,
-                None => return Ok(None),
-            };
-            group_cols.push(ci);
-        } else {
-            return Ok(None);
+        let resolved = substitute_select_aliases(gexpr, &sel.items, &eval_schema, false)?;
+        if expr_contains_aggregate(&resolved) {
+            return Err(Error::Sql(
+                "Aggregate functions are not allowed in GROUP BY".into(),
+            ));
+        }
+        match compile_vec_group_key(&resolved, base_schema, base_alias) {
+            Some(gk) => group_keys.push(gk),
+            None => return Ok(None),
         }
     }
 
@@ -3833,14 +3928,14 @@ fn try_vectorized_group_by(
         },
     };
 
-    // Every SELECT item must be either one of the group_by columns or a supported direct aggregate
+    // Every SELECT item must be either one of the group_by keys or a supported direct aggregate
     let mut agg_kinds: Vec<VecAggKind> = Vec::new();
     let mut item_plan: Vec<VecSelectItem> = Vec::new();
     let mut out_cols = Vec::new();
     let mut needed = vec![false; base_schema.columns.len()];
 
-    for &gc in &group_cols {
-        needed[gc] = true;
+    for &gk in &group_keys {
+        needed[gk.col_idx()] = true;
     }
     if let Some(ref w) = sel.where_clause {
         collect_expr_columns(w, base_schema, &mut needed)?;
@@ -3853,20 +3948,6 @@ fn try_vectorized_group_by(
         };
         out_cols.push(alias.clone().unwrap_or_else(|| default_expr_label(expr)));
         match expr {
-            Expr::Column { table, name } => {
-                if !alias_matches(table, base_alias) {
-                    return Ok(None);
-                }
-                let ci = match base_schema.col_index(name) {
-                    Some(i) => i,
-                    None => return Ok(None),
-                };
-                let gpos = match group_cols.iter().position(|&g| g == ci) {
-                    Some(p) => p,
-                    None => return Ok(None),
-                };
-                item_plan.push(VecSelectItem::GroupCol(gpos));
-            }
             Expr::Aggregate(agg) => {
                 let kind = match agg {
                     AggFunc::CountStar => VecAggKind::CountStar,
@@ -3957,17 +4038,65 @@ fn try_vectorized_group_by(
                             return Ok(None);
                         }
                     }
+                    AggFunc::First(val_e, ts_e) | AggFunc::Last(val_e, ts_e) => {
+                        let (val_ci, ts_ci) = match (val_e.as_ref(), ts_e.as_ref()) {
+                            (
+                                Expr::Column {
+                                    table: vt,
+                                    name: vn,
+                                },
+                                Expr::Column {
+                                    table: tt,
+                                    name: tn,
+                                },
+                            ) if alias_matches(vt, base_alias) && alias_matches(tt, base_alias) => {
+                                let vci = match base_schema.col_index(vn) {
+                                    Some(i) => i,
+                                    None => return Ok(None),
+                                };
+                                let tci = match base_schema.col_index(tn) {
+                                    Some(i) => i,
+                                    None => return Ok(None),
+                                };
+                                (vci, tci)
+                            }
+                            _ => return Ok(None),
+                        };
+                        needed[val_ci] = true;
+                        needed[ts_ci] = true;
+                        if matches!(agg, AggFunc::First(..)) {
+                            VecAggKind::First {
+                                val_col: val_ci,
+                                ts_col: ts_ci,
+                            }
+                        } else {
+                            VecAggKind::Last {
+                                val_col: val_ci,
+                                ts_col: ts_ci,
+                            }
+                        }
+                    }
                     _ => return Ok(None),
                 };
                 let ai = agg_kinds.len();
                 agg_kinds.push(kind);
                 item_plan.push(VecSelectItem::Agg(ai));
             }
-            _ => return Ok(None),
+            _ => {
+                let gk = match compile_vec_group_key(expr, base_schema, base_alias) {
+                    Some(k) => k,
+                    None => return Ok(None),
+                };
+                let gpos = match group_keys.iter().position(|&g| g == gk) {
+                    Some(p) => p,
+                    None => return Ok(None),
+                };
+                item_plan.push(VecSelectItem::GroupCol(gpos));
+            }
         }
     }
 
-    // If HAVING is present, allow `COUNT(*) op lit`, `agg_alias op lit`, or `group_col op lit`
+    // If HAVING is present, allow `COUNT(*) op lit`, `agg_alias op lit`, or `group_key op lit`
     let having_check: Option<(VecSelectItem, BinOp, Value)> = if let Some(ref h) = sel.having {
         if let Expr::Binary { left, op, right } = h {
             if !matches!(
@@ -3984,14 +4113,38 @@ fn try_vectorized_group_by(
                         Some((VecSelectItem::Agg(ai), *op, lit.clone()))
                     }
                     Expr::Column { table: None, name } => {
-                        if let Some(pos) = out_cols.iter().position(|c| c.eq_ignore_ascii_case(name))
-                        {
+                        let mut matches = out_cols
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, c)| c.eq_ignore_ascii_case(name));
+                        if let Some((pos, _)) = matches.next() {
+                            if matches.next().is_some() {
+                                return Ok(None);
+                            }
                             Some((item_plan[pos], *op, lit.clone()))
+                        } else if let Some(gk) =
+                            compile_vec_group_key(left, base_schema, base_alias)
+                        {
+                            let gpos = match group_keys.iter().position(|&g| g == gk) {
+                                Some(p) => p,
+                                None => return Ok(None),
+                            };
+                            Some((VecSelectItem::GroupCol(gpos), *op, lit.clone()))
                         } else {
                             return Ok(None);
                         }
                     }
-                    _ => return Ok(None),
+                    other => {
+                        let gk = match compile_vec_group_key(other, base_schema, base_alias) {
+                            Some(k) => k,
+                            None => return Ok(None),
+                        };
+                        let gpos = match group_keys.iter().position(|&g| g == gk) {
+                            Some(p) => p,
+                            None => return Ok(None),
+                        };
+                        Some((VecSelectItem::GroupCol(gpos), *op, lit.clone()))
+                    }
                 }
             } else {
                 return Ok(None);
@@ -4006,34 +4159,31 @@ fn try_vectorized_group_by(
     // Pre-validate ORDER BY references before scanning
     let mut order_plan: Vec<(VecSelectItem, bool)> = Vec::with_capacity(sel.order_by.len());
     for (oexpr, asc) in &sel.order_by {
-        match oexpr {
-            Expr::Column { table, name } => {
-                if let Some(pos) = out_cols
-                    .iter()
-                    .position(|c| table.is_none() && c.eq_ignore_ascii_case(name))
-                {
-                    order_plan.push((item_plan[pos], *asc));
-                } else if alias_matches(table, base_alias) {
-                    if let Some(ci) = base_schema.col_index(name) {
-                        if let Some(gpos) = group_cols.iter().position(|&g| g == ci) {
-                            order_plan.push((VecSelectItem::GroupCol(gpos), *asc));
-                        } else {
-                            return Ok(None);
-                        }
-                    } else {
-                        return Ok(None);
-                    }
-                } else {
+        if let Expr::Column { table: None, name } = oexpr {
+            let mut matches = out_cols
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| c.eq_ignore_ascii_case(name));
+            if let Some((pos, _)) = matches.next() {
+                if matches.next().is_some() {
                     return Ok(None);
                 }
+                order_plan.push((item_plan[pos], *asc));
+                continue;
             }
-            _ => return Ok(None),
         }
+        if let Some(gk) = compile_vec_group_key(oexpr, base_schema, base_alias) {
+            if let Some(gpos) = group_keys.iter().position(|&g| g == gk) {
+                order_plan.push((VecSelectItem::GroupCol(gpos), *asc));
+                continue;
+            }
+        }
+        return Ok(None);
     }
 
     let (groups, m) = db.vectorized_group_by(
         &base_schema.name,
-        &group_cols,
+        &group_keys,
         &agg_kinds,
         vec_filter.as_ref(),
         sel.where_clause.as_ref(),
@@ -4110,12 +4260,20 @@ fn try_vectorized_group_by(
     } else {
         String::new()
     };
-    let gb_note = if group_cols.is_empty() {
+    let gb_note = if group_keys.is_empty() {
         String::new()
     } else {
-        let names: Vec<&str> = group_cols
+        let names: Vec<String> = group_keys
             .iter()
-            .map(|&ci| base_schema.columns[ci].name.as_str())
+            .map(|gk| match *gk {
+                VecGroupKey::Column(ci) => base_schema.columns[ci].name.clone(),
+                VecGroupKey::TimeBucket { col, width } => {
+                    format!("TIME_BUCKET({}, {})", width, base_schema.columns[col].name)
+                }
+                VecGroupKey::IntArith { col, op, rhs } => {
+                    format!("{} {} {}", base_schema.columns[col].name, op.symbol(), rhs)
+                }
+            })
             .collect();
         format!(" GROUP BY ({})", names.join(", "))
     };
