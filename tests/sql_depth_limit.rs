@@ -56,6 +56,9 @@ fn nested_select(shape: &str, depth: usize) -> String {
         "subquery" => ("1 IN (SELECT ", " FROM t)"),
         "in_list" => ("1 IN (", ")"),
         "aggregate" => ("SUM(", ")"),
+        "first" => ("FIRST(", ", 1)"),
+        "last" => ("LAST(1, ", ")"),
+        "time_bucket" => ("TIME_BUCKET(1, ", ")"),
         "window" => ("SUM(1) OVER (PARTITION BY ", ")"),
         _ => unreachable!(),
     };
@@ -107,7 +110,7 @@ fn nested_cte(depth: usize) -> String {
     sql
 }
 
-const PARSE_EXPR_SHAPES: [&str; 9] = [
+const PARSE_EXPR_SHAPES: [&str; 12] = [
     "parens",
     "not",
     "neg",
@@ -116,6 +119,9 @@ const PARSE_EXPR_SHAPES: [&str; 9] = [
     "subquery",
     "in_list",
     "aggregate",
+    "first",
+    "last",
+    "time_bucket",
     "window",
 ];
 

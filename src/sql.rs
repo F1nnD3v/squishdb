@@ -2123,6 +2123,103 @@ impl<'a> Parser<'a> {
         Ok((left, left_h))
     }
 
+    // Keep call arguments off the stack when parsing nested parentheses and CHECK constraints.
+    fn parse_first_last(&mut self, name: &str) -> Result<(Expr, usize)> {
+        self.next(); // (
+        let (value, value_h) = self.parse_expr_with_depth()?;
+        self.expect_tok(Token::Comma)?;
+        let (ts, ts_h) = self.parse_expr_with_depth()?;
+        self.expect_tok(Token::RParen)?;
+        let agg = if name == "FIRST" {
+            AggFunc::First(Box::new(value), Box::new(ts))
+        } else {
+            AggFunc::Last(Box::new(value), Box::new(ts))
+        };
+        let h = self.check_expr_depth(value_h.max(ts_h) + 1)?;
+        Ok((Expr::Aggregate(agg), h))
+    }
+
+    fn parse_scalar_call(&mut self, func: ScalarFunc) -> Result<(Expr, usize)> {
+        self.next(); // (
+        let mut args = Vec::new();
+        let mut max_child = 0;
+        if !matches!(self.peek(), Token::RParen) {
+            loop {
+                let (arg, h) = self.parse_expr_with_depth()?;
+                max_child = max_child.max(h);
+                args.push(arg);
+                if matches!(self.peek(), Token::Comma) {
+                    self.next();
+                } else {
+                    break;
+                }
+            }
+        }
+        self.expect_tok(Token::RParen)?;
+        let (min, max) = match func {
+            ScalarFunc::TimeBucket => (2, 3),
+            ScalarFunc::Now => (0, 1),
+        };
+        if args.len() < min || args.len() > max {
+            return Err(Error::Sql(format!(
+                "{}() takes {} to {} arguments, got {}",
+                func.name(),
+                min,
+                max,
+                args.len()
+            )));
+        }
+        let h = if args.is_empty() {
+            0
+        } else {
+            self.check_expr_depth(max_child + 1)?
+        };
+        Ok((Expr::Function { func, args }, h))
+    }
+
+    fn parse_aggregate_call(&mut self, name: &str) -> Result<(Expr, usize)> {
+        self.next(); // (
+        let (agg, arg_h) = if name == "COUNT" && matches!(self.peek(), Token::Star) {
+            self.next();
+            (AggFunc::CountStar, 0)
+        } else {
+            let distinct = name == "COUNT" && self.eat_kw("DISTINCT");
+            let (arg, h) = self.parse_expr_with_depth()?;
+            let arg = Box::new(arg);
+            let agg = match name {
+                "COUNT" => AggFunc::Count(arg, distinct),
+                "SUM" => AggFunc::Sum(arg),
+                "AVG" => AggFunc::Avg(arg),
+                "MIN" => AggFunc::Min(arg),
+                "MAX" => AggFunc::Max(arg),
+                _ => unreachable!(),
+            };
+            (agg, h)
+        };
+        self.expect_tok(Token::RParen)?;
+        if self.eat_kw("OVER") {
+            let (over, over_h) = self.parse_window_over()?;
+            let wf = match agg {
+                AggFunc::CountStar => WindowFunc::CountStar,
+                AggFunc::Sum(e) => WindowFunc::Sum(e),
+                AggFunc::Avg(e) => WindowFunc::Avg(e),
+                _ => {
+                    return Err(Error::Sql(
+                        "Unsupported window function with OVER(...)".into(),
+                    ))
+                }
+            };
+            let h = self.check_expr_depth(arg_h.max(over_h) + 1)?;
+            return Ok((Expr::Window { func: wf, over }, h));
+        }
+        let h = if matches!(agg, AggFunc::CountStar) {
+            0
+        } else {
+            self.check_expr_depth(arg_h + 1)?
+        };
+        Ok((Expr::Aggregate(agg), h))
+    }
+
     fn parse_primary(&mut self) -> Result<(Expr, usize)> {
         match self.next() {
             Token::UInt(v) => {
@@ -2231,109 +2328,13 @@ impl<'a> Parser<'a> {
                         return Ok((Expr::Window { func, over }, h));
                     }
                     if matches!(upper.as_str(), "FIRST" | "LAST") {
-                        self.next(); // (
-                        let (value, value_h) = self.parse_expr_with_depth()?;
-                        self.expect_tok(Token::Comma)?;
-                        let (ts, ts_h) = self.parse_expr_with_depth()?;
-                        self.expect_tok(Token::RParen)?;
-                        let agg = if upper == "FIRST" {
-                            AggFunc::First(Box::new(value), Box::new(ts))
-                        } else {
-                            AggFunc::Last(Box::new(value), Box::new(ts))
-                        };
-                        let h = self.check_expr_depth(value_h.max(ts_h) + 1)?;
-                        return Ok((Expr::Aggregate(agg), h));
+                        return self.parse_first_last(&upper);
                     }
                     if let Some(func) = ScalarFunc::from_name(&upper) {
-                        self.next(); // (
-                        let mut args = Vec::new();
-                        let mut max_child = 0;
-                        if !matches!(self.peek(), Token::RParen) {
-                            loop {
-                                let (arg, h) = self.parse_expr_with_depth()?;
-                                max_child = max_child.max(h);
-                                args.push(arg);
-                                if matches!(self.peek(), Token::Comma) {
-                                    self.next();
-                                } else {
-                                    break;
-                                }
-                            }
-                        }
-                        self.expect_tok(Token::RParen)?;
-                        let (min, max) = match func {
-                            ScalarFunc::TimeBucket => (2, 3),
-                            ScalarFunc::Now => (0, 1),
-                        };
-                        if args.len() < min || args.len() > max {
-                            return Err(Error::Sql(format!(
-                                "{}() takes {} to {} arguments, got {}",
-                                func.name(),
-                                min,
-                                max,
-                                args.len()
-                            )));
-                        }
-                        let h = if args.is_empty() {
-                            0
-                        } else {
-                            self.check_expr_depth(max_child + 1)?
-                        };
-                        return Ok((Expr::Function { func, args }, h));
+                        return self.parse_scalar_call(func);
                     }
                     if matches!(upper.as_str(), "COUNT" | "SUM" | "AVG" | "MIN" | "MAX") {
-                        self.next(); // (
-                        let (agg, arg_h) = match upper.as_str() {
-                            "COUNT" => {
-                                if matches!(self.peek(), Token::Star) {
-                                    self.next();
-                                    (AggFunc::CountStar, 0)
-                                } else {
-                                    let distinct = self.eat_kw("DISTINCT");
-                                    let (arg, h) = self.parse_expr_with_depth()?;
-                                    (AggFunc::Count(Box::new(arg), distinct), h)
-                                }
-                            }
-                            "SUM" => {
-                                let (arg, h) = self.parse_expr_with_depth()?;
-                                (AggFunc::Sum(Box::new(arg)), h)
-                            }
-                            "AVG" => {
-                                let (arg, h) = self.parse_expr_with_depth()?;
-                                (AggFunc::Avg(Box::new(arg)), h)
-                            }
-                            "MIN" => {
-                                let (arg, h) = self.parse_expr_with_depth()?;
-                                (AggFunc::Min(Box::new(arg)), h)
-                            }
-                            "MAX" => {
-                                let (arg, h) = self.parse_expr_with_depth()?;
-                                (AggFunc::Max(Box::new(arg)), h)
-                            }
-                            _ => unreachable!(),
-                        };
-                        self.expect_tok(Token::RParen)?;
-                        if self.eat_kw("OVER") {
-                            let (over, over_h) = self.parse_window_over()?;
-                            let wf = match agg {
-                                AggFunc::CountStar => WindowFunc::CountStar,
-                                AggFunc::Sum(e) => WindowFunc::Sum(e),
-                                AggFunc::Avg(e) => WindowFunc::Avg(e),
-                                _ => {
-                                    return Err(Error::Sql(
-                                        "Unsupported window function with OVER(...)".into(),
-                                    ))
-                                }
-                            };
-                            let h = self.check_expr_depth(arg_h.max(over_h) + 1)?;
-                            return Ok((Expr::Window { func: wf, over }, h));
-                        }
-                        let h = if matches!(agg, AggFunc::CountStar) {
-                            0
-                        } else {
-                            self.check_expr_depth(arg_h + 1)?
-                        };
-                        return Ok((Expr::Aggregate(agg), h));
+                        return self.parse_aggregate_call(&upper);
                     }
                 }
                 if matches!(self.peek(), Token::Dot) {
