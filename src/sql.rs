@@ -118,19 +118,38 @@ pub enum Expr {
     },
 }
 
+enum DropItem {
+    Expr(Expr),
+    Select(SelectStmt),
+}
+
+fn drain_drop_worklist(stack: &mut Vec<DropItem>) {
+    while let Some(item) = stack.pop() {
+        match item {
+            DropItem::Expr(mut expr) => expr.take_drop_children(stack),
+            DropItem::Select(mut sel) => sel.take_drop_children(stack),
+        }
+    }
+}
+
 impl Expr {
     #[inline]
     fn is_drop_leaf(&self) -> bool {
         matches!(self, Expr::Literal(_) | Expr::Column { .. })
     }
 
-    fn take_drop_children(&mut self, stack: &mut Vec<Expr>) {
-        fn push_box(stack: &mut Vec<Expr>, child: &mut Box<Expr>) {
+    fn take_drop_children(&mut self, stack: &mut Vec<DropItem>) {
+        fn push_box(stack: &mut Vec<DropItem>, child: &mut Box<Expr>) {
             if !child.is_drop_leaf() {
-                stack.push(std::mem::replace(
+                stack.push(DropItem::Expr(std::mem::replace(
                     child.as_mut(),
                     Expr::Literal(Value::Null),
-                ));
+                )));
+            }
+        }
+        fn push_expr(stack: &mut Vec<DropItem>, child: Expr) {
+            if !child.is_drop_leaf() {
+                stack.push(DropItem::Expr(child));
             }
         }
         match self {
@@ -152,25 +171,25 @@ impl Expr {
             Expr::InList { expr, list, .. } => {
                 push_box(stack, expr);
                 for item in std::mem::take(list) {
-                    if !item.is_drop_leaf() {
-                        stack.push(item);
-                    }
+                    push_expr(stack, item);
                 }
             }
-            Expr::InSubquery { expr, .. } => {
+            Expr::InSubquery { expr, subquery, .. } => {
                 push_box(stack, expr);
+                if !subquery.is_drop_leaf() {
+                    stack.push(DropItem::Select(std::mem::replace(
+                        subquery.as_mut(),
+                        SelectStmt::empty_drop_stub(),
+                    )));
+                }
             }
             Expr::Case { whens, else_expr } => {
                 for (c, v) in std::mem::take(whens) {
-                    if !c.is_drop_leaf() {
-                        stack.push(c);
-                    }
-                    if !v.is_drop_leaf() {
-                        stack.push(v);
-                    }
+                    push_expr(stack, c);
+                    push_expr(stack, v);
                 }
-                if let Some(e) = else_expr.as_mut() {
-                    push_box(stack, e);
+                if let Some(e) = else_expr.take() {
+                    push_expr(stack, *e);
                 }
             }
             Expr::Aggregate(agg) => match agg {
@@ -187,14 +206,10 @@ impl Expr {
                     WindowFunc::Sum(e) | WindowFunc::Avg(e) => push_box(stack, e),
                 }
                 for e in std::mem::take(&mut over.partition_by) {
-                    if !e.is_drop_leaf() {
-                        stack.push(e);
-                    }
+                    push_expr(stack, e);
                 }
                 for (e, _) in std::mem::take(&mut over.order_by) {
-                    if !e.is_drop_leaf() {
-                        stack.push(e);
-                    }
+                    push_expr(stack, e);
                 }
             }
         }
@@ -208,9 +223,7 @@ impl Drop for Expr {
         }
         let mut stack = Vec::new();
         self.take_drop_children(&mut stack);
-        while let Some(mut node) = stack.pop() {
-            node.take_drop_children(&mut stack);
-        }
+        drain_drop_worklist(&mut stack);
     }
 }
 
@@ -284,6 +297,104 @@ pub struct SelectStmt {
     pub order_by: Vec<(Expr, bool)>,
     pub limit: Option<usize>,
     pub offset: Option<usize>,
+}
+
+impl SelectStmt {
+    #[inline]
+    fn is_drop_leaf(&self) -> bool {
+        self.ctes.is_empty()
+            && self.items.is_empty()
+            && matches!(self.from.factor, TableFactor::Table(_))
+            && self.joins.is_empty()
+            && self.where_clause.is_none()
+            && self.group_by.is_empty()
+            && self.having.is_none()
+            && self.order_by.is_empty()
+    }
+
+    fn empty_drop_stub() -> Self {
+        SelectStmt {
+            ctes: Vec::new(),
+            distinct: false,
+            items: Vec::new(),
+            from: TableRef {
+                factor: TableFactor::Table(String::new()),
+                alias: None,
+            },
+            joins: Vec::new(),
+            where_clause: None,
+            group_by: Vec::new(),
+            having: None,
+            order_by: Vec::new(),
+            limit: None,
+            offset: None,
+        }
+    }
+
+    fn take_drop_children(&mut self, stack: &mut Vec<DropItem>) {
+        for cte in std::mem::take(&mut self.ctes) {
+            if !cte.query.is_drop_leaf() {
+                stack.push(DropItem::Select(cte.query));
+            }
+        }
+        for item in std::mem::take(&mut self.items) {
+            if let SelectItem::Expr { expr, .. } = item {
+                if !expr.is_drop_leaf() {
+                    stack.push(DropItem::Expr(expr));
+                }
+            }
+        }
+        if matches!(self.from.factor, TableFactor::Subquery(_)) {
+            if let TableFactor::Subquery(sub) =
+                std::mem::replace(&mut self.from.factor, TableFactor::Table(String::new()))
+            {
+                if !sub.is_drop_leaf() {
+                    stack.push(DropItem::Select(*sub));
+                }
+            }
+        }
+        for join in std::mem::take(&mut self.joins) {
+            if let TableFactor::Subquery(sub) = join.table.factor {
+                if !sub.is_drop_leaf() {
+                    stack.push(DropItem::Select(*sub));
+                }
+            }
+            if !join.on.is_drop_leaf() {
+                stack.push(DropItem::Expr(join.on));
+            }
+        }
+        if let Some(expr) = self.where_clause.take() {
+            if !expr.is_drop_leaf() {
+                stack.push(DropItem::Expr(expr));
+            }
+        }
+        for expr in std::mem::take(&mut self.group_by) {
+            if !expr.is_drop_leaf() {
+                stack.push(DropItem::Expr(expr));
+            }
+        }
+        if let Some(expr) = self.having.take() {
+            if !expr.is_drop_leaf() {
+                stack.push(DropItem::Expr(expr));
+            }
+        }
+        for (expr, _) in std::mem::take(&mut self.order_by) {
+            if !expr.is_drop_leaf() {
+                stack.push(DropItem::Expr(expr));
+            }
+        }
+    }
+}
+
+impl Drop for SelectStmt {
+    fn drop(&mut self) {
+        if self.is_drop_leaf() {
+            return;
+        }
+        let mut stack = Vec::new();
+        self.take_drop_children(&mut stack);
+        drain_drop_worklist(&mut stack);
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -724,8 +835,8 @@ impl<'a> Parser<'a> {
         Ok(tree_depth)
     }
 
-    /// Checks depth for a binary operator node and suggests `IN (...)` for long OR chains.
-    fn check_binary_depth(&self, tree_depth: usize) -> Result<usize> {
+    /// Checks depth for an OR chain node and suggests `IN (...)` for long OR chains.
+    fn check_or_depth(&self, tree_depth: usize) -> Result<usize> {
         if self.depth + tree_depth > MAX_EXPR_DEPTH {
             return Err(Error::Sql(format!(
                 "Expression nested too deeply (limit is {} levels; use IN (...) instead of long OR chains)",
@@ -1500,17 +1611,27 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_query(&mut self) -> Result<SelectStmt> {
-        self.nested_by(2, |p| p.parse_query_inner())
+        self.parse_query_with_depth().map(|(sel, _)| sel)
     }
 
-    fn parse_query_inner(&mut self) -> Result<SelectStmt> {
+    fn parse_query_with_depth(&mut self) -> Result<(SelectStmt, usize)> {
+        self.nested_by(2, |p| {
+            let (sel, child_depth) = p.parse_query_inner()?;
+            p.check_expr_depth(child_depth)?;
+            Ok((sel, 2 + child_depth))
+        })
+    }
+
+    fn parse_query_inner(&mut self) -> Result<(SelectStmt, usize)> {
         let mut ctes = Vec::new();
+        let mut max_cte_depth = 0usize;
         if self.eat_kw("WITH") {
             loop {
                 let name = self.expect_ident()?;
                 self.expect_kw("AS")?;
                 self.expect_tok(Token::LParen)?;
-                let query = self.parse_query()?;
+                let (query, q_depth) = self.parse_query_with_depth()?;
+                max_cte_depth = max_cte_depth.max(q_depth);
                 self.expect_tok(Token::RParen)?;
                 ctes.push(CteDef { name, query });
                 if matches!(self.peek(), Token::Comma) {
@@ -1521,19 +1642,19 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect_kw("SELECT")?;
-        let mut sel = self.parse_select_after_kw()?;
+        let (mut sel, sel_depth) = self.parse_select_after_kw()?;
         sel.ctes = ctes;
-        Ok(sel)
+        Ok((sel, max_cte_depth.max(sel_depth)))
     }
 
-    fn parse_table_ref(&mut self) -> Result<TableRef> {
-        let factor = if matches!(self.peek(), Token::LParen) {
+    fn parse_table_ref(&mut self) -> Result<(TableRef, usize)> {
+        let (factor, depth) = if matches!(self.peek(), Token::LParen) {
             self.next();
-            let sub = self.parse_query()?;
+            let (sub, sub_h) = self.parse_query_with_depth()?;
             self.expect_tok(Token::RParen)?;
-            TableFactor::Subquery(Box::new(sub))
+            (TableFactor::Subquery(Box::new(sub)), sub_h)
         } else {
-            TableFactor::Table(self.expect_ident()?)
+            (TableFactor::Table(self.expect_ident()?), 0)
         };
         let alias = if self.eat_kw("AS") {
             Some(self.expect_ident()?)
@@ -1542,11 +1663,7 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-        Ok(TableRef { factor, alias })
-    }
-
-    fn parse_order_by_list(&mut self) -> Result<Vec<(Expr, bool)>> {
-        self.parse_order_by_list_with_depth().map(|(list, _)| list)
+        Ok((TableRef { factor, alias }, depth))
     }
 
     fn parse_order_by_list_with_depth(&mut self) -> Result<(Vec<(Expr, bool)>, usize)> {
@@ -1571,9 +1688,10 @@ impl<'a> Parser<'a> {
         Ok((order_by, max_depth))
     }
 
-    fn parse_select_after_kw(&mut self) -> Result<SelectStmt> {
+    fn parse_select_after_kw(&mut self) -> Result<(SelectStmt, usize)> {
         let distinct = self.eat_kw("DISTINCT");
         let mut items = Vec::new();
+        let mut max_depth = 0usize;
         loop {
             if matches!(self.peek(), Token::Star) {
                 self.next();
@@ -1587,7 +1705,8 @@ impl<'a> Parser<'a> {
                 self.next();
                 items.push(SelectItem::Wildcard(Some(tbl)));
             } else {
-                let expr = self.parse_expr()?;
+                let (expr, h) = self.parse_expr_with_depth()?;
+                max_depth = max_depth.max(h);
                 let alias = if self.eat_kw("AS") {
                     Some(self.expect_ident()?)
                 } else if self.is_ident_tok() && !self.is_clause_kw() {
@@ -1605,7 +1724,8 @@ impl<'a> Parser<'a> {
         }
 
         self.expect_kw("FROM")?;
-        let from = self.parse_table_ref()?;
+        let (from, from_h) = self.parse_table_ref()?;
+        max_depth = max_depth.max(from_h);
 
         let mut joins = Vec::new();
         loop {
@@ -1631,9 +1751,11 @@ impl<'a> Parser<'a> {
                 None
             };
             if let Some(kind) = kind {
-                let table = self.parse_table_ref()?;
+                let (table, table_h) = self.parse_table_ref()?;
+                max_depth = max_depth.max(table_h);
                 self.expect_kw("ON")?;
-                let on = self.parse_expr()?;
+                let (on, on_h) = self.parse_expr_with_depth()?;
+                max_depth = max_depth.max(on_h);
                 joins.push(JoinClause { kind, table, on });
             } else {
                 break;
@@ -1641,7 +1763,9 @@ impl<'a> Parser<'a> {
         }
 
         let where_clause = if self.eat_kw("WHERE") {
-            Some(self.parse_expr()?)
+            let (e, h) = self.parse_expr_with_depth()?;
+            max_depth = max_depth.max(h);
+            Some(e)
         } else {
             None
         };
@@ -1650,7 +1774,9 @@ impl<'a> Parser<'a> {
         if self.eat_kw("GROUP") {
             self.expect_kw("BY")?;
             loop {
-                group_by.push(self.parse_expr()?);
+                let (e, h) = self.parse_expr_with_depth()?;
+                max_depth = max_depth.max(h);
+                group_by.push(e);
                 if matches!(self.peek(), Token::Comma) {
                     self.next();
                 } else {
@@ -1660,14 +1786,18 @@ impl<'a> Parser<'a> {
         }
 
         let having = if self.eat_kw("HAVING") {
-            Some(self.parse_expr()?)
+            let (e, h) = self.parse_expr_with_depth()?;
+            max_depth = max_depth.max(h);
+            Some(e)
         } else {
             None
         };
 
         let order_by = if self.eat_kw("ORDER") {
             self.expect_kw("BY")?;
-            self.parse_order_by_list()?
+            let (list, h) = self.parse_order_by_list_with_depth()?;
+            max_depth = max_depth.max(h);
+            list
         } else {
             Vec::new()
         };
@@ -1730,19 +1860,22 @@ impl<'a> Parser<'a> {
             None
         };
 
-        Ok(SelectStmt {
-            ctes: Vec::new(),
-            distinct,
-            items,
-            from,
-            joins,
-            where_clause,
-            group_by,
-            having,
-            order_by,
-            limit,
-            offset,
-        })
+        Ok((
+            SelectStmt {
+                ctes: Vec::new(),
+                distinct,
+                items,
+                from,
+                joins,
+                where_clause,
+                group_by,
+                having,
+                order_by,
+                limit,
+                offset,
+            },
+            max_depth,
+        ))
     }
 
     fn parse_window_over(&mut self) -> Result<(WindowSpec, usize)> {
@@ -1792,7 +1925,7 @@ impl<'a> Parser<'a> {
         let (mut left, mut left_h) = self.parse_and()?;
         while self.eat_kw("OR") {
             let (right, right_h) = self.parse_and()?;
-            let h = self.check_binary_depth(left_h.max(right_h) + 1)?;
+            let h = self.check_or_depth(left_h.max(right_h) + 1)?;
             left = Expr::Binary {
                 left: Box::new(left),
                 op: BinOp::Or,
@@ -1807,7 +1940,7 @@ impl<'a> Parser<'a> {
         let (mut left, mut left_h) = self.parse_not()?;
         while self.eat_kw("AND") {
             let (right, right_h) = self.parse_not()?;
-            let h = self.check_binary_depth(left_h.max(right_h) + 1)?;
+            let h = self.check_expr_depth(left_h.max(right_h) + 1)?;
             left = Expr::Binary {
                 left: Box::new(left),
                 op: BinOp::And,
@@ -1860,9 +1993,9 @@ impl<'a> Parser<'a> {
         if self.eat_kw("IN") {
             self.expect_tok(Token::LParen)?;
             if self.is_kw("SELECT") || self.is_kw("WITH") {
-                let sub = self.parse_query()?;
+                let (sub, sub_h) = self.parse_query_with_depth()?;
                 self.expect_tok(Token::RParen)?;
-                let h = self.check_expr_depth(left_h + 1)?;
+                let h = self.check_expr_depth(left_h.max(sub_h) + 1)?;
                 return Ok((
                     Expr::InSubquery {
                         expr: Box::new(left),
@@ -1897,7 +2030,7 @@ impl<'a> Parser<'a> {
         }
         if self.eat_kw("LIKE") {
             let (right, right_h) = self.parse_additive()?;
-            let h = self.check_binary_depth(left_h.max(right_h) + 1)?;
+            let h = self.check_expr_depth(left_h.max(right_h) + 1)?;
             let e = Expr::Binary {
                 left: Box::new(left),
                 op: BinOp::Like,
@@ -1926,7 +2059,7 @@ impl<'a> Parser<'a> {
         if let Some(op) = op {
             self.next();
             let (right, right_h) = self.parse_additive()?;
-            let h = self.check_binary_depth(left_h.max(right_h) + 1)?;
+            let h = self.check_expr_depth(left_h.max(right_h) + 1)?;
             return Ok((
                 Expr::Binary {
                     left: Box::new(left),
@@ -1949,7 +2082,7 @@ impl<'a> Parser<'a> {
             };
             self.next();
             let (right, right_h) = self.parse_multiplicative()?;
-            let h = self.check_binary_depth(left_h.max(right_h) + 1)?;
+            let h = self.check_expr_depth(left_h.max(right_h) + 1)?;
             left = Expr::Binary {
                 left: Box::new(left),
                 op,
@@ -1970,7 +2103,7 @@ impl<'a> Parser<'a> {
             };
             self.next();
             let (right, right_h) = self.parse_primary()?;
-            let h = self.check_binary_depth(left_h.max(right_h) + 1)?;
+            let h = self.check_expr_depth(left_h.max(right_h) + 1)?;
             left = Expr::Binary {
                 left: Box::new(left),
                 op,

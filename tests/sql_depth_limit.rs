@@ -6,7 +6,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use squishdb::sql::{parse_sql, BinOp, Expr, MAX_EXPR_DEPTH};
+use squishdb::sql::{
+    parse_sql, BinOp, CteDef, Expr, SelectItem, SelectStmt, TableFactor, TableRef, MAX_EXPR_DEPTH,
+};
 use squishdb::types::{Error, Value};
 use squishdb::{Database, QueryResult};
 
@@ -386,18 +388,24 @@ fn long_flat_binary_chains_for_all_ops_fail_cleanly() {
         for terms in [2_000, 10_000] {
             let err = parse_sql(&and_chain_where(terms)).expect_err("long AND chain");
             assert!(matches!(err, Error::Sql(_)), "{:?}", err);
-            assert!(err.to_string().contains("nested too deeply"), "{}", err);
+            let msg = err.to_string();
+            assert!(
+                msg.contains("nested too deeply") && !msg.contains("IN (...)"),
+                "AND chain produced unexpected error: {}",
+                msg
+            );
 
             for op in ["+", "-", "*", "/"] {
                 let sql = arith_chain_select(op, terms);
                 let err = parse_sql(&sql).expect_err(op);
                 assert!(matches!(err, Error::Sql(_)), "{} {:?}", op, err);
+                let msg = err.to_string();
                 assert!(
-                    err.to_string().contains("nested too deeply"),
+                    msg.contains("nested too deeply") && !msg.contains("IN (...)"),
                     "op {} ({} terms): {}",
                     op,
                     terms,
-                    err
+                    msg
                 );
             }
         }
@@ -680,5 +688,207 @@ fn balanced_and_tree_in_join_stays_shallow() {
 
         drop(db);
         remove_db_files(&path);
+    });
+}
+
+/// Builds `SELECT id FROM t WHERE id IN (SELECT id FROM t WHERE ... OR id = ...) OR id = ...`
+/// with `in_levels` nested IN subqueries, `inner_terms` OR terms in the innermost WHERE,
+/// and `outer_ors` trailing `OR id = ...` clauses on each enclosing level.
+fn nested_in_subquery_with_or_chains(
+    in_levels: usize,
+    inner_terms: usize,
+    outer_ors: usize,
+    level_matches: &[i64],
+) -> String {
+    let mut inner_where = String::new();
+    let base_match = level_matches.first().copied().unwrap_or(0);
+    for i in 0..inner_terms {
+        if i > 0 {
+            inner_where.push_str(" OR ");
+        }
+        let val = if i == 0 {
+            base_match
+        } else {
+            10_000 + i as i64
+        };
+        inner_where.push_str(&format!("id = {}", val));
+    }
+    let mut query = format!("SELECT id FROM t WHERE {}", inner_where);
+    for level in 1..=in_levels {
+        let match_val = level_matches.get(level).copied().unwrap_or(0);
+        let mut suffix = String::new();
+        for i in 0..outer_ors {
+            let val = if i == 0 {
+                match_val
+            } else {
+                (level as i64 + 1) * 10_000 + i as i64
+            };
+            suffix.push_str(&format!(" OR id = {}", val));
+        }
+        let order = if level == in_levels {
+            " ORDER BY id"
+        } else {
+            ""
+        };
+        query = format!(
+            "SELECT id FROM t WHERE id IN ({}){}{}",
+            query, suffix, order
+        );
+    }
+    query.push(';');
+    query
+}
+
+#[test]
+fn nested_in_subquery_with_or_chains_respects_combined_depth_limit() {
+    on_small_stack(|| {
+        let path = tmp_path("nested_in_or");
+        let mut db = Database::open(&path).unwrap();
+        db.execute(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY); \
+             INSERT INTO t (id) VALUES (1), (5), (100), (200), (999);",
+        )
+        .unwrap();
+
+        // 4 levels deep (3 nested IN subqueries + outer query) with 40+ OR terms per level
+        // must fail cleanly with Error::Sql rather than overflowing the 2 MiB stack.
+        for (in_levels, terms) in [(3usize, 40usize), (4, 45)] {
+            let attack_sql = nested_in_subquery_with_or_chains(
+                in_levels,
+                terms,
+                terms,
+                &[1, 100, 200, 5, 999],
+            );
+            let err = db
+                .execute(&attack_sql)
+                .expect_err("deep nested IN subquery + OR chains must fail");
+            assert!(
+                matches!(err, Error::Sql(_)),
+                "levels {} terms {}: expected Error::Sql, got {:?}",
+                in_levels,
+                terms,
+                err
+            );
+            assert!(
+                err.to_string().contains("nested too deeply"),
+                "levels {} terms {}: unexpected error {}",
+                in_levels,
+                terms,
+                err
+            );
+        }
+
+        // Subquery depth must also propagate through derived tables and CTEs inside IN (...).
+        let inner_or = (0..40)
+            .map(|i| format!("id = {}", i))
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        let outer_or = (0..30)
+            .map(|i| format!("id = {}", i))
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        let derived_in_sql = format!(
+            "SELECT id FROM t WHERE id IN (SELECT id FROM (SELECT id FROM t WHERE {})) OR {};",
+            inner_or, outer_or
+        );
+        let err = db
+            .execute(&derived_in_sql)
+            .expect_err("IN subquery over derived table + outer OR chain must fail");
+        assert!(matches!(err, Error::Sql(_)), "{:?}", err);
+        assert!(err.to_string().contains("nested too deeply"), "{}", err);
+
+        let cte_in_sql = format!(
+            "SELECT id FROM t WHERE id IN (WITH c AS (SELECT id FROM t WHERE {}) SELECT id FROM c) OR {};",
+            inner_or, outer_or
+        );
+        let err = db
+            .execute(&cte_in_sql)
+            .expect_err("IN subquery with CTE + outer OR chain must fail");
+        assert!(matches!(err, Error::Sql(_)), "{:?}", err);
+        assert!(err.to_string().contains("nested too deeply"), "{}", err);
+
+        // Exact boundary for 3 nested IN subqueries (4 queries total):
+        // Outer SELECT (2) + WHERE expr (1) + 3 * (2 for subquery + 1 for InSubquery + 13 ORs)
+        // + 13 innermost OR terms = 3 + 48 + 13 = 64 == MAX_EXPR_DEPTH.
+        let at_cap_sql = nested_in_subquery_with_or_chains(3, 13, 13, &[1, 100, 200, 5]);
+        let over_cap_sql = nested_in_subquery_with_or_chains(3, 14, 13, &[1, 100, 200, 5]);
+        let err = parse_sql(&over_cap_sql).expect_err("one term past combined IN+OR cap must fail");
+        assert!(matches!(err, Error::Sql(_)), "{:?}", err);
+        assert!(err.to_string().contains("nested too deeply"), "{}", err);
+
+        let out = db
+            .execute(&at_cap_sql)
+            .expect("nested IN subquery + OR chain at exact cap must execute");
+        let rows = match out.last() {
+            Some(QueryResult::Rows { rows, .. }) => rows.clone(),
+            other => panic!("expected rows, got {:?}", other),
+        };
+        let got: Vec<String> = rows.iter().map(|r| format!("{:?}", r[0])).collect();
+        let want: Vec<String> = [1i64, 5, 100, 200]
+            .iter()
+            .map(|v| format!("{:?}", Value::Integer(*v)))
+            .collect();
+        assert_eq!(got, want);
+
+        drop(db);
+        remove_db_files(&path);
+    });
+}
+
+#[test]
+fn deep_programmatic_in_subquery_and_select_drop_do_not_overflow() {
+    on_small_stack(|| {
+        fn bare_select(where_clause: Option<Expr>, from: TableFactor) -> SelectStmt {
+            SelectStmt {
+                ctes: Vec::new(),
+                distinct: false,
+                items: vec![SelectItem::Wildcard(None)],
+                from: TableRef {
+                    factor: from,
+                    alias: None,
+                },
+                joins: Vec::new(),
+                where_clause,
+                group_by: Vec::new(),
+                having: None,
+                order_by: Vec::new(),
+                limit: None,
+                offset: None,
+            }
+        }
+
+        // 5,000 nested Expr::InSubquery -> SelectStmt -> WHERE -> Expr::InSubquery ...
+        let mut expr = Expr::Literal(Value::Integer(1));
+        for _ in 0..5_000 {
+            let sub = bare_select(Some(expr), TableFactor::Table("t".into()));
+            expr = Expr::InSubquery {
+                expr: Box::new(Expr::Column {
+                    table: None,
+                    name: "id".into(),
+                }),
+                subquery: Box::new(sub),
+                negated: false,
+            };
+        }
+        drop(expr);
+
+        // 5,000 nested derived tables (SelectStmt -> TableFactor::Subquery -> SelectStmt ...).
+        let mut derived = bare_select(None, TableFactor::Table("t".into()));
+        for _ in 0..5_000 {
+            derived = bare_select(None, TableFactor::Subquery(Box::new(derived)));
+        }
+        drop(derived);
+
+        // 5,000 nested CTEs (SelectStmt -> CteDef -> SelectStmt ...).
+        let mut cte_sel = bare_select(None, TableFactor::Table("t".into()));
+        for i in 0..5_000 {
+            let mut next = bare_select(None, TableFactor::Table(format!("c{}", i)));
+            next.ctes.push(CteDef {
+                name: format!("c{}", i),
+                query: cte_sel,
+            });
+            cte_sel = next;
+        }
+        drop(cte_sel);
     });
 }
