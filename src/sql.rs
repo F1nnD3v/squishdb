@@ -199,7 +199,16 @@ impl Expr {
                 | AggFunc::Avg(e)
                 | AggFunc::Min(e)
                 | AggFunc::Max(e) => push_box(stack, e),
+                AggFunc::First(value, ts) | AggFunc::Last(value, ts) => {
+                    push_box(stack, value);
+                    push_box(stack, ts);
+                }
             },
+            Expr::Function { args, .. } => {
+                for arg in std::mem::take(args) {
+                    push_expr(stack, arg);
+                }
+            }
             Expr::Window { func, over } => {
                 match func {
                     WindowFunc::RowNumber | WindowFunc::Rank | WindowFunc::CountStar => {}
@@ -2223,23 +2232,27 @@ impl<'a> Parser<'a> {
                     }
                     if matches!(upper.as_str(), "FIRST" | "LAST") {
                         self.next(); // (
-                        let value = self.parse_expr()?;
+                        let (value, value_h) = self.parse_expr_with_depth()?;
                         self.expect_tok(Token::Comma)?;
-                        let ts = self.parse_expr()?;
+                        let (ts, ts_h) = self.parse_expr_with_depth()?;
                         self.expect_tok(Token::RParen)?;
                         let agg = if upper == "FIRST" {
                             AggFunc::First(Box::new(value), Box::new(ts))
                         } else {
                             AggFunc::Last(Box::new(value), Box::new(ts))
                         };
-                        return Ok(Expr::Aggregate(agg));
+                        let h = self.check_expr_depth(value_h.max(ts_h) + 1)?;
+                        return Ok((Expr::Aggregate(agg), h));
                     }
                     if let Some(func) = ScalarFunc::from_name(&upper) {
                         self.next(); // (
                         let mut args = Vec::new();
+                        let mut max_child = 0;
                         if !matches!(self.peek(), Token::RParen) {
                             loop {
-                                args.push(self.parse_expr()?);
+                                let (arg, h) = self.parse_expr_with_depth()?;
+                                max_child = max_child.max(h);
+                                args.push(arg);
                                 if matches!(self.peek(), Token::Comma) {
                                     self.next();
                                 } else {
@@ -2261,7 +2274,12 @@ impl<'a> Parser<'a> {
                                 args.len()
                             )));
                         }
-                        return Ok(Expr::Function { func, args });
+                        let h = if args.is_empty() {
+                            0
+                        } else {
+                            self.check_expr_depth(max_child + 1)?
+                        };
+                        return Ok((Expr::Function { func, args }, h));
                     }
                     if matches!(upper.as_str(), "COUNT" | "SUM" | "AVG" | "MIN" | "MAX") {
                         self.next(); // (

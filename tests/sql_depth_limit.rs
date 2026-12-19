@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use squishdb::sql::{
-    parse_sql, BinOp, CteDef, Expr, SelectItem, SelectStmt, TableFactor, TableRef, MAX_EXPR_DEPTH,
+    parse_sql, AggFunc, BinOp, CteDef, Expr, ScalarFunc, SelectItem, SelectStmt, TableFactor,
+    TableRef, MAX_EXPR_DEPTH,
 };
 use squishdb::types::{Error, Value};
 use squishdb::{Database, QueryResult};
@@ -429,6 +430,43 @@ fn hundred_thousand_term_chain_and_deep_expr_drop_do_not_overflow() {
                 op: BinOp::Or,
                 right: Box::new(Expr::Literal(Value::Integer(i))),
             };
+        }
+        drop(expr);
+    });
+}
+
+#[test]
+fn time_series_functions_count_the_deepest_argument() {
+    on_small_stack(|| {
+        // SELECT costs two levels, the expression one and the call one.
+        let chain = "1+".repeat(MAX_EXPR_DEPTH - 4) + "1";
+        for call in [
+            format!("FIRST({chain}, 1)"),
+            format!("LAST(1, {chain})"),
+            format!("TIME_BUCKET({chain}, 1, 's')"),
+            format!("TIME_BUCKET(1, {chain})"),
+            format!("NOW({chain})"),
+        ] {
+            parse_sql(&format!("SELECT {call} FROM t")).unwrap();
+            let err = parse_sql(&format!("SELECT {call} + 1 FROM t")).unwrap_err();
+            assert!(matches!(err, Error::Sql(_)));
+            assert!(err.to_string().contains("nested too deeply"), "{err}");
+        }
+    });
+}
+
+#[test]
+fn deep_time_series_expressions_drop_on_a_small_stack() {
+    on_small_stack(|| {
+        let leaf = || Expr::Literal(Value::Integer(1));
+        let mut expr = leaf();
+        for _ in 0..10_000 {
+            expr = Expr::Function {
+                func: ScalarFunc::TimeBucket,
+                args: vec![leaf(), expr],
+            };
+            expr = Expr::Aggregate(AggFunc::First(Box::new(expr), Box::new(leaf())));
+            expr = Expr::Aggregate(AggFunc::Last(Box::new(leaf()), Box::new(expr)));
         }
         drop(expr);
     });

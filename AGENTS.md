@@ -20,6 +20,7 @@ Every merge request or pull request must update the README benchmark charts befo
 - Make the smallest change that fully solves the task. Skip options, wrappers, and boilerplate nobody asked for.
 - Reuse existing modules and patterns in the codebase. Keep pure-Rust dependencies minimal; do not introduce C toolchains or heavy crates when `std` solves the job.
 - Finish every caller, test, binding, and doc your change affects.
+- When adding SQL expressions, count the deepest child in the parser and visit every child in the iterative drop code.
 - Every non-trivial feature or bug fix needs focused tests covering edge cases and crash or concurrency behavior where relevant.
 - Never cut validation at trust boundaries, checksums, crash safety, or error handling.
 - If a shortcut has a known limit, document it in one comment: `shortcut: <limit>, <when to upgrade>`.
