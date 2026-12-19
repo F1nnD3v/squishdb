@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher};
 
 use crate::index::{hash_blob, hash_f64, hash_i64, hash_str, hash_value, splitmix64};
-use crate::types::{ColumnType, Value};
+use crate::types::{ColumnType, Error, Result, Value};
 
 // ============================================================================
 // Fast Non-Cryptographic Hashing (for internal GROUP BY hash tables only)
@@ -534,6 +534,73 @@ pub struct ColumnBatch {
 // Vectorized Aggregate Accumulators (Scalar + Columnar Slab)
 // ============================================================================
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VecIntOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+}
+
+impl VecIntOp {
+    pub fn symbol(self) -> &'static str {
+        match self {
+            VecIntOp::Add => "+",
+            VecIntOp::Sub => "-",
+            VecIntOp::Mul => "*",
+            VecIntOp::Div => "/",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VecGroupKey {
+    Column(usize),
+    TimeBucket { col: usize, width: i64 },
+    IntArith { col: usize, op: VecIntOp, rhs: i64 },
+}
+
+impl VecGroupKey {
+    #[inline]
+    pub fn col_idx(self) -> usize {
+        match self {
+            VecGroupKey::Column(ci)
+            | VecGroupKey::TimeBucket { col: ci, .. }
+            | VecGroupKey::IntArith { col: ci, .. } => ci,
+        }
+    }
+}
+
+#[inline]
+pub fn eval_time_bucket_i64(ts: i64, width: i64) -> Result<i64> {
+    if width <= 0 {
+        return Err(Error::Sql(format!(
+            "TIME_BUCKET width must be positive, got {}",
+            width
+        )));
+    }
+    ts.checked_sub(ts.rem_euclid(width))
+        .ok_or_else(|| Error::Sql(format!("TIME_BUCKET result for {} is out of range", ts)))
+}
+
+#[inline]
+pub fn eval_int_arith_i64(v: i64, op: VecIntOp, rhs: i64) -> Result<i64> {
+    match op {
+        VecIntOp::Add => Ok(v.wrapping_add(rhs)),
+        VecIntOp::Sub => Ok(v.wrapping_sub(rhs)),
+        VecIntOp::Mul => Ok(v.wrapping_mul(rhs)),
+        VecIntOp::Div => {
+            if rhs == 0 {
+                Err(Error::Sql("Division by zero".into()))
+            } else if v == i64::MIN && rhs == -1 {
+                Err(Error::Sql("Integer overflow in division".into()))
+            } else {
+                Ok(v / rhs)
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub enum VecAggKind {
     CountStar,
@@ -542,6 +609,8 @@ pub enum VecAggKind {
     Avg(usize),
     Min(usize),
     Max(usize),
+    First { val_col: usize, ts_col: usize },
+    Last { val_col: usize, ts_col: usize },
 }
 
 #[derive(Debug, Clone)]
@@ -559,6 +628,10 @@ pub enum VecAggAcc {
     },
     Min(Option<Value>),
     Max(Option<Value>),
+    /// Stores `(best_ts, best_val)`. Ties keep the earliest row in scan order.
+    First(Option<(Value, Value)>),
+    /// Stores `(best_ts, best_val)`. Ties keep the latest row in scan order.
+    Last(Option<(Value, Value)>),
 }
 
 impl VecAggAcc {
@@ -575,9 +648,12 @@ impl VecAggAcc {
             VecAggKind::Avg(_) => VecAggAcc::Avg { cnt: 0, sum: 0.0 },
             VecAggKind::Min(_) => VecAggAcc::Min(None),
             VecAggKind::Max(_) => VecAggAcc::Max(None),
+            VecAggKind::First { .. } => VecAggAcc::First(None),
+            VecAggKind::Last { .. } => VecAggAcc::Last(None),
         }
     }
 
+    /// Merges `other` (strictly later in scan order) into `self`.
     #[inline]
     pub fn merge_from(&mut self, other: &VecAggAcc) {
         match (self, other) {
@@ -621,6 +697,18 @@ impl VecAggAcc {
             (VecAggAcc::Max(a), VecAggAcc::Max(Some(b))) => match a {
                 None => *a = Some(b.clone()),
                 Some(cur) if b.sql_cmp(cur).is_gt() => *a = Some(b.clone()),
+                _ => {}
+            },
+            // `other` is strictly later in scan order. FIRST keeps `self` on ties,
+            // while LAST replaces with `other` on ties.
+            (VecAggAcc::First(a), VecAggAcc::First(Some((bt, bv)))) => match a {
+                None => *a = Some((bt.clone(), bv.clone())),
+                Some((at, _)) if bt.sql_cmp(at).is_lt() => *a = Some((bt.clone(), bv.clone())),
+                _ => {}
+            },
+            (VecAggAcc::Last(a), VecAggAcc::Last(Some((bt, bv)))) => match a {
+                None => *a = Some((bt.clone(), bv.clone())),
+                Some((at, _)) if bt.sql_cmp(at).is_ge() => *a = Some((bt.clone(), bv.clone())),
                 _ => {}
             },
             _ => {}
@@ -754,16 +842,58 @@ impl VecAggAcc {
                     }
                 }
             }
+            (VecAggAcc::First(best), VecAggKind::First { val_col, ts_col }) => {
+                if let Some(ref ts_cv) = batch.columns[ts_col] {
+                    if !ts_cv.is_valid(row) {
+                        return;
+                    }
+                    let replace = match best {
+                        None => true,
+                        Some((cur_ts, _)) => ts_cv.cmp_value_at(row, cur_ts).is_lt(),
+                    };
+                    if replace {
+                        let val = batch.columns[val_col]
+                            .as_ref()
+                            .map(|cv| cv.get_value(row))
+                            .unwrap_or(Value::Null);
+                        *best = Some((ts_cv.get_value(row), val));
+                    }
+                }
+            }
+            (VecAggAcc::Last(best), VecAggKind::Last { val_col, ts_col }) => {
+                if let Some(ref ts_cv) = batch.columns[ts_col] {
+                    if !ts_cv.is_valid(row) {
+                        return;
+                    }
+                    let replace = match best {
+                        None => true,
+                        Some((cur_ts, _)) => ts_cv.cmp_value_at(row, cur_ts).is_ge(),
+                    };
+                    if replace {
+                        let val = batch.columns[val_col]
+                            .as_ref()
+                            .map(|cv| cv.get_value(row))
+                            .unwrap_or(Value::Null);
+                        *best = Some((ts_cv.get_value(row), val));
+                    }
+                }
+            }
             _ => {}
         }
     }
 
-    /// Column-major dense batch aggregation for global aggregates (auto-vectorizable over &[i64]/&[f64]).
-    pub fn update_batch_dense(&mut self, kind: VecAggKind, batch: &ColumnBatch) {
-        let n = batch.row_count;
-        if n == 0 {
+    /// Column-major dense range aggregation over `start..end` (auto-vectorizable over &[i64]/&[f64]).
+    pub fn update_batch_range(
+        &mut self,
+        kind: VecAggKind,
+        batch: &ColumnBatch,
+        start: usize,
+        end: usize,
+    ) {
+        if start >= end {
             return;
         }
+        let n = end - start;
         match kind {
             VecAggKind::CountStar => {
                 if let VecAggAcc::Count(c) = self {
@@ -783,7 +913,7 @@ impl VecAggAcc {
                         | ColumnVector::DictText { valid: Some(bm), .. }
                         | ColumnVector::Text { valid: Some(bm), .. }
                         | ColumnVector::Blob { valid: Some(bm), .. } => {
-                            *c += bm.iter().filter(|&&b| b).count() as i64;
+                            *c += bm[start..end].iter().filter(|&&b| b).count() as i64;
                         }
                     }
                 }
@@ -801,7 +931,7 @@ impl VecAggAcc {
                             ColumnVector::Int64 { data, valid: None },
                         ) => {
                             let mut acc = 0i64;
-                            for &v in data {
+                            for &v in &data[start..end] {
                                 acc = acc.wrapping_add(v);
                             }
                             *has_val = true;
@@ -823,7 +953,7 @@ impl VecAggAcc {
                                 *sum_f = *sum_i as f64;
                             }
                             let mut acc = 0.0f64;
-                            for &v in data {
+                            for &v in &data[start..end] {
                                 acc += v;
                             }
                             *has_val = true;
@@ -831,7 +961,7 @@ impl VecAggAcc {
                             *sum_f += acc;
                         }
                         (acc, _) => {
-                            for row in 0..n {
+                            for row in start..end {
                                 acc.update_batch(kind, batch, row);
                             }
                         }
@@ -843,10 +973,10 @@ impl VecAggAcc {
                     match (self, cv) {
                         (VecAggAcc::Avg { cnt, sum }, ColumnVector::Int64 { data, valid: None }) => {
                             let mut acc = 0.0f64;
-                            for &v in data {
+                            for &v in &data[start..end] {
                                 acc += v as f64;
                             }
-                            *cnt += data.len() as u64;
+                            *cnt += n as u64;
                             *sum += acc;
                         }
                         (
@@ -854,26 +984,339 @@ impl VecAggAcc {
                             ColumnVector::Float64 { data, valid: None },
                         ) => {
                             let mut acc = 0.0f64;
-                            for &v in data {
+                            for &v in &data[start..end] {
                                 acc += v;
                             }
-                            *cnt += data.len() as u64;
+                            *cnt += n as u64;
                             *sum += acc;
                         }
                         (acc, _) => {
-                            for row in 0..n {
+                            for row in start..end {
                                 acc.update_batch(kind, batch, row);
                             }
                         }
                     }
                 }
             }
-            VecAggKind::Min(_) | VecAggKind::Max(_) => {
-                for row in 0..n {
+            VecAggKind::Min(ci) => {
+                if let (VecAggAcc::Min(best), Some(cv)) = (self, &batch.columns[ci]) {
+                    match cv {
+                        ColumnVector::Int64 { data, valid: None } => {
+                            let mut m = data[start];
+                            for &v in &data[start + 1..end] {
+                                if v < m {
+                                    m = v;
+                                }
+                            }
+                            match best {
+                                None => *best = Some(Value::Integer(m)),
+                                Some(Value::Integer(cur)) if m < *cur => {
+                                    *best = Some(Value::Integer(m))
+                                }
+                                Some(cur) if Value::Integer(m).sql_cmp(cur).is_lt() => {
+                                    *best = Some(Value::Integer(m))
+                                }
+                                _ => {}
+                            }
+                        }
+                        ColumnVector::Float64 { data, valid: None } => {
+                            let mut m = data[start];
+                            for &v in &data[start + 1..end] {
+                                if v < m || (m.is_nan() && !v.is_nan()) {
+                                    m = v;
+                                }
+                            }
+                            match best {
+                                None => *best = Some(Value::Real(m)),
+                                Some(cur) if Value::Real(m).sql_cmp(cur).is_lt() => {
+                                    *best = Some(Value::Real(m))
+                                }
+                                _ => {}
+                            }
+                        }
+                        _ => {
+                            for row in start..end {
+                                if !cv.is_valid(row) {
+                                    continue;
+                                }
+                                match best {
+                                    None => *best = Some(cv.get_value(row)),
+                                    Some(cur) if cv.cmp_value_at(row, cur).is_lt() => {
+                                        *best = Some(cv.get_value(row))
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            VecAggKind::Max(ci) => {
+                if let (VecAggAcc::Max(best), Some(cv)) = (self, &batch.columns[ci]) {
+                    match cv {
+                        ColumnVector::Int64 { data, valid: None } => {
+                            let mut m = data[start];
+                            for &v in &data[start + 1..end] {
+                                if v > m {
+                                    m = v;
+                                }
+                            }
+                            match best {
+                                None => *best = Some(Value::Integer(m)),
+                                Some(Value::Integer(cur)) if m > *cur => {
+                                    *best = Some(Value::Integer(m))
+                                }
+                                Some(cur) if Value::Integer(m).sql_cmp(cur).is_gt() => {
+                                    *best = Some(Value::Integer(m))
+                                }
+                                _ => {}
+                            }
+                        }
+                        ColumnVector::Float64 { data, valid: None } => {
+                            let mut m = data[start];
+                            for &v in &data[start + 1..end] {
+                                if v > m || (v.is_nan() && !m.is_nan()) {
+                                    m = v;
+                                }
+                            }
+                            match best {
+                                None => *best = Some(Value::Real(m)),
+                                Some(cur) if Value::Real(m).sql_cmp(cur).is_gt() => {
+                                    *best = Some(Value::Real(m))
+                                }
+                                _ => {}
+                            }
+                        }
+                        _ => {
+                            for row in start..end {
+                                if !cv.is_valid(row) {
+                                    continue;
+                                }
+                                match best {
+                                    None => *best = Some(cv.get_value(row)),
+                                    Some(cur) if cv.cmp_value_at(row, cur).is_gt() => {
+                                        *best = Some(cv.get_value(row))
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            VecAggKind::First { val_col, ts_col } => {
+                if let (VecAggAcc::First(best), Some(ts_cv)) = (&mut *self, &batch.columns[ts_col]) {
+                    if let ColumnVector::Int64 { data, valid } = ts_cv {
+                        if matches!(best, None | Some((Value::Integer(_), _))) {
+                            let mut cur_ts = match best {
+                                Some((Value::Integer(t), _)) => Some(*t),
+                                _ => None,
+                            };
+                            let mut best_row: Option<usize> = None;
+                            match valid {
+                                None => {
+                                    for row in start..end {
+                                        let t = data[row];
+                                        if cur_ts.map_or(true, |ct| t < ct) {
+                                            cur_ts = Some(t);
+                                            best_row = Some(row);
+                                        }
+                                    }
+                                }
+                                Some(bm) => {
+                                    for row in start..end {
+                                        if !bm[row] {
+                                            continue;
+                                        }
+                                        let t = data[row];
+                                        if cur_ts.map_or(true, |ct| t < ct) {
+                                            cur_ts = Some(t);
+                                            best_row = Some(row);
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(r) = best_row {
+                                let val = batch.columns[val_col]
+                                    .as_ref()
+                                    .map(|cv| cv.get_value(r))
+                                    .unwrap_or(Value::Null);
+                                *best = Some((Value::Integer(cur_ts.unwrap()), val));
+                            }
+                            return;
+                        }
+                    }
+                    for row in start..end {
+                        self.update_batch(kind, batch, row);
+                    }
+                }
+            }
+            VecAggKind::Last { val_col, ts_col } => {
+                if let (VecAggAcc::Last(best), Some(ts_cv)) = (&mut *self, &batch.columns[ts_col]) {
+                    if let ColumnVector::Int64 { data, valid } = ts_cv {
+                        if matches!(best, None | Some((Value::Integer(_), _))) {
+                            let mut cur_ts = match best {
+                                Some((Value::Integer(t), _)) => Some(*t),
+                                _ => None,
+                            };
+                            let mut best_row: Option<usize> = None;
+                            match valid {
+                                None => {
+                                    for row in start..end {
+                                        let t = data[row];
+                                        if cur_ts.map_or(true, |ct| t >= ct) {
+                                            cur_ts = Some(t);
+                                            best_row = Some(row);
+                                        }
+                                    }
+                                }
+                                Some(bm) => {
+                                    for row in start..end {
+                                        if !bm[row] {
+                                            continue;
+                                        }
+                                        let t = data[row];
+                                        if cur_ts.map_or(true, |ct| t >= ct) {
+                                            cur_ts = Some(t);
+                                            best_row = Some(row);
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(r) = best_row {
+                                let val = batch.columns[val_col]
+                                    .as_ref()
+                                    .map(|cv| cv.get_value(r))
+                                    .unwrap_or(Value::Null);
+                                *best = Some((Value::Integer(cur_ts.unwrap()), val));
+                            }
+                            return;
+                        }
+                    }
+                    for row in start..end {
+                        self.update_batch(kind, batch, row);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Column-major aggregation over an explicit row selection slice.
+    pub fn update_batch_rows(&mut self, kind: VecAggKind, batch: &ColumnBatch, rows: &[usize]) {
+        if rows.is_empty() {
+            return;
+        }
+        match kind {
+            VecAggKind::CountStar => {
+                if let VecAggAcc::Count(c) = self {
+                    *c += rows.len() as i64;
+                }
+            }
+            VecAggKind::First { val_col, ts_col } => {
+                if let (VecAggAcc::First(best), Some(ColumnVector::Int64 { data, valid })) =
+                    (&mut *self, &batch.columns[ts_col])
+                {
+                    if matches!(best, None | Some((Value::Integer(_), _))) {
+                        let mut cur_ts = match best {
+                            Some((Value::Integer(t), _)) => Some(*t),
+                            _ => None,
+                        };
+                        let mut best_row: Option<usize> = None;
+                        match valid {
+                            None => {
+                                for &row in rows {
+                                    let t = data[row];
+                                    if cur_ts.map_or(true, |ct| t < ct) {
+                                        cur_ts = Some(t);
+                                        best_row = Some(row);
+                                    }
+                                }
+                            }
+                            Some(bm) => {
+                                for &row in rows {
+                                    if !bm[row] {
+                                        continue;
+                                    }
+                                    let t = data[row];
+                                    if cur_ts.map_or(true, |ct| t < ct) {
+                                        cur_ts = Some(t);
+                                        best_row = Some(row);
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(r) = best_row {
+                            let val = batch.columns[val_col]
+                                .as_ref()
+                                .map(|cv| cv.get_value(r))
+                                .unwrap_or(Value::Null);
+                            *best = Some((Value::Integer(cur_ts.unwrap()), val));
+                        }
+                        return;
+                    }
+                }
+                for &row in rows {
+                    self.update_batch(kind, batch, row);
+                }
+            }
+            VecAggKind::Last { val_col, ts_col } => {
+                if let (VecAggAcc::Last(best), Some(ColumnVector::Int64 { data, valid })) =
+                    (&mut *self, &batch.columns[ts_col])
+                {
+                    if matches!(best, None | Some((Value::Integer(_), _))) {
+                        let mut cur_ts = match best {
+                            Some((Value::Integer(t), _)) => Some(*t),
+                            _ => None,
+                        };
+                        let mut best_row: Option<usize> = None;
+                        match valid {
+                            None => {
+                                for &row in rows {
+                                    let t = data[row];
+                                    if cur_ts.map_or(true, |ct| t >= ct) {
+                                        cur_ts = Some(t);
+                                        best_row = Some(row);
+                                    }
+                                }
+                            }
+                            Some(bm) => {
+                                for &row in rows {
+                                    if !bm[row] {
+                                        continue;
+                                    }
+                                    let t = data[row];
+                                    if cur_ts.map_or(true, |ct| t >= ct) {
+                                        cur_ts = Some(t);
+                                        best_row = Some(row);
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(r) = best_row {
+                            let val = batch.columns[val_col]
+                                .as_ref()
+                                .map(|cv| cv.get_value(r))
+                                .unwrap_or(Value::Null);
+                            *best = Some((Value::Integer(cur_ts.unwrap()), val));
+                        }
+                        return;
+                    }
+                }
+                for &row in rows {
+                    self.update_batch(kind, batch, row);
+                }
+            }
+            _ => {
+                for &row in rows {
                     self.update_batch(kind, batch, row);
                 }
             }
         }
+    }
+
+    /// Column-major dense batch aggregation for global aggregates (auto-vectorizable over &[i64]/&[f64]).
+    pub fn update_batch_dense(&mut self, kind: VecAggKind, batch: &ColumnBatch) {
+        self.update_batch_range(kind, batch, 0, batch.row_count);
     }
 
     pub fn finalize(&self) -> Value {
@@ -901,6 +1344,9 @@ impl VecAggAcc {
                 }
             }
             VecAggAcc::Min(v) | VecAggAcc::Max(v) => v.clone().unwrap_or(Value::Null),
+            VecAggAcc::First(pair) | VecAggAcc::Last(pair) => {
+                pair.as_ref().map(|(_, v)| v.clone()).unwrap_or(Value::Null)
+            }
         }
     }
 }
@@ -1177,6 +1623,7 @@ enum VecAggCol {
     Avg { cnt: Vec<u64>, sum: Vec<f64> },
     Min(MinMaxCol),
     Max(MinMaxCol),
+    Timed(VecAggKind, Vec<VecAggAcc>),
 }
 
 const NULL_GID: u32 = u32::MAX;
@@ -1192,6 +1639,7 @@ impl VecAggCol {
             },
             VecAggKind::Min(_) => VecAggCol::Min(MinMaxCol::Empty(0)),
             VecAggKind::Max(_) => VecAggCol::Max(MinMaxCol::Empty(0)),
+            VecAggKind::First { .. } | VecAggKind::Last { .. } => VecAggCol::Timed(kind, Vec::new()),
         }
     }
 
@@ -1205,6 +1653,7 @@ impl VecAggCol {
                 sum.resize(new_len, 0.0);
             }
             VecAggCol::Min(m) | VecAggCol::Max(m) => m.resize_empty(new_len),
+            VecAggCol::Timed(kind, v) => v.resize_with(new_len, || VecAggAcc::new(*kind)),
         }
     }
 
@@ -1222,6 +1671,7 @@ impl VecAggCol {
                 }
             }
             VecAggCol::Min(m) | VecAggCol::Max(m) => m.finalize_at(gid),
+            VecAggCol::Timed(_, v) => v[gid].finalize(),
         }
     }
 
@@ -1645,6 +2095,17 @@ impl VecAggCol {
                     _ => {}
                 }
             }
+            (VecAggCol::Timed(_, v), _) => {
+                for (i, &gid) in row_gids.iter().enumerate() {
+                    let row = sel.map_or(i, |rows| rows[i]);
+                    let acc = if gid == NULL_GID {
+                        null_acc.as_deref_mut().expect("NULL group")
+                    } else {
+                        &mut v[gid as usize]
+                    };
+                    acc.update_batch(kind, batch, row);
+                }
+            }
             (VecAggCol::Min(mm), VecAggKind::Min(ci)) => {
                 Self::update_minmax(mm, true, kind, ci, batch, sel, row_gids, has_null, null_acc);
             }
@@ -1954,6 +2415,11 @@ impl VecAggCol {
                     }
                 }
             },
+            (VecAggCol::Timed(_, dst), VecAggCol::Timed(_, src)) => {
+                for (&gid, acc) in dst_gids.iter().zip(src) {
+                    dst[gid as usize].merge_from(acc);
+                }
+            }
             (VecAggCol::Min(dst), VecAggCol::Min(src)) => {
                 Self::merge_minmax(dst, src, dst_gids, true);
             }
@@ -2598,10 +3064,11 @@ impl<'a> BoundFilter<'a> {
 /// - Multi-column keys: flat multi-dimensional code array when combined DictText cardinality <= 4096,
 ///   otherwise direct `ColumnVector` hash + probe.
 pub struct VectorGroupTable {
-    pub group_cols: Vec<usize>,
+    pub group_keys: Vec<VecGroupKey>,
     pub agg_kinds: Vec<VecAggKind>,
     str_keys: StrGroupMap,
     str_aggs: Vec<VecAggCol>,
+    int_groups: HashMap<i64, Vec<VecAggAcc>>,
     int_keys: IntGroupMap,
     int_aggs: Vec<VecAggCol>,
     null_group: Option<Vec<VecAggAcc>>,
@@ -2615,27 +3082,28 @@ pub struct VectorGroupTable {
 }
 
 impl VectorGroupTable {
-    pub fn new(group_cols: Vec<usize>, agg_kinds: Vec<VecAggKind>) -> Self {
-        let global_group = if group_cols.is_empty() {
+    pub fn new(group_keys: Vec<VecGroupKey>, agg_kinds: Vec<VecAggKind>) -> Self {
+        let global_group = if group_keys.is_empty() {
             Some(agg_kinds.iter().map(|&k| VecAggAcc::new(k)).collect())
         } else {
             None
         };
-        let str_aggs = if group_cols.len() == 1 {
+        let str_aggs = if matches!(group_keys.as_slice(), [VecGroupKey::Column(_)]) {
             agg_kinds.iter().map(|&k| VecAggCol::new(k)).collect()
         } else {
             Vec::new()
         };
-        let int_aggs = if group_cols.len() == 1 {
+        let int_aggs = if matches!(group_keys.as_slice(), [VecGroupKey::Column(_)]) {
             agg_kinds.iter().map(|&k| VecAggCol::new(k)).collect()
         } else {
             Vec::new()
         };
         VectorGroupTable {
-            group_cols,
+            group_keys,
             agg_kinds,
             str_keys: StrGroupMap::new(),
             str_aggs,
+            int_groups: HashMap::new(),
             int_keys: IntGroupMap::new(),
             int_aggs,
             null_group: None,
@@ -2662,29 +3130,384 @@ impl VectorGroupTable {
         bucket.push((key, accs));
     }
 
+    fn ingest_single_int_dense(
+        &mut self,
+        batch: &ColumnBatch,
+        data: &[i64],
+        valid: Option<&[bool]>,
+    ) {
+        let n = batch.row_count;
+        let mut i = 0usize;
+        while i < n {
+            if let Some(bm) = valid {
+                if !bm[i] {
+                    let start = i;
+                    i += 1;
+                    while i < n && !bm[i] {
+                        i += 1;
+                    }
+                    let accs = self.null_group.get_or_insert_with(|| {
+                        self.agg_kinds.iter().map(|&ak| VecAggAcc::new(ak)).collect()
+                    });
+                    for (acc, &kind) in accs.iter_mut().zip(&self.agg_kinds) {
+                        acc.update_batch_range(kind, batch, start, i);
+                    }
+                    continue;
+                }
+            }
+            let k = data[i];
+            let start = i;
+            i += 1;
+            match valid {
+                None => {
+                    while i < n && data[i] == k {
+                        i += 1;
+                    }
+                }
+                Some(bm) => {
+                    while i < n && bm[i] && data[i] == k {
+                        i += 1;
+                    }
+                }
+            }
+            let accs = self.int_groups.entry(k).or_insert_with(|| {
+                self.agg_kinds.iter().map(|&ak| VecAggAcc::new(ak)).collect()
+            });
+            for (acc, &kind) in accs.iter_mut().zip(&self.agg_kinds) {
+                acc.update_batch_range(kind, batch, start, i);
+            }
+        }
+    }
+
+    fn ingest_single_int_sel(
+        &mut self,
+        batch: &ColumnBatch,
+        data: &[i64],
+        valid: Option<&[bool]>,
+    ) {
+        let sel = &self.scratch_sel;
+        let n = sel.len();
+        let mut p = 0usize;
+        while p < n {
+            if let Some(bm) = valid {
+                if !bm[sel[p]] {
+                    let start = p;
+                    p += 1;
+                    while p < n && !bm[sel[p]] {
+                        p += 1;
+                    }
+                    let accs = self.null_group.get_or_insert_with(|| {
+                        self.agg_kinds.iter().map(|&ak| VecAggAcc::new(ak)).collect()
+                    });
+                    for (acc, &kind) in accs.iter_mut().zip(&self.agg_kinds) {
+                        acc.update_batch_rows(kind, batch, &sel[start..p]);
+                    }
+                    continue;
+                }
+            }
+            let k = data[sel[p]];
+            let start = p;
+            p += 1;
+            match valid {
+                None => {
+                    while p < n && data[sel[p]] == k {
+                        p += 1;
+                    }
+                }
+                Some(bm) => {
+                    while p < n && bm[sel[p]] && data[sel[p]] == k {
+                        p += 1;
+                    }
+                }
+            }
+            let accs = self.int_groups.entry(k).or_insert_with(|| {
+                self.agg_kinds.iter().map(|&ak| VecAggAcc::new(ak)).collect()
+            });
+            for (acc, &kind) in accs.iter_mut().zip(&self.agg_kinds) {
+                acc.update_batch_rows(kind, batch, &sel[start..p]);
+            }
+        }
+    }
+
+    fn ingest_time_bucket_dense(
+        &mut self,
+        batch: &ColumnBatch,
+        data: &[i64],
+        valid: Option<&[bool]>,
+        width: i64,
+    ) -> Result<()> {
+        let n = batch.row_count;
+        let mut i = 0usize;
+        while i < n {
+            if let Some(bm) = valid {
+                if !bm[i] {
+                    let start = i;
+                    i += 1;
+                    while i < n && !bm[i] {
+                        i += 1;
+                    }
+                    let accs = self.null_group.get_or_insert_with(|| {
+                        self.agg_kinds.iter().map(|&ak| VecAggAcc::new(ak)).collect()
+                    });
+                    for (acc, &kind) in accs.iter_mut().zip(&self.agg_kinds) {
+                        acc.update_batch_range(kind, batch, start, i);
+                    }
+                    continue;
+                }
+            }
+            let bucket = eval_time_bucket_i64(data[i], width)?;
+            let bucket_end = bucket.checked_add(width);
+            let start = i;
+            i += 1;
+            // Consecutive timestamps inside [bucket, bucket + width) share the same bucket
+            // without repeating integer division.
+            match (valid, bucket_end) {
+                (None, Some(end_ts)) => {
+                    while i < n {
+                        let ts = data[i];
+                        if ts >= bucket && ts < end_ts {
+                            i += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                (None, None) => {
+                    while i < n && data[i] >= bucket {
+                        i += 1;
+                    }
+                }
+                (Some(bm), Some(end_ts)) => {
+                    while i < n && bm[i] {
+                        let ts = data[i];
+                        if ts >= bucket && ts < end_ts {
+                            i += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                (Some(bm), None) => {
+                    while i < n && bm[i] && data[i] >= bucket {
+                        i += 1;
+                    }
+                }
+            }
+            let accs = self.int_groups.entry(bucket).or_insert_with(|| {
+                self.agg_kinds.iter().map(|&ak| VecAggAcc::new(ak)).collect()
+            });
+            for (acc, &kind) in accs.iter_mut().zip(&self.agg_kinds) {
+                acc.update_batch_range(kind, batch, start, i);
+            }
+        }
+        Ok(())
+    }
+
+    fn ingest_time_bucket_sel(
+        &mut self,
+        batch: &ColumnBatch,
+        data: &[i64],
+        valid: Option<&[bool]>,
+        width: i64,
+    ) -> Result<()> {
+        let sel = &self.scratch_sel;
+        let n = sel.len();
+        let mut p = 0usize;
+        while p < n {
+            if let Some(bm) = valid {
+                if !bm[sel[p]] {
+                    let start = p;
+                    p += 1;
+                    while p < n && !bm[sel[p]] {
+                        p += 1;
+                    }
+                    let accs = self.null_group.get_or_insert_with(|| {
+                        self.agg_kinds.iter().map(|&ak| VecAggAcc::new(ak)).collect()
+                    });
+                    for (acc, &kind) in accs.iter_mut().zip(&self.agg_kinds) {
+                        acc.update_batch_rows(kind, batch, &sel[start..p]);
+                    }
+                    continue;
+                }
+            }
+            let bucket = eval_time_bucket_i64(data[sel[p]], width)?;
+            let bucket_end = bucket.checked_add(width);
+            let start = p;
+            p += 1;
+            match (valid, bucket_end) {
+                (None, Some(end_ts)) => {
+                    while p < n {
+                        let ts = data[sel[p]];
+                        if ts >= bucket && ts < end_ts {
+                            p += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                (None, None) => {
+                    while p < n && data[sel[p]] >= bucket {
+                        p += 1;
+                    }
+                }
+                (Some(bm), Some(end_ts)) => {
+                    while p < n && bm[sel[p]] {
+                        let ts = data[sel[p]];
+                        if ts >= bucket && ts < end_ts {
+                            p += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                (Some(bm), None) => {
+                    while p < n && bm[sel[p]] && data[sel[p]] >= bucket {
+                        p += 1;
+                    }
+                }
+            }
+            let accs = self.int_groups.entry(bucket).or_insert_with(|| {
+                self.agg_kinds.iter().map(|&ak| VecAggAcc::new(ak)).collect()
+            });
+            for (acc, &kind) in accs.iter_mut().zip(&self.agg_kinds) {
+                acc.update_batch_rows(kind, batch, &sel[start..p]);
+            }
+        }
+        Ok(())
+    }
+
+    fn ingest_int_arith_dense(
+        &mut self,
+        batch: &ColumnBatch,
+        data: &[i64],
+        valid: Option<&[bool]>,
+        op: VecIntOp,
+        rhs: i64,
+    ) -> Result<()> {
+        let n = batch.row_count;
+        let mut i = 0usize;
+        let mut next_key: Option<i64> = None;
+        while i < n {
+            if let Some(bm) = valid {
+                if !bm[i] {
+                    next_key = None;
+                    let start = i;
+                    i += 1;
+                    while i < n && !bm[i] {
+                        i += 1;
+                    }
+                    let accs = self.null_group.get_or_insert_with(|| {
+                        self.agg_kinds.iter().map(|&ak| VecAggAcc::new(ak)).collect()
+                    });
+                    for (acc, &kind) in accs.iter_mut().zip(&self.agg_kinds) {
+                        acc.update_batch_range(kind, batch, start, i);
+                    }
+                    continue;
+                }
+            }
+            let key = match next_key.take() {
+                Some(k) => k,
+                None => eval_int_arith_i64(data[i], op, rhs)?,
+            };
+            let start = i;
+            i += 1;
+            while i < n && valid.map_or(true, |bm| bm[i]) {
+                let k = eval_int_arith_i64(data[i], op, rhs)?;
+                if k == key {
+                    i += 1;
+                } else {
+                    next_key = Some(k);
+                    break;
+                }
+            }
+            let accs = self.int_groups.entry(key).or_insert_with(|| {
+                self.agg_kinds.iter().map(|&ak| VecAggAcc::new(ak)).collect()
+            });
+            for (acc, &kind) in accs.iter_mut().zip(&self.agg_kinds) {
+                acc.update_batch_range(kind, batch, start, i);
+            }
+        }
+        Ok(())
+    }
+
+    fn ingest_int_arith_sel(
+        &mut self,
+        batch: &ColumnBatch,
+        data: &[i64],
+        valid: Option<&[bool]>,
+        op: VecIntOp,
+        rhs: i64,
+    ) -> Result<()> {
+        let sel = &self.scratch_sel;
+        let n = sel.len();
+        let mut p = 0usize;
+        let mut next_key: Option<i64> = None;
+        while p < n {
+            if let Some(bm) = valid {
+                if !bm[sel[p]] {
+                    next_key = None;
+                    let start = p;
+                    p += 1;
+                    while p < n && !bm[sel[p]] {
+                        p += 1;
+                    }
+                    let accs = self.null_group.get_or_insert_with(|| {
+                        self.agg_kinds.iter().map(|&ak| VecAggAcc::new(ak)).collect()
+                    });
+                    for (acc, &kind) in accs.iter_mut().zip(&self.agg_kinds) {
+                        acc.update_batch_rows(kind, batch, &sel[start..p]);
+                    }
+                    continue;
+                }
+            }
+            let key = match next_key.take() {
+                Some(k) => k,
+                None => eval_int_arith_i64(data[sel[p]], op, rhs)?,
+            };
+            let start = p;
+            p += 1;
+            while p < n && valid.map_or(true, |bm| bm[sel[p]]) {
+                let k = eval_int_arith_i64(data[sel[p]], op, rhs)?;
+                if k == key {
+                    p += 1;
+                } else {
+                    next_key = Some(k);
+                    break;
+                }
+            }
+            let accs = self.int_groups.entry(key).or_insert_with(|| {
+                self.agg_kinds.iter().map(|&ak| VecAggAcc::new(ak)).collect()
+            });
+            for (acc, &kind) in accs.iter_mut().zip(&self.agg_kinds) {
+                acc.update_batch_rows(kind, batch, &sel[start..p]);
+            }
+        }
+        Ok(())
+    }
+
     pub fn ingest_batch(
         &mut self,
         batch: &ColumnBatch,
         deleted_slots: &[u32],
         filter: Option<&VecFilter>,
-    ) {
+    ) -> Result<()> {
         if batch.row_count == 0 {
-            return;
+            return Ok(());
         }
         let bound_filter = filter.map(|f| f.bind(batch));
         if matches!(bound_filter, Some(BoundFilter::AlwaysFalse)) {
-            return;
+            return Ok(());
         }
 
         let unfiltered = bound_filter.is_none() && deleted_slots.is_empty();
 
         // Fast dense global aggregation: zero SelectionVector allocation, column-major loops.
-        if self.group_cols.is_empty() && unfiltered {
+        if self.group_keys.is_empty() && unfiltered {
             let accs = self.global_group.as_mut().unwrap();
             for (acc, &kind) in accs.iter_mut().zip(&self.agg_kinds) {
                 acc.update_batch_dense(kind, batch);
             }
-            return;
+            return Ok(());
         }
 
         // Build selection vector only when filtered or when deleted_slots is non-empty.
@@ -2715,24 +3538,67 @@ impl VectorGroupTable {
                 }
             }
             if self.scratch_sel.is_empty() {
-                return;
+                return Ok(());
             }
         }
 
         // GLOBAL GROUPING (0 group columns, filtered or with deleted_slots)
-        if self.group_cols.is_empty() {
+        if self.group_keys.is_empty() {
             let accs = self.global_group.as_mut().unwrap();
             for (acc, &kind) in accs.iter_mut().zip(&self.agg_kinds) {
-                for &row in &self.scratch_sel {
-                    acc.update_batch(kind, batch, row);
-                }
+                acc.update_batch_rows(kind, batch, &self.scratch_sel);
             }
-            return;
+            return Ok(());
         }
 
-        // SINGLE-COLUMN GROUPING (arena hash + columnar accumulators)
-        if self.group_cols.len() == 1 {
-            let gc = self.group_cols[0];
+        if let [key] = self.group_keys[..] {
+            let gc = key.col_idx();
+            match &batch.columns[gc] {
+                Some(ColumnVector::Int64 { data, valid }) => {
+                    let valid = valid.as_deref();
+                    match key {
+                        VecGroupKey::TimeBucket { width, .. } => {
+                            if use_sel {
+                                self.ingest_time_bucket_sel(batch, data, valid, width)?;
+                            } else {
+                                self.ingest_time_bucket_dense(batch, data, valid, width)?;
+                            }
+                            return Ok(());
+                        }
+                        VecGroupKey::IntArith { op, rhs, .. } => {
+                            if use_sel {
+                                self.ingest_int_arith_sel(batch, data, valid, op, rhs)?;
+                            } else {
+                                self.ingest_int_arith_dense(batch, data, valid, op, rhs)?;
+                            }
+                            return Ok(());
+                        }
+                        VecGroupKey::Column(_) => {
+                            // FIRST and LAST can compare timestamps across an entire run.
+                            if self.agg_kinds.iter().any(|k| {
+                                matches!(k, VecAggKind::First { .. } | VecAggKind::Last { .. })
+                            }) {
+                                if use_sel {
+                                    self.ingest_single_int_sel(batch, data, valid);
+                                } else {
+                                    self.ingest_single_int_dense(batch, data, valid);
+                                }
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+                Some(_) => match key {
+                    VecGroupKey::TimeBucket { .. } => {
+                        return Err(Error::Sql("TIME_BUCKET expects an INTEGER Unix timestamp".into()));
+                    }
+                    VecGroupKey::IntArith { .. } => {
+                        return Err(Error::Sql("Expected INTEGER column for arithmetic key".into()));
+                    }
+                    VecGroupKey::Column(_) => {}
+                },
+                None => {}
+            }
             match &batch.columns[gc] {
                 None => {
                     let accs = self.null_group.get_or_insert_with(|| {
@@ -2749,7 +3615,7 @@ impl VectorGroupTable {
                             acc.update_batch_dense(kind, batch);
                         }
                     }
-                    return;
+                    return Ok(());
                 }
                 Some(ColumnVector::DictText { dict, codes, valid }) => {
                     let dlen = dict.len();
@@ -2906,7 +3772,7 @@ impl VectorGroupTable {
                             null_acc,
                         );
                     }
-                    return;
+                    return Ok(());
                 }
                 Some(ColumnVector::Text { data, valid }) => {
                     if self.str_keys.is_empty() && batch.row_count > 0 {
@@ -2989,7 +3855,7 @@ impl VectorGroupTable {
                             null_acc,
                         );
                     }
-                    return;
+                    return Ok(());
                 }
                 Some(ColumnVector::Int64 { data, valid }) => {
                     let row_n = if use_sel {
@@ -3070,7 +3936,7 @@ impl VectorGroupTable {
                             null_acc,
                         );
                     }
-                    return;
+                    return Ok(());
                 }
                 Some(_) => {
                     // Float64 / Blob single-column grouping falls through to multi_groups below.
@@ -3085,27 +3951,32 @@ impl VectorGroupTable {
         }
 
         // MULTI-COLUMN (or Float64/Blob single-column) VECTORIZED GROUPING
-        // Fast path: all group columns are DictText with small combined cardinality <= 4096
+        // Fast path: all group keys are plain DictText columns with small combined cardinality <= 4096
         let mut dict_dims: Option<Vec<(&TextBuffer, &[u32], Option<&[bool]>, usize)>> =
-            Some(Vec::with_capacity(self.group_cols.len()));
+            Some(Vec::with_capacity(self.group_keys.len()));
         let mut total_slots = 1usize;
-        for &gc in &self.group_cols {
-            if let Some(ColumnVector::DictText { dict, codes, valid }) = &batch.columns[gc] {
-                let stride = dict.len() + 1; // last slot reserved for NULL
-                match total_slots.checked_mul(stride) {
-                    Some(next) if next <= 4096 => {
-                        total_slots = next;
-                        dict_dims.as_mut().unwrap().push((
-                            dict,
-                            codes.as_slice(),
-                            valid.as_deref(),
-                            stride,
-                        ));
+        for &gk in &self.group_keys {
+            if let VecGroupKey::Column(gc) = gk {
+                if let Some(ColumnVector::DictText { dict, codes, valid }) = &batch.columns[gc] {
+                    let stride = dict.len() + 1; // last slot reserved for NULL
+                    match total_slots.checked_mul(stride) {
+                        Some(next) if next <= 4096 => {
+                            total_slots = next;
+                            dict_dims.as_mut().unwrap().push((
+                                dict,
+                                codes.as_slice(),
+                                valid.as_deref(),
+                                stride,
+                            ));
+                        }
+                        _ => {
+                            dict_dims = None;
+                            break;
+                        }
                     }
-                    _ => {
-                        dict_dims = None;
-                        break;
-                    }
+                } else {
+                    dict_dims = None;
+                    break;
                 }
             } else {
                 dict_dims = None;
@@ -3154,17 +4025,72 @@ impl VectorGroupTable {
                 }
                 self.merge_multi_entry(key, accs);
             }
-            return;
+            return Ok(());
         }
 
-        // General multi-column path: zero-allocation direct ColumnVector hash + equality probe.
-        let gcols = self.group_cols.clone();
-        for i in 0..self.scratch_sel.len() {
-            let row = self.scratch_sel[i];
+        // General multi-column path. Materialize any derived expression keys on surviving rows,
+        // then hash and probe directly from ColumnVector slices.
+        let mut derived: Vec<Option<ColumnVector>> = Vec::with_capacity(self.group_keys.len());
+        for &gk in &self.group_keys {
+            match gk {
+                VecGroupKey::Column(_) => derived.push(None),
+                VecGroupKey::TimeBucket { col, width } => match &batch.columns[col] {
+                    None => derived.push(None),
+                    Some(ColumnVector::Int64 { data, valid }) => {
+                        let mut out = vec![0i64; batch.row_count];
+                        for &row in &self.scratch_sel {
+                            if valid.as_ref().map_or(true, |bm| bm[row]) {
+                                out[row] = eval_time_bucket_i64(data[row], width)?;
+                            }
+                        }
+                        derived.push(Some(ColumnVector::Int64 {
+                            data: out,
+                            valid: valid.clone(),
+                        }));
+                    }
+                    Some(_) => {
+                        return Err(Error::Sql(
+                            "TIME_BUCKET expects an INTEGER Unix timestamp".into(),
+                        ));
+                    }
+                },
+                VecGroupKey::IntArith { col, op, rhs } => match &batch.columns[col] {
+                    None => derived.push(None),
+                    Some(ColumnVector::Int64 { data, valid }) => {
+                        let mut out = vec![0i64; batch.row_count];
+                        for &row in &self.scratch_sel {
+                            if valid.as_ref().map_or(true, |bm| bm[row]) {
+                                out[row] = eval_int_arith_i64(data[row], op, rhs)?;
+                            }
+                        }
+                        derived.push(Some(ColumnVector::Int64 {
+                            data: out,
+                            valid: valid.clone(),
+                        }));
+                    }
+                    Some(_) => {
+                        return Err(Error::Sql("Expected INTEGER column for arithmetic key".into()));
+                    }
+                },
+            }
+        }
+
+        let key_vecs: Vec<Option<&ColumnVector>> = self
+            .group_keys
+            .iter()
+            .enumerate()
+            .map(|(i, &gk)| match gk {
+                VecGroupKey::Column(gc) => batch.columns[gc].as_ref(),
+                VecGroupKey::TimeBucket { .. } | VecGroupKey::IntArith { .. } => {
+                    derived[i].as_ref()
+                }
+            })
+            .collect();
+
+        for &row in &self.scratch_sel {
             let mut h = 0x517c_c1b7_2722_0a95u64;
-            for &gc in &gcols {
-                let ch = batch.columns[gc]
-                    .as_ref()
+            for kv in &key_vecs {
+                let ch = kv
                     .map(|cv| cv.hash_or_null_at(row))
                     .unwrap_or(0x9e37_79b9_7f4a_7c15);
                 h = combine_key_hash(h, ch);
@@ -3173,8 +4099,8 @@ impl VectorGroupTable {
             let mut found_idx: Option<usize> = None;
             for (bi, (ek, _)) in bucket.iter().enumerate() {
                 let mut eq = true;
-                for (k_pos, &gc) in gcols.iter().enumerate() {
-                    let matched = match &batch.columns[gc] {
+                for (k_pos, kv) in key_vecs.iter().enumerate() {
+                    let matched = match kv {
                         Some(cv) => cv.eq_or_null_at(row, &ek[k_pos]),
                         None => ek[k_pos].is_null(),
                     };
@@ -3191,12 +4117,9 @@ impl VectorGroupTable {
             let accs = if let Some(bi) = found_idx {
                 &mut bucket[bi].1
             } else {
-                let mut key = Vec::with_capacity(gcols.len());
-                for &gc in &gcols {
-                    let v = batch.columns[gc]
-                        .as_ref()
-                        .map(|cv| cv.get_value(row))
-                        .unwrap_or(Value::Null);
+                let mut key = Vec::with_capacity(key_vecs.len());
+                for kv in &key_vecs {
+                    let v = kv.map(|cv| cv.get_value(row)).unwrap_or(Value::Null);
                     key.push(v);
                 }
                 let fresh: Vec<VecAggAcc> =
@@ -3208,6 +4131,7 @@ impl VectorGroupTable {
                 acc.update_batch(kind, batch, row);
             }
         }
+        Ok(())
     }
 
     pub fn merge_from(&mut self, other: VectorGroupTable) {
@@ -3238,6 +4162,15 @@ impl VectorGroupTable {
                     dst_col.resize_empty(new_total);
                     dst_col.merge_from_mapped(src_col, &dst_gids);
                 }
+            }
+        }
+        for (k, accs) in other.int_groups {
+            if let Some(existing) = self.int_groups.get_mut(&k) {
+                for (a, b) in existing.iter_mut().zip(&accs) {
+                    a.merge_from(b);
+                }
+            } else {
+                self.int_groups.insert(k, accs);
             }
         }
         if !other.int_keys.is_empty() {
@@ -3282,6 +4215,7 @@ impl VectorGroupTable {
         }
         let approx = self.str_keys.len()
             + self.int_keys.len()
+            + self.int_groups.len()
             + usize::from(self.null_group.is_some())
             + self.multi_groups.len();
         let mut out = Vec::with_capacity(approx);
@@ -3293,6 +4227,12 @@ impl VectorGroupTable {
                 vals.push(col.finalize_at(gid));
             }
             out.push((vec![Value::Text(self.str_keys.key(gid).to_owned())], vals));
+        }
+        for (k, accs) in self.int_groups {
+            out.push((
+                vec![Value::Integer(k)],
+                accs.iter().map(|a| a.finalize()).collect(),
+            ));
         }
         for gid in 0..self.int_keys.len() {
             let mut vals = Vec::with_capacity(num_aggs);

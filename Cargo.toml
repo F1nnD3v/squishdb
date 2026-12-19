@@ -9,7 +9,7 @@ homepage = "https://f1nnd3v.github.io/squishdb/"
 readme = "README.md"
 keywords = ["database", "embedded", "sql", "compression", "columnar"]
 categories = ["database-implementations", "compression"]
-exclude = ["site/", "docs/assets/", "docs/launch/"]
+exclude = ["site/", "docs/assets/", "docs/launch/", "fuzz/"]
 
 [lib]
 name = "squishdb"
@@ -19,6 +19,19 @@ crate-type = ["rlib", "cdylib", "staticlib"]
 brotli = { version = "9.0.0", default-features = false, features = ["std"] }
 crc32fast = "1.5.2"
 flate2 = { version = "1.1.10", default-features = false, features = ["rust_backend"] }
+arrow-array = { version = "60", default-features = false, optional = true }
+arrow-schema = { version = "60", default-features = false, optional = true }
+arrow-ipc = { version = "60", default-features = false, features = ["lz4"], optional = true }
+parquet = { version = "60", default-features = false, features = ["arrow", "snap", "lz4", "flate2-rust_backend", "brotli"], optional = true }
+
+[features]
+default = []
+# Arrow IPC import and export. Pure Rust.
+arrow = ["dep:arrow-array", "dep:arrow-schema", "dep:arrow-ipc"]
+# Parquet import and export with Snappy, LZ4, gzip and Brotli pages. Pure Rust.
+parquet = ["arrow", "dep:parquet"]
+# Adds Zstd pages to Parquet. Builds the C zstd library, so it needs a C compiler.
+parquet-zstd = ["parquet", "parquet/zstd"]
 
 [profile.release]
 opt-level = 3

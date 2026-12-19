@@ -7,7 +7,7 @@ use crate::types::{
     CheckConstraint, ColumnDef, ColumnType, Error, FkAction, ForeignKeyDef, Result, Row,
     TableSchema, Value,
 };
-use crate::vector::{VecAggKind, VecFilter};
+use crate::vector::{VecAggKind, VecFilter, VecGroupKey, VecIntOp};
 use crate::{Database, QueryResult};
 
 // ============================================================================
@@ -122,6 +122,127 @@ pub enum Expr {
     },
 }
 
+enum DropItem {
+    Expr(Expr),
+    Select(SelectStmt),
+}
+
+fn drain_drop_worklist(stack: &mut Vec<DropItem>) {
+    while let Some(item) = stack.pop() {
+        match item {
+            DropItem::Expr(mut expr) => expr.take_drop_children(stack),
+            DropItem::Select(mut sel) => sel.take_drop_children(stack),
+        }
+    }
+}
+
+impl Expr {
+    #[inline]
+    fn is_drop_leaf(&self) -> bool {
+        matches!(self, Expr::Literal(_) | Expr::Column { .. })
+    }
+
+    fn take_drop_children(&mut self, stack: &mut Vec<DropItem>) {
+        fn push_box(stack: &mut Vec<DropItem>, child: &mut Box<Expr>) {
+            if !child.is_drop_leaf() {
+                stack.push(DropItem::Expr(std::mem::replace(
+                    child.as_mut(),
+                    Expr::Literal(Value::Null),
+                )));
+            }
+        }
+        fn push_expr(stack: &mut Vec<DropItem>, child: Expr) {
+            if !child.is_drop_leaf() {
+                stack.push(DropItem::Expr(child));
+            }
+        }
+        match self {
+            Expr::Literal(_) | Expr::Column { .. } => {}
+            Expr::UnaryNot(e)
+            | Expr::UnaryNeg(e)
+            | Expr::Cast { expr: e, .. }
+            | Expr::IsNull { expr: e, .. } => {
+                push_box(stack, e);
+            }
+            Expr::Binary { left, right, .. } => {
+                push_box(stack, left);
+                push_box(stack, right);
+            }
+            Expr::Between {
+                expr, low, high, ..
+            } => {
+                push_box(stack, expr);
+                push_box(stack, low);
+                push_box(stack, high);
+            }
+            Expr::InList { expr, list, .. } => {
+                push_box(stack, expr);
+                for item in std::mem::take(list) {
+                    push_expr(stack, item);
+                }
+            }
+            Expr::InSubquery { expr, subquery, .. } => {
+                push_box(stack, expr);
+                if !subquery.is_drop_leaf() {
+                    stack.push(DropItem::Select(std::mem::replace(
+                        subquery.as_mut(),
+                        SelectStmt::empty_drop_stub(),
+                    )));
+                }
+            }
+            Expr::Case { whens, else_expr } => {
+                for (c, v) in std::mem::take(whens) {
+                    push_expr(stack, c);
+                    push_expr(stack, v);
+                }
+                if let Some(e) = else_expr.take() {
+                    push_expr(stack, *e);
+                }
+            }
+            Expr::Aggregate(agg) => match agg {
+                AggFunc::CountStar => {}
+                AggFunc::Count(e, _)
+                | AggFunc::Sum(e)
+                | AggFunc::Avg(e)
+                | AggFunc::Min(e)
+                | AggFunc::Max(e) => push_box(stack, e),
+                AggFunc::First(value, ts) | AggFunc::Last(value, ts) => {
+                    push_box(stack, value);
+                    push_box(stack, ts);
+                }
+            },
+            Expr::Function { args, .. } => {
+                for arg in std::mem::take(args) {
+                    push_expr(stack, arg);
+                }
+            }
+            Expr::Window { func, over } => {
+                match func {
+                    WindowFunc::RowNumber | WindowFunc::Rank | WindowFunc::CountStar => {}
+                    WindowFunc::Sum(e) | WindowFunc::Avg(e) => push_box(stack, e),
+                }
+                for e in std::mem::take(&mut over.partition_by) {
+                    push_expr(stack, e);
+                }
+                for (e, _) in std::mem::take(&mut over.order_by) {
+                    push_expr(stack, e);
+                }
+            }
+        }
+    }
+}
+
+impl Drop for Expr {
+    fn drop(&mut self) {
+        if self.is_drop_leaf() {
+            return;
+        }
+        let mut stack = Vec::new();
+        self.take_drop_children(&mut stack);
+        drain_drop_worklist(&mut stack);
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BinOp {
     Eq,
@@ -192,6 +313,104 @@ pub struct SelectStmt {
     pub order_by: Vec<(Expr, bool)>,
     pub limit: Option<usize>,
     pub offset: Option<usize>,
+}
+
+impl SelectStmt {
+    #[inline]
+    fn is_drop_leaf(&self) -> bool {
+        self.ctes.is_empty()
+            && self.items.is_empty()
+            && matches!(self.from.factor, TableFactor::Table(_))
+            && self.joins.is_empty()
+            && self.where_clause.is_none()
+            && self.group_by.is_empty()
+            && self.having.is_none()
+            && self.order_by.is_empty()
+    }
+
+    fn empty_drop_stub() -> Self {
+        SelectStmt {
+            ctes: Vec::new(),
+            distinct: false,
+            items: Vec::new(),
+            from: TableRef {
+                factor: TableFactor::Table(String::new()),
+                alias: None,
+            },
+            joins: Vec::new(),
+            where_clause: None,
+            group_by: Vec::new(),
+            having: None,
+            order_by: Vec::new(),
+            limit: None,
+            offset: None,
+        }
+    }
+
+    fn take_drop_children(&mut self, stack: &mut Vec<DropItem>) {
+        for cte in std::mem::take(&mut self.ctes) {
+            if !cte.query.is_drop_leaf() {
+                stack.push(DropItem::Select(cte.query));
+            }
+        }
+        for item in std::mem::take(&mut self.items) {
+            if let SelectItem::Expr { expr, .. } = item {
+                if !expr.is_drop_leaf() {
+                    stack.push(DropItem::Expr(expr));
+                }
+            }
+        }
+        if matches!(self.from.factor, TableFactor::Subquery(_)) {
+            if let TableFactor::Subquery(sub) =
+                std::mem::replace(&mut self.from.factor, TableFactor::Table(String::new()))
+            {
+                if !sub.is_drop_leaf() {
+                    stack.push(DropItem::Select(*sub));
+                }
+            }
+        }
+        for join in std::mem::take(&mut self.joins) {
+            if let TableFactor::Subquery(sub) = join.table.factor {
+                if !sub.is_drop_leaf() {
+                    stack.push(DropItem::Select(*sub));
+                }
+            }
+            if !join.on.is_drop_leaf() {
+                stack.push(DropItem::Expr(join.on));
+            }
+        }
+        if let Some(expr) = self.where_clause.take() {
+            if !expr.is_drop_leaf() {
+                stack.push(DropItem::Expr(expr));
+            }
+        }
+        for expr in std::mem::take(&mut self.group_by) {
+            if !expr.is_drop_leaf() {
+                stack.push(DropItem::Expr(expr));
+            }
+        }
+        if let Some(expr) = self.having.take() {
+            if !expr.is_drop_leaf() {
+                stack.push(DropItem::Expr(expr));
+            }
+        }
+        for (expr, _) in std::mem::take(&mut self.order_by) {
+            if !expr.is_drop_leaf() {
+                stack.push(DropItem::Expr(expr));
+            }
+        }
+    }
+}
+
+impl Drop for SelectStmt {
+    fn drop(&mut self) {
+        if self.is_drop_leaf() {
+            return;
+        }
+        let mut stack = Vec::new();
+        self.take_drop_children(&mut stack);
+        drain_drop_worklist(&mut stack);
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -567,16 +786,17 @@ const CLAUSE_KEYWORDS: &[&str] = &[
     "WITH",
 ];
 
-/// Deepest nesting of expressions and subqueries the parser accepts.
+/// Deepest expression tree or subquery nesting the parser accepts.
 ///
-/// The parser uses recursive descent, so every nested parenthesis, NOT, unary
-/// minus, CASE, or subquery adds stack frames. Without a limit, about 800
-/// levels overflow a 2 MiB thread stack in a release build (under 100 in a
-/// debug build), and a stack overflow aborts the whole process because Rust
-/// cannot catch it. Queries (`SELECT` and `WITH`) count as 2 levels each
-/// because executing nested queries recurses through `execute_select_with_ctes`,
-/// whose debug stack frames are larger than expression frames. Past this limit
-/// the statement fails with a normal SQL error instead.
+/// Both recursive descent and recursive expression evaluation (`eval_expr_ctx`,
+/// `resolve_subqueries_in_expr`, `format_expr`, and filter planners) add stack
+/// frames per level. Without a limit, nested expressions or long flat binary
+/// chains (`OR`, `AND`, `+`, `-`, `*`, `/`) overflow a 2 MiB thread stack
+/// (around 235 chained terms in Windows debug builds, and 79 inside deeply
+/// nested queries) and abort the process. Queries (`SELECT` and `WITH`) count
+/// as 2 levels each because `execute_select_with_ctes` uses larger debug
+/// stack frames. Flat lists such as `x IN (1, 2, ...)` add only one tree level.
+/// Past this limit the statement fails with a normal SQL error instead.
 pub const MAX_EXPR_DEPTH: usize = 64;
 
 struct Parser<'a> {
@@ -618,6 +838,28 @@ impl<'a> Parser<'a> {
     /// Runs `f` one nesting level deeper. Returns an error past MAX_EXPR_DEPTH.
     fn nested<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
         self.nested_by(1, f)
+    }
+
+    /// Checks that the current parser depth plus an AST subtree height fits in MAX_EXPR_DEPTH.
+    fn check_expr_depth(&self, tree_depth: usize) -> Result<usize> {
+        if self.depth + tree_depth > MAX_EXPR_DEPTH {
+            return Err(Error::Sql(format!(
+                "Expression or subquery nested too deeply (limit is {} levels)",
+                MAX_EXPR_DEPTH
+            )));
+        }
+        Ok(tree_depth)
+    }
+
+    /// Checks depth for an OR chain node and suggests `IN (...)` for long OR chains.
+    fn check_or_depth(&self, tree_depth: usize) -> Result<usize> {
+        if self.depth + tree_depth > MAX_EXPR_DEPTH {
+            return Err(Error::Sql(format!(
+                "Expression nested too deeply (limit is {} levels; use IN (...) instead of long OR chains)",
+                MAX_EXPR_DEPTH
+            )));
+        }
+        Ok(tree_depth)
     }
 
     fn bind_next_param(&mut self) -> Result<Value> {
@@ -1390,17 +1632,27 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_query(&mut self) -> Result<SelectStmt> {
-        self.nested_by(2, |p| p.parse_query_inner())
+        self.parse_query_with_depth().map(|(sel, _)| sel)
     }
 
-    fn parse_query_inner(&mut self) -> Result<SelectStmt> {
+    fn parse_query_with_depth(&mut self) -> Result<(SelectStmt, usize)> {
+        self.nested_by(2, |p| {
+            let (sel, child_depth) = p.parse_query_inner()?;
+            p.check_expr_depth(child_depth)?;
+            Ok((sel, 2 + child_depth))
+        })
+    }
+
+    fn parse_query_inner(&mut self) -> Result<(SelectStmt, usize)> {
         let mut ctes = Vec::new();
+        let mut max_cte_depth = 0usize;
         if self.eat_kw("WITH") {
             loop {
                 let name = self.expect_ident()?;
                 self.expect_kw("AS")?;
                 self.expect_tok(Token::LParen)?;
-                let query = self.parse_query()?;
+                let (query, q_depth) = self.parse_query_with_depth()?;
+                max_cte_depth = max_cte_depth.max(q_depth);
                 self.expect_tok(Token::RParen)?;
                 ctes.push(CteDef { name, query });
                 if matches!(self.peek(), Token::Comma) {
@@ -1411,19 +1663,19 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect_kw("SELECT")?;
-        let mut sel = self.parse_select_after_kw()?;
+        let (mut sel, sel_depth) = self.parse_select_after_kw()?;
         sel.ctes = ctes;
-        Ok(sel)
+        Ok((sel, max_cte_depth.max(sel_depth)))
     }
 
-    fn parse_table_ref(&mut self) -> Result<TableRef> {
-        let factor = if matches!(self.peek(), Token::LParen) {
+    fn parse_table_ref(&mut self) -> Result<(TableRef, usize)> {
+        let (factor, depth) = if matches!(self.peek(), Token::LParen) {
             self.next();
-            let sub = self.parse_query()?;
+            let (sub, sub_h) = self.parse_query_with_depth()?;
             self.expect_tok(Token::RParen)?;
-            TableFactor::Subquery(Box::new(sub))
+            (TableFactor::Subquery(Box::new(sub)), sub_h)
         } else {
-            TableFactor::Table(self.expect_ident()?)
+            (TableFactor::Table(self.expect_ident()?), 0)
         };
         let alias = if self.eat_kw("AS") {
             Some(self.expect_ident()?)
@@ -1432,13 +1684,15 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-        Ok(TableRef { factor, alias })
+        Ok((TableRef { factor, alias }, depth))
     }
 
-    fn parse_order_by_list(&mut self) -> Result<Vec<(Expr, bool)>> {
+    fn parse_order_by_list_with_depth(&mut self) -> Result<(Vec<(Expr, bool)>, usize)> {
         let mut order_by = Vec::new();
+        let mut max_depth = 0usize;
         loop {
-            let e = self.parse_expr()?;
+            let (e, h) = self.parse_expr_with_depth()?;
+            max_depth = max_depth.max(h);
             let asc = if self.eat_kw("DESC") {
                 false
             } else {
@@ -1452,12 +1706,13 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
-        Ok(order_by)
+        Ok((order_by, max_depth))
     }
 
-    fn parse_select_after_kw(&mut self) -> Result<SelectStmt> {
+    fn parse_select_after_kw(&mut self) -> Result<(SelectStmt, usize)> {
         let distinct = self.eat_kw("DISTINCT");
         let mut items = Vec::new();
+        let mut max_depth = 0usize;
         loop {
             if matches!(self.peek(), Token::Star) {
                 self.next();
@@ -1471,7 +1726,8 @@ impl<'a> Parser<'a> {
                 self.next();
                 items.push(SelectItem::Wildcard(Some(tbl)));
             } else {
-                let expr = self.parse_expr()?;
+                let (expr, h) = self.parse_expr_with_depth()?;
+                max_depth = max_depth.max(h);
                 let alias = if self.eat_kw("AS") {
                     Some(self.expect_ident()?)
                 } else if self.is_ident_tok() && !self.is_clause_kw() {
@@ -1489,7 +1745,8 @@ impl<'a> Parser<'a> {
         }
 
         self.expect_kw("FROM")?;
-        let from = self.parse_table_ref()?;
+        let (from, from_h) = self.parse_table_ref()?;
+        max_depth = max_depth.max(from_h);
 
         let mut joins = Vec::new();
         loop {
@@ -1515,9 +1772,11 @@ impl<'a> Parser<'a> {
                 None
             };
             if let Some(kind) = kind {
-                let table = self.parse_table_ref()?;
+                let (table, table_h) = self.parse_table_ref()?;
+                max_depth = max_depth.max(table_h);
                 self.expect_kw("ON")?;
-                let on = self.parse_expr()?;
+                let (on, on_h) = self.parse_expr_with_depth()?;
+                max_depth = max_depth.max(on_h);
                 joins.push(JoinClause { kind, table, on });
             } else {
                 break;
@@ -1525,7 +1784,9 @@ impl<'a> Parser<'a> {
         }
 
         let where_clause = if self.eat_kw("WHERE") {
-            Some(self.parse_expr()?)
+            let (e, h) = self.parse_expr_with_depth()?;
+            max_depth = max_depth.max(h);
+            Some(e)
         } else {
             None
         };
@@ -1534,7 +1795,9 @@ impl<'a> Parser<'a> {
         if self.eat_kw("GROUP") {
             self.expect_kw("BY")?;
             loop {
-                group_by.push(self.parse_expr()?);
+                let (e, h) = self.parse_expr_with_depth()?;
+                max_depth = max_depth.max(h);
+                group_by.push(e);
                 if matches!(self.peek(), Token::Comma) {
                     self.next();
                 } else {
@@ -1544,14 +1807,18 @@ impl<'a> Parser<'a> {
         }
 
         let having = if self.eat_kw("HAVING") {
-            Some(self.parse_expr()?)
+            let (e, h) = self.parse_expr_with_depth()?;
+            max_depth = max_depth.max(h);
+            Some(e)
         } else {
             None
         };
 
         let order_by = if self.eat_kw("ORDER") {
             self.expect_kw("BY")?;
-            self.parse_order_by_list()?
+            let (list, h) = self.parse_order_by_list_with_depth()?;
+            max_depth = max_depth.max(h);
+            list
         } else {
             Vec::new()
         };
@@ -1614,28 +1881,34 @@ impl<'a> Parser<'a> {
             None
         };
 
-        Ok(SelectStmt {
-            ctes: Vec::new(),
-            distinct,
-            items,
-            from,
-            joins,
-            where_clause,
-            group_by,
-            having,
-            order_by,
-            limit,
-            offset,
-        })
+        Ok((
+            SelectStmt {
+                ctes: Vec::new(),
+                distinct,
+                items,
+                from,
+                joins,
+                where_clause,
+                group_by,
+                having,
+                order_by,
+                limit,
+                offset,
+            },
+            max_depth,
+        ))
     }
 
-    fn parse_window_over(&mut self) -> Result<WindowSpec> {
+    fn parse_window_over(&mut self) -> Result<(WindowSpec, usize)> {
         self.expect_tok(Token::LParen)?;
         let mut partition_by = Vec::new();
+        let mut max_depth = 0usize;
         if self.eat_kw("PARTITION") {
             self.expect_kw("BY")?;
             loop {
-                partition_by.push(self.parse_expr()?);
+                let (e, h) = self.parse_expr_with_depth()?;
+                max_depth = max_depth.max(h);
+                partition_by.push(e);
                 if matches!(self.peek(), Token::Comma) {
                     self.next();
                 } else {
@@ -1645,91 +1918,120 @@ impl<'a> Parser<'a> {
         }
         let order_by = if self.eat_kw("ORDER") {
             self.expect_kw("BY")?;
-            self.parse_order_by_list()?
+            let (list, h) = self.parse_order_by_list_with_depth()?;
+            max_depth = max_depth.max(h);
+            list
         } else {
             Vec::new()
         };
         self.expect_tok(Token::RParen)?;
-        Ok(WindowSpec {
-            partition_by,
-            order_by,
-        })
+        Ok((
+            WindowSpec {
+                partition_by,
+                order_by,
+            },
+            max_depth,
+        ))
     }
 
     fn parse_expr(&mut self) -> Result<Expr> {
+        self.parse_expr_with_depth().map(|(e, _)| e)
+    }
+
+    fn parse_expr_with_depth(&mut self) -> Result<(Expr, usize)> {
         self.nested(|p| p.parse_or())
     }
 
-    fn parse_or(&mut self) -> Result<Expr> {
-        let mut left = self.parse_and()?;
+    fn parse_or(&mut self) -> Result<(Expr, usize)> {
+        let (mut left, mut left_h) = self.parse_and()?;
         while self.eat_kw("OR") {
-            let right = self.parse_and()?;
+            let (right, right_h) = self.parse_and()?;
+            let h = self.check_or_depth(left_h.max(right_h) + 1)?;
             left = Expr::Binary {
                 left: Box::new(left),
                 op: BinOp::Or,
                 right: Box::new(right),
             };
+            left_h = h;
         }
-        Ok(left)
+        Ok((left, left_h))
     }
 
-    fn parse_and(&mut self) -> Result<Expr> {
-        let mut left = self.parse_not()?;
+    fn parse_and(&mut self) -> Result<(Expr, usize)> {
+        let (mut left, mut left_h) = self.parse_not()?;
         while self.eat_kw("AND") {
-            let right = self.parse_not()?;
+            let (right, right_h) = self.parse_not()?;
+            let h = self.check_expr_depth(left_h.max(right_h) + 1)?;
             left = Expr::Binary {
                 left: Box::new(left),
                 op: BinOp::And,
                 right: Box::new(right),
             };
+            left_h = h;
         }
-        Ok(left)
+        Ok((left, left_h))
     }
 
-    fn parse_not(&mut self) -> Result<Expr> {
+    fn parse_not(&mut self) -> Result<(Expr, usize)> {
         if self.eat_kw("NOT") {
-            let inner = self.nested(|p| p.parse_not())?;
-            return Ok(Expr::UnaryNot(Box::new(inner)));
+            let (inner, h) = self.nested(|p| p.parse_not())?;
+            let depth = self.check_expr_depth(h + 1)?;
+            return Ok((Expr::UnaryNot(Box::new(inner)), depth));
         }
         self.parse_comparison()
     }
 
-    fn parse_comparison(&mut self) -> Result<Expr> {
-        let left = self.parse_additive()?;
+    fn parse_comparison(&mut self) -> Result<(Expr, usize)> {
+        let (left, left_h) = self.parse_additive()?;
         if self.eat_kw("IS") {
             let negated = self.eat_kw("NOT");
             self.expect_kw("NULL")?;
-            return Ok(Expr::IsNull {
-                expr: Box::new(left),
-                negated,
-            });
+            let h = self.check_expr_depth(left_h + 1)?;
+            return Ok((
+                Expr::IsNull {
+                    expr: Box::new(left),
+                    negated,
+                },
+                h,
+            ));
         }
         let not_prefix = self.eat_kw("NOT");
         if self.eat_kw("BETWEEN") {
-            let low = self.parse_additive()?;
+            let (low, low_h) = self.parse_additive()?;
             self.expect_kw("AND")?;
-            let high = self.parse_additive()?;
-            return Ok(Expr::Between {
-                expr: Box::new(left),
-                low: Box::new(low),
-                high: Box::new(high),
-                negated: not_prefix,
-            });
+            let (high, high_h) = self.parse_additive()?;
+            let h = self.check_expr_depth(left_h.max(low_h).max(high_h) + 1)?;
+            return Ok((
+                Expr::Between {
+                    expr: Box::new(left),
+                    low: Box::new(low),
+                    high: Box::new(high),
+                    negated: not_prefix,
+                },
+                h,
+            ));
         }
         if self.eat_kw("IN") {
             self.expect_tok(Token::LParen)?;
             if self.is_kw("SELECT") || self.is_kw("WITH") {
-                let sub = self.parse_query()?;
+                let (sub, sub_h) = self.parse_query_with_depth()?;
                 self.expect_tok(Token::RParen)?;
-                return Ok(Expr::InSubquery {
-                    expr: Box::new(left),
-                    subquery: Box::new(sub),
-                    negated: not_prefix,
-                });
+                let h = self.check_expr_depth(left_h.max(sub_h) + 1)?;
+                return Ok((
+                    Expr::InSubquery {
+                        expr: Box::new(left),
+                        subquery: Box::new(sub),
+                        negated: not_prefix,
+                    },
+                    h,
+                ));
             }
             let mut list = Vec::new();
+            let mut max_item_h = 0usize;
             loop {
-                list.push(self.parse_expr()?);
+                let (item, item_h) = self.parse_expr_with_depth()?;
+                max_item_h = max_item_h.max(item_h);
+                list.push(item);
                 if matches!(self.peek(), Token::Comma) {
                     self.next();
                 } else {
@@ -1737,24 +2039,30 @@ impl<'a> Parser<'a> {
                 }
             }
             self.expect_tok(Token::RParen)?;
-            return Ok(Expr::InList {
-                expr: Box::new(left),
-                list,
-                negated: not_prefix,
-            });
+            let h = self.check_expr_depth(left_h.max(max_item_h) + 1)?;
+            return Ok((
+                Expr::InList {
+                    expr: Box::new(left),
+                    list,
+                    negated: not_prefix,
+                },
+                h,
+            ));
         }
         if self.eat_kw("LIKE") {
-            let right = self.parse_additive()?;
+            let (right, right_h) = self.parse_additive()?;
+            let h = self.check_expr_depth(left_h.max(right_h) + 1)?;
             let e = Expr::Binary {
                 left: Box::new(left),
                 op: BinOp::Like,
                 right: Box::new(right),
             };
-            return Ok(if not_prefix {
-                Expr::UnaryNot(Box::new(e))
+            return if not_prefix {
+                let nh = self.check_expr_depth(h + 1)?;
+                Ok((Expr::UnaryNot(Box::new(e)), nh))
             } else {
-                e
-            });
+                Ok((e, h))
+            };
         }
         if not_prefix {
             return Err(Error::Sql("Unexpected NOT in expression".into()));
@@ -1771,18 +2079,22 @@ impl<'a> Parser<'a> {
         };
         if let Some(op) = op {
             self.next();
-            let right = self.parse_additive()?;
-            return Ok(Expr::Binary {
-                left: Box::new(left),
-                op,
-                right: Box::new(right),
-            });
+            let (right, right_h) = self.parse_additive()?;
+            let h = self.check_expr_depth(left_h.max(right_h) + 1)?;
+            return Ok((
+                Expr::Binary {
+                    left: Box::new(left),
+                    op,
+                    right: Box::new(right),
+                },
+                h,
+            ));
         }
-        Ok(left)
+        Ok((left, left_h))
     }
 
-    fn parse_additive(&mut self) -> Result<Expr> {
-        let mut left = self.parse_multiplicative()?;
+    fn parse_additive(&mut self) -> Result<(Expr, usize)> {
+        let (mut left, mut left_h) = self.parse_multiplicative()?;
         loop {
             let op = match self.peek() {
                 Token::Plus => BinOp::Add,
@@ -1790,18 +2102,20 @@ impl<'a> Parser<'a> {
                 _ => break,
             };
             self.next();
-            let right = self.parse_multiplicative()?;
+            let (right, right_h) = self.parse_multiplicative()?;
+            let h = self.check_expr_depth(left_h.max(right_h) + 1)?;
             left = Expr::Binary {
                 left: Box::new(left),
                 op,
                 right: Box::new(right),
             };
+            left_h = h;
         }
-        Ok(left)
+        Ok((left, left_h))
     }
 
-    fn parse_multiplicative(&mut self) -> Result<Expr> {
-        let mut left = self.parse_primary()?;
+    fn parse_multiplicative(&mut self) -> Result<(Expr, usize)> {
+        let (mut left, mut left_h) = self.parse_primary()?;
         loop {
             let op = match self.peek() {
                 Token::Star => BinOp::Mul,
@@ -1809,211 +2123,265 @@ impl<'a> Parser<'a> {
                 _ => break,
             };
             self.next();
-            let right = self.parse_primary()?;
+            let (right, right_h) = self.parse_primary()?;
+            let h = self.check_expr_depth(left_h.max(right_h) + 1)?;
             left = Expr::Binary {
                 left: Box::new(left),
                 op,
                 right: Box::new(right),
             };
+            left_h = h;
         }
-        Ok(left)
+        Ok((left, left_h))
     }
 
-    fn parse_primary(&mut self) -> Result<Expr> {
+    // Keep call arguments off the stack when parsing nested parentheses and CHECK constraints.
+    fn parse_first_last(&mut self, name: &str) -> Result<(Expr, usize)> {
+        self.next(); // (
+        let (value, value_h) = self.parse_expr_with_depth()?;
+        self.expect_tok(Token::Comma)?;
+        let (ts, ts_h) = self.parse_expr_with_depth()?;
+        self.expect_tok(Token::RParen)?;
+        let agg = if name == "FIRST" {
+            AggFunc::First(Box::new(value), Box::new(ts))
+        } else {
+            AggFunc::Last(Box::new(value), Box::new(ts))
+        };
+        let h = self.check_expr_depth(value_h.max(ts_h) + 1)?;
+        Ok((Expr::Aggregate(agg), h))
+    }
+
+    fn parse_scalar_call(&mut self, func: ScalarFunc) -> Result<(Expr, usize)> {
+        self.next(); // (
+        let mut args = Vec::new();
+        let mut max_child = 0;
+        if !matches!(self.peek(), Token::RParen) {
+            loop {
+                let (arg, h) = self.parse_expr_with_depth()?;
+                max_child = max_child.max(h);
+                args.push(arg);
+                if matches!(self.peek(), Token::Comma) {
+                    self.next();
+                } else {
+                    break;
+                }
+            }
+        }
+        self.expect_tok(Token::RParen)?;
+        let (min, max) = match func {
+            ScalarFunc::TimeBucket => (2, 3),
+            ScalarFunc::Now => (0, 1),
+        };
+        if args.len() < min || args.len() > max {
+            return Err(Error::Sql(format!(
+                "{}() takes {} to {} arguments, got {}",
+                func.name(),
+                min,
+                max,
+                args.len()
+            )));
+        }
+        let h = if args.is_empty() {
+            0
+        } else {
+            self.check_expr_depth(max_child + 1)?
+        };
+        Ok((Expr::Function { func, args }, h))
+    }
+
+    fn parse_aggregate_call(&mut self, name: &str) -> Result<(Expr, usize)> {
+        self.next(); // (
+        let (agg, arg_h) = if name == "COUNT" && matches!(self.peek(), Token::Star) {
+            self.next();
+            (AggFunc::CountStar, 0)
+        } else {
+            let distinct = name == "COUNT" && self.eat_kw("DISTINCT");
+            let (arg, h) = self.parse_expr_with_depth()?;
+            let arg = Box::new(arg);
+            let agg = match name {
+                "COUNT" => AggFunc::Count(arg, distinct),
+                "SUM" => AggFunc::Sum(arg),
+                "AVG" => AggFunc::Avg(arg),
+                "MIN" => AggFunc::Min(arg),
+                "MAX" => AggFunc::Max(arg),
+                _ => unreachable!(),
+            };
+            (agg, h)
+        };
+        self.expect_tok(Token::RParen)?;
+        if self.eat_kw("OVER") {
+            let (over, over_h) = self.parse_window_over()?;
+            let wf = match agg {
+                AggFunc::CountStar => WindowFunc::CountStar,
+                AggFunc::Sum(e) => WindowFunc::Sum(e),
+                AggFunc::Avg(e) => WindowFunc::Avg(e),
+                _ => {
+                    return Err(Error::Sql(
+                        "Unsupported window function with OVER(...)".into(),
+                    ))
+                }
+            };
+            let h = self.check_expr_depth(arg_h.max(over_h) + 1)?;
+            return Ok((Expr::Window { func: wf, over }, h));
+        }
+        let h = if matches!(agg, AggFunc::CountStar) {
+            0
+        } else {
+            self.check_expr_depth(arg_h + 1)?
+        };
+        Ok((Expr::Aggregate(agg), h))
+    }
+
+    fn parse_primary(&mut self) -> Result<(Expr, usize)> {
         match self.next() {
             Token::UInt(v) => {
                 let iv = i64::try_from(v)
                     .map_err(|_| Error::Sql(format!("Integer literal out of range: {}", v)))?;
-                Ok(Expr::Literal(Value::Integer(iv)))
+                Ok((Expr::Literal(Value::Integer(iv)), 0))
             }
-            Token::Float(v) => Ok(Expr::Literal(Value::Real(v))),
-            Token::Str(s) => Ok(Expr::Literal(Value::Text(s))),
-            Token::Blob(b) => Ok(Expr::Literal(Value::Blob(b))),
-            Token::Question => Ok(Expr::Literal(self.bind_next_param()?)),
-            Token::DollarParam(idx) => Ok(Expr::Literal(self.bind_numbered_param(idx)?)),
+            Token::Float(v) => Ok((Expr::Literal(Value::Real(v)), 0)),
+            Token::Str(s) => Ok((Expr::Literal(Value::Text(s)), 0)),
+            Token::Blob(b) => Ok((Expr::Literal(Value::Blob(b)), 0)),
+            Token::Question => Ok((Expr::Literal(self.bind_next_param()?), 0)),
+            Token::DollarParam(idx) => Ok((Expr::Literal(self.bind_numbered_param(idx)?), 0)),
             Token::Minus => {
                 match self.peek().clone() {
                     Token::UInt(v) => {
                         self.next();
                         if v == (i64::MAX as u64) + 1 {
-                            return Ok(Expr::Literal(Value::Integer(i64::MIN)));
+                            return Ok((Expr::Literal(Value::Integer(i64::MIN)), 0));
                         }
                         let iv = i64::try_from(v).map_err(|_| {
                             Error::Sql(format!("Integer literal out of range: -{}", v))
                         })?;
-                        return Ok(Expr::Literal(Value::Integer(-iv)));
+                        return Ok((Expr::Literal(Value::Integer(-iv)), 0));
                     }
                     Token::Float(v) => {
                         self.next();
-                        return Ok(Expr::Literal(Value::Real(-v)));
+                        return Ok((Expr::Literal(Value::Real(-v)), 0));
                     }
                     _ => {}
                 }
-                let inner = self.nested(|p| p.parse_primary())?;
-                Ok(Expr::UnaryNeg(Box::new(inner)))
+                let (inner, h) = self.nested(|p| p.parse_primary())?;
+                let depth = self.check_expr_depth(h + 1)?;
+                Ok((Expr::UnaryNeg(Box::new(inner)), depth))
             }
             Token::LParen => {
-                let e = self.parse_expr()?;
+                let (e, h) = self.parse_expr_with_depth()?;
                 self.expect_tok(Token::RParen)?;
-                Ok(e)
+                Ok((e, h))
             }
             Token::QuotedIdent(s) => {
                 if matches!(self.peek(), Token::Dot) {
                     self.next();
                     let col = self.expect_ident()?;
-                    return Ok(Expr::Column {
-                        table: Some(s),
-                        name: col,
-                    });
+                    return Ok((
+                        Expr::Column {
+                            table: Some(s),
+                            name: col,
+                        },
+                        0,
+                    ));
                 }
-                Ok(Expr::Column {
-                    table: None,
-                    name: s,
-                })
+                Ok((
+                    Expr::Column {
+                        table: None,
+                        name: s,
+                    },
+                    0,
+                ))
             }
             Token::Ident(s) => {
                 if s.eq_ignore_ascii_case("NULL") {
-                    return Ok(Expr::Literal(Value::Null));
+                    return Ok((Expr::Literal(Value::Null), 0));
                 }
                 if s.eq_ignore_ascii_case("TRUE") {
-                    return Ok(Expr::Literal(Value::Integer(1)));
+                    return Ok((Expr::Literal(Value::Integer(1)), 0));
                 }
                 if s.eq_ignore_ascii_case("FALSE") {
-                    return Ok(Expr::Literal(Value::Integer(0)));
+                    return Ok((Expr::Literal(Value::Integer(0)), 0));
                 }
                 if s.eq_ignore_ascii_case("CASE") {
                     let mut whens = Vec::new();
+                    let mut max_child = 0usize;
                     while self.eat_kw("WHEN") {
-                        let cond = self.parse_expr()?;
+                        let (cond, ch) = self.parse_expr_with_depth()?;
+                        max_child = max_child.max(ch);
                         self.expect_kw("THEN")?;
-                        let val = self.parse_expr()?;
+                        let (val, vh) = self.parse_expr_with_depth()?;
+                        max_child = max_child.max(vh);
                         whens.push((cond, val));
                     }
                     let else_expr = if self.eat_kw("ELSE") {
-                        Some(Box::new(self.parse_expr()?))
+                        let (e, eh) = self.parse_expr_with_depth()?;
+                        max_child = max_child.max(eh);
+                        Some(Box::new(e))
                     } else {
                         None
                     };
                     self.expect_kw("END")?;
-                    return Ok(Expr::Case { whens, else_expr });
+                    let h = self.check_expr_depth(max_child + 1)?;
+                    return Ok((Expr::Case { whens, else_expr }, h));
                 }
                 // CAST, Window & Aggregate functions
                 if matches!(self.peek(), Token::LParen) {
                     let upper = s.to_ascii_uppercase();
                     if upper == "CAST" {
                         self.next(); // (
-                        let expr = self.parse_expr()?;
+                        let (expr, child_h) = self.parse_expr_with_depth()?;
                         self.expect_kw("AS")?;
                         let target_type = self.parse_column_type()?;
                         self.expect_tok(Token::RParen)?;
-                        return Ok(Expr::Cast {
-                            expr: Box::new(expr),
-                            target_type,
-                        });
+                        let h = self.check_expr_depth(child_h + 1)?;
+                        return Ok((
+                            Expr::Cast {
+                                expr: Box::new(expr),
+                                target_type,
+                            },
+                            h,
+                        ));
                     }
                     if matches!(upper.as_str(), "ROW_NUMBER" | "RANK") {
                         self.next();
                         self.expect_tok(Token::RParen)?;
                         self.expect_kw("OVER")?;
-                        let over = self.parse_window_over()?;
+                        let (over, over_h) = self.parse_window_over()?;
                         let func = if upper == "ROW_NUMBER" {
                             WindowFunc::RowNumber
                         } else {
                             WindowFunc::Rank
                         };
-                        return Ok(Expr::Window { func, over });
+                        let h = self.check_expr_depth(over_h + 1)?;
+                        return Ok((Expr::Window { func, over }, h));
                     }
                     if matches!(upper.as_str(), "FIRST" | "LAST") {
-                        self.next(); // (
-                        let value = self.parse_expr()?;
-                        self.expect_tok(Token::Comma)?;
-                        let ts = self.parse_expr()?;
-                        self.expect_tok(Token::RParen)?;
-                        let agg = if upper == "FIRST" {
-                            AggFunc::First(Box::new(value), Box::new(ts))
-                        } else {
-                            AggFunc::Last(Box::new(value), Box::new(ts))
-                        };
-                        return Ok(Expr::Aggregate(agg));
+                        return self.parse_first_last(&upper);
                     }
                     if let Some(func) = ScalarFunc::from_name(&upper) {
-                        self.next(); // (
-                        let mut args = Vec::new();
-                        if !matches!(self.peek(), Token::RParen) {
-                            loop {
-                                args.push(self.parse_expr()?);
-                                if matches!(self.peek(), Token::Comma) {
-                                    self.next();
-                                } else {
-                                    break;
-                                }
-                            }
-                        }
-                        self.expect_tok(Token::RParen)?;
-                        let (min, max) = match func {
-                            ScalarFunc::TimeBucket => (2, 3),
-                            ScalarFunc::Now => (0, 1),
-                        };
-                        if args.len() < min || args.len() > max {
-                            return Err(Error::Sql(format!(
-                                "{}() takes {} to {} arguments, got {}",
-                                func.name(),
-                                min,
-                                max,
-                                args.len()
-                            )));
-                        }
-                        return Ok(Expr::Function { func, args });
+                        return self.parse_scalar_call(func);
                     }
                     if matches!(upper.as_str(), "COUNT" | "SUM" | "AVG" | "MIN" | "MAX") {
-                        self.next(); // (
-                        let agg = match upper.as_str() {
-                            "COUNT" => {
-                                if matches!(self.peek(), Token::Star) {
-                                    self.next();
-                                    AggFunc::CountStar
-                                } else {
-                                    let distinct = self.eat_kw("DISTINCT");
-                                    let arg = self.parse_expr()?;
-                                    AggFunc::Count(Box::new(arg), distinct)
-                                }
-                            }
-                            "SUM" => AggFunc::Sum(Box::new(self.parse_expr()?)),
-                            "AVG" => AggFunc::Avg(Box::new(self.parse_expr()?)),
-                            "MIN" => AggFunc::Min(Box::new(self.parse_expr()?)),
-                            "MAX" => AggFunc::Max(Box::new(self.parse_expr()?)),
-                            _ => unreachable!(),
-                        };
-                        self.expect_tok(Token::RParen)?;
-                        if self.eat_kw("OVER") {
-                            let over = self.parse_window_over()?;
-                            let wf = match agg {
-                                AggFunc::CountStar => WindowFunc::CountStar,
-                                AggFunc::Sum(e) => WindowFunc::Sum(e),
-                                AggFunc::Avg(e) => WindowFunc::Avg(e),
-                                _ => {
-                                    return Err(Error::Sql(
-                                        "Unsupported window function with OVER(...)".into(),
-                                    ))
-                                }
-                            };
-                            return Ok(Expr::Window { func: wf, over });
-                        }
-                        return Ok(Expr::Aggregate(agg));
+                        return self.parse_aggregate_call(&upper);
                     }
                 }
                 if matches!(self.peek(), Token::Dot) {
                     self.next();
                     let col = self.expect_ident()?;
-                    return Ok(Expr::Column {
-                        table: Some(s),
-                        name: col,
-                    });
+                    return Ok((
+                        Expr::Column {
+                            table: Some(s),
+                            name: col,
+                        },
+                        0,
+                    ));
                 }
-                Ok(Expr::Column {
-                    table: None,
-                    name: s,
-                })
+                Ok((
+                    Expr::Column {
+                        table: None,
+                        name: s,
+                    },
+                    0,
+                ))
             }
             other => Err(Error::Sql(format!(
                 "Unexpected token in expression: {:?}",
@@ -4081,7 +4449,120 @@ enum VecSelectItem {
     Agg(usize),
 }
 
-/// Attempts to run a single-table GROUP BY query (0, 1, or N group columns) through the
+/// Compiles a GROUP BY or SELECT expression into a `VecGroupKey` for the vectorized engine.
+/// Returns `None` for unsupported, non-literal, NULL-width, or invalid expressions so the
+/// query falls back to the scalar hash aggregate path with identical error and NULL behavior.
+fn compile_vec_group_key(
+    expr: &Expr,
+    schema: &TableSchema,
+    base_alias: &str,
+) -> Option<VecGroupKey> {
+    match expr {
+        Expr::Column { table, name } => {
+            if !alias_matches(table, base_alias) {
+                return None;
+            }
+            let ci = schema.col_index(name)?;
+            Some(VecGroupKey::Column(ci))
+        }
+        Expr::Function {
+            func: ScalarFunc::TimeBucket,
+            args,
+        } => {
+            if args.len() < 2 || args.len() > 3 {
+                return None;
+            }
+            let (table, name) = match &args[1] {
+                Expr::Column { table, name } => (table, name),
+                _ => return None,
+            };
+            if !alias_matches(table, base_alias) {
+                return None;
+            }
+            let ci = schema.col_index(name)?;
+            if schema.columns[ci].col_type != ColumnType::Integer {
+                return None;
+            }
+            let unit_nanos = match args.get(2) {
+                Some(Expr::Literal(u)) => timestamp_unit_nanos(u).ok()?,
+                Some(_) => return None,
+                None => 1_000_000_000,
+            };
+            let width: i64 = match &args[0] {
+                Expr::Literal(Value::Integer(w)) => *w,
+                Expr::Literal(Value::Text(d)) => {
+                    let nanos = parse_duration_nanos(d).ok()?;
+                    if nanos % unit_nanos != 0 {
+                        return None;
+                    }
+                    i64::try_from(nanos / unit_nanos).ok()?
+                }
+                _ => return None,
+            };
+            if width <= 0 {
+                return None;
+            }
+            Some(VecGroupKey::TimeBucket { col: ci, width })
+        }
+        Expr::Binary { left, op, right } => {
+            let vec_op = match op {
+                BinOp::Add => VecIntOp::Add,
+                BinOp::Sub => VecIntOp::Sub,
+                BinOp::Mul => VecIntOp::Mul,
+                BinOp::Div => VecIntOp::Div,
+                _ => return None,
+            };
+            let (ci, rhs) = match (left.as_ref(), right.as_ref()) {
+                (Expr::Column { table, name }, Expr::Literal(Value::Integer(rhs)))
+                    if alias_matches(table, base_alias) =>
+                {
+                    let ci = schema.col_index(name)?;
+                    (ci, *rhs)
+                }
+                (Expr::Literal(Value::Integer(lhs)), Expr::Column { table, name })
+                    if matches!(vec_op, VecIntOp::Add | VecIntOp::Mul)
+                        && alias_matches(table, base_alias) =>
+                {
+                    let ci = schema.col_index(name)?;
+                    (ci, *lhs)
+                }
+                _ => return None,
+            };
+            if schema.columns[ci].col_type != ColumnType::Integer {
+                return None;
+            }
+            if matches!(vec_op, VecIntOp::Div) && rhs == 0 {
+                return None;
+            }
+            Some(VecGroupKey::IntArith {
+                col: ci,
+                op: vec_op,
+                rhs,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn find_explicit_select_alias(items: &[SelectItem], name: &str) -> Result<Option<usize>> {
+    let mut found: Option<usize> = None;
+    for (pos, item) in items.iter().enumerate() {
+        if let SelectItem::Expr {
+            alias: Some(a), ..
+        } = item
+        {
+            if a.eq_ignore_ascii_case(name) {
+                if found.is_some() {
+                    return Err(Error::Sql(format!("Ambiguous column alias '{}'", name)));
+                }
+                found = Some(pos);
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// Attempts to run a single-table GROUP BY query (0, 1, or N group keys) through the
 /// zero-transposition parallel vectorized batch engine.
 fn try_vectorized_group_by(
     db: &mut Database,
@@ -4093,20 +4574,20 @@ fn try_vectorized_group_by(
         return Ok(None);
     }
 
-    // Collect 0, 1, or N group-by column indices on `base_schema`.
-    let mut group_cols: Vec<usize> = Vec::with_capacity(sel.group_by.len());
+    // Collect 0, 1, or N group-by keys on `base_schema`, resolving SELECT aliases
+    // (real columns take precedence over aliases, matching SQLite and the hash path).
+    let eval_schema = EvalSchema::from_single(base_alias, base_schema);
+    let mut group_keys: Vec<VecGroupKey> = Vec::with_capacity(sel.group_by.len());
     for gexpr in &sel.group_by {
-        if let Expr::Column { table, name } = gexpr {
-            if !alias_matches(table, base_alias) {
-                return Ok(None);
-            }
-            let ci = match base_schema.col_index(name) {
-                Some(i) => i,
-                None => return Ok(None),
-            };
-            group_cols.push(ci);
-        } else {
-            return Ok(None);
+        let resolved = substitute_select_aliases(gexpr, &sel.items, &eval_schema, false)?;
+        if expr_contains_aggregate(&resolved) {
+            return Err(Error::Sql(
+                "Aggregate functions are not allowed in GROUP BY".into(),
+            ));
+        }
+        match compile_vec_group_key(&resolved, base_schema, base_alias) {
+            Some(gk) => group_keys.push(gk),
+            None => return Ok(None),
         }
     }
 
@@ -4119,14 +4600,14 @@ fn try_vectorized_group_by(
         },
     };
 
-    // Every SELECT item must be either one of the group_by columns or a supported direct aggregate
+    // Every SELECT item must be either one of the group_by keys or a supported direct aggregate
     let mut agg_kinds: Vec<VecAggKind> = Vec::new();
     let mut item_plan: Vec<VecSelectItem> = Vec::new();
     let mut out_cols = Vec::new();
     let mut needed = vec![false; base_schema.columns.len()];
 
-    for &gc in &group_cols {
-        needed[gc] = true;
+    for &gk in &group_keys {
+        needed[gk.col_idx()] = true;
     }
     if let Some(ref w) = sel.where_clause {
         collect_expr_columns(w, base_schema, &mut needed)?;
@@ -4139,20 +4620,6 @@ fn try_vectorized_group_by(
         };
         out_cols.push(alias.clone().unwrap_or_else(|| default_expr_label(expr)));
         match expr {
-            Expr::Column { table, name } => {
-                if !alias_matches(table, base_alias) {
-                    return Ok(None);
-                }
-                let ci = match base_schema.col_index(name) {
-                    Some(i) => i,
-                    None => return Ok(None),
-                };
-                let gpos = match group_cols.iter().position(|&g| g == ci) {
-                    Some(p) => p,
-                    None => return Ok(None),
-                };
-                item_plan.push(VecSelectItem::GroupCol(gpos));
-            }
             Expr::Aggregate(agg) => {
                 let kind = match agg {
                     AggFunc::CountStar => VecAggKind::CountStar,
@@ -4243,17 +4710,65 @@ fn try_vectorized_group_by(
                             return Ok(None);
                         }
                     }
+                    AggFunc::First(val_e, ts_e) | AggFunc::Last(val_e, ts_e) => {
+                        let (val_ci, ts_ci) = match (val_e.as_ref(), ts_e.as_ref()) {
+                            (
+                                Expr::Column {
+                                    table: vt,
+                                    name: vn,
+                                },
+                                Expr::Column {
+                                    table: tt,
+                                    name: tn,
+                                },
+                            ) if alias_matches(vt, base_alias) && alias_matches(tt, base_alias) => {
+                                let vci = match base_schema.col_index(vn) {
+                                    Some(i) => i,
+                                    None => return Ok(None),
+                                };
+                                let tci = match base_schema.col_index(tn) {
+                                    Some(i) => i,
+                                    None => return Ok(None),
+                                };
+                                (vci, tci)
+                            }
+                            _ => return Ok(None),
+                        };
+                        needed[val_ci] = true;
+                        needed[ts_ci] = true;
+                        if matches!(agg, AggFunc::First(..)) {
+                            VecAggKind::First {
+                                val_col: val_ci,
+                                ts_col: ts_ci,
+                            }
+                        } else {
+                            VecAggKind::Last {
+                                val_col: val_ci,
+                                ts_col: ts_ci,
+                            }
+                        }
+                    }
                     _ => return Ok(None),
                 };
                 let ai = agg_kinds.len();
                 agg_kinds.push(kind);
                 item_plan.push(VecSelectItem::Agg(ai));
             }
-            _ => return Ok(None),
+            _ => {
+                let gk = match compile_vec_group_key(expr, base_schema, base_alias) {
+                    Some(k) => k,
+                    None => return Ok(None),
+                };
+                let gpos = match group_keys.iter().position(|&g| g == gk) {
+                    Some(p) => p,
+                    None => return Ok(None),
+                };
+                item_plan.push(VecSelectItem::GroupCol(gpos));
+            }
         }
     }
 
-    // If HAVING is present, allow `COUNT(*) op lit`, `agg_alias op lit`, or `group_col op lit`
+    // If HAVING is present, allow `COUNT(*) op lit`, `agg_alias op lit`, or `group_key op lit`
     let having_check: Option<(VecSelectItem, BinOp, Value)> = if let Some(ref h) = sel.having {
         if let Expr::Binary { left, op, right } = h {
             if !matches!(
@@ -4270,14 +4785,33 @@ fn try_vectorized_group_by(
                         Some((VecSelectItem::Agg(ai), *op, lit.clone()))
                     }
                     Expr::Column { table: None, name } => {
-                        if let Some(pos) = out_cols.iter().position(|c| c.eq_ignore_ascii_case(name))
-                        {
+                        if let Some(pos) = find_explicit_select_alias(&sel.items, name)? {
                             Some((item_plan[pos], *op, lit.clone()))
+                        } else if let Some(gk) =
+                            compile_vec_group_key(left, base_schema, base_alias)
+                        {
+                            let gpos = match group_keys.iter().position(|&g| g == gk) {
+                                Some(p) => p,
+                                None => return Ok(None),
+                            };
+                            Some((VecSelectItem::GroupCol(gpos), *op, lit.clone()))
                         } else {
                             return Ok(None);
                         }
                     }
-                    _ => return Ok(None),
+                    other => {
+                        let resolved =
+                            substitute_select_aliases(other, &sel.items, &eval_schema, true)?;
+                        let gk = match compile_vec_group_key(&resolved, base_schema, base_alias) {
+                            Some(k) => k,
+                            None => return Ok(None),
+                        };
+                        let gpos = match group_keys.iter().position(|&g| g == gk) {
+                            Some(p) => p,
+                            None => return Ok(None),
+                        };
+                        Some((VecSelectItem::GroupCol(gpos), *op, lit.clone()))
+                    }
                 }
             } else {
                 return Ok(None);
@@ -4292,34 +4826,25 @@ fn try_vectorized_group_by(
     // Pre-validate ORDER BY references before scanning
     let mut order_plan: Vec<(VecSelectItem, bool)> = Vec::with_capacity(sel.order_by.len());
     for (oexpr, asc) in &sel.order_by {
-        match oexpr {
-            Expr::Column { table, name } => {
-                if let Some(pos) = out_cols
-                    .iter()
-                    .position(|c| table.is_none() && c.eq_ignore_ascii_case(name))
-                {
-                    order_plan.push((item_plan[pos], *asc));
-                } else if alias_matches(table, base_alias) {
-                    if let Some(ci) = base_schema.col_index(name) {
-                        if let Some(gpos) = group_cols.iter().position(|&g| g == ci) {
-                            order_plan.push((VecSelectItem::GroupCol(gpos), *asc));
-                        } else {
-                            return Ok(None);
-                        }
-                    } else {
-                        return Ok(None);
-                    }
-                } else {
-                    return Ok(None);
-                }
+        if let Expr::Column { table: None, name } = oexpr {
+            if let Some(pos) = find_explicit_select_alias(&sel.items, name)? {
+                order_plan.push((item_plan[pos], *asc));
+                continue;
             }
-            _ => return Ok(None),
         }
+        let resolved = substitute_select_aliases(oexpr, &sel.items, &eval_schema, true)?;
+        if let Some(gk) = compile_vec_group_key(&resolved, base_schema, base_alias) {
+            if let Some(gpos) = group_keys.iter().position(|&g| g == gk) {
+                order_plan.push((VecSelectItem::GroupCol(gpos), *asc));
+                continue;
+            }
+        }
+        return Ok(None);
     }
 
     let (groups, m) = db.vectorized_group_by(
         &base_schema.name,
-        &group_cols,
+        &group_keys,
         &agg_kinds,
         vec_filter.as_ref(),
         sel.where_clause.as_ref(),
@@ -4327,7 +4852,7 @@ fn try_vectorized_group_by(
     )?;
 
     // Detect if every item_plan source is unique so values can be moved without cloning.
-    let mut g_uses = vec![0usize; group_cols.len()];
+    let mut g_uses = vec![0usize; group_keys.len()];
     let mut a_uses = vec![0usize; agg_kinds.len()];
     for p in &item_plan {
         match *p {
@@ -4498,12 +5023,20 @@ fn try_vectorized_group_by(
     } else {
         String::new()
     };
-    let gb_note = if group_cols.is_empty() {
+    let gb_note = if group_keys.is_empty() {
         String::new()
     } else {
-        let names: Vec<&str> = group_cols
+        let names: Vec<String> = group_keys
             .iter()
-            .map(|&ci| base_schema.columns[ci].name.as_str())
+            .map(|gk| match *gk {
+                VecGroupKey::Column(ci) => base_schema.columns[ci].name.clone(),
+                VecGroupKey::TimeBucket { col, width } => {
+                    format!("TIME_BUCKET({}, {})", width, base_schema.columns[col].name)
+                }
+                VecGroupKey::IntArith { col, op, rhs } => {
+                    format!("{} {} {}", base_schema.columns[col].name, op.symbol(), rhs)
+                }
+            })
             .collect();
         format!(" GROUP BY ({})", names.join(", "))
     };
@@ -4918,13 +5451,28 @@ fn split_and_conjuncts<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
 }
 
 fn combine_and_exprs(mut exprs: Vec<Expr>) -> Option<Expr> {
-    let mut it = exprs.drain(..);
-    let first = it.next()?;
-    Some(it.fold(first, |acc, e| Expr::Binary {
-        left: Box::new(acc),
-        op: BinOp::And,
-        right: Box::new(e),
-    }))
+    if exprs.is_empty() {
+        return None;
+    }
+    // Pairwise reduction keeps tree depth logarithmic when many AND conjuncts
+    // are flattened and recombined.
+    while exprs.len() > 1 {
+        let mut next = Vec::with_capacity((exprs.len() + 1) / 2);
+        let mut it = exprs.into_iter();
+        while let Some(left) = it.next() {
+            if let Some(right) = it.next() {
+                next.push(Expr::Binary {
+                    left: Box::new(left),
+                    op: BinOp::And,
+                    right: Box::new(right),
+                });
+            } else {
+                next.push(left);
+            }
+        }
+        exprs = next;
+    }
+    exprs.pop()
 }
 
 struct RelMeta {
@@ -6319,12 +6867,20 @@ fn execute_select_with_ctes(
             SelectItem::Wildcard(_) => false,
         });
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum OutColKind {
+        Alias,
+        Column,
+        Synthetic,
+    }
     let mut out_cols = Vec::new();
+    let mut out_col_kinds = Vec::new();
     for item in &sel_eff.items {
         match item {
             SelectItem::Wildcard(None) => {
                 for &wi in &wildcard_indices {
                     out_cols.push(eval_schema.cols[wi].1.clone());
+                    out_col_kinds.push(OutColKind::Column);
                 }
             }
             SelectItem::Wildcard(Some(tbl)) => {
@@ -6332,6 +6888,7 @@ fn execute_select_with_ctes(
                 for (ta, cn) in &eval_schema.cols {
                     if ta.eq_ignore_ascii_case(tbl) {
                         out_cols.push(cn.clone());
+                        out_col_kinds.push(OutColKind::Column);
                         matched_any = true;
                     }
                 }
@@ -6344,6 +6901,13 @@ fn execute_select_with_ctes(
             }
             SelectItem::Expr { expr, alias } => {
                 out_cols.push(alias.clone().unwrap_or_else(|| default_expr_label(expr)));
+                out_col_kinds.push(if alias.is_some() {
+                    OutColKind::Alias
+                } else if matches!(expr, Expr::Column { .. }) {
+                    OutColKind::Column
+                } else {
+                    OutColKind::Synthetic
+                });
             }
         }
     }
@@ -6450,16 +7014,27 @@ fn execute_select_with_ctes(
             let mut skeys = Vec::with_capacity(sel_eff.order_by.len());
             for (raw_oexpr, sub_oexpr) in sel_eff.order_by.iter().zip(&order_resolved) {
                 if let Expr::Column { table: None, name } = &raw_oexpr.0 {
-                    let matches: Vec<usize> = out_cols
+                    if let Some(pos) = out_cols
                         .iter()
+                        .zip(&out_col_kinds)
+                        .position(|(c, &k)| k == OutColKind::Alias && c.eq_ignore_ascii_case(name))
+                    {
+                        skeys.push(proj[pos].clone());
+                        continue;
+                    }
+                    let col_matches: Vec<usize> = out_cols
+                        .iter()
+                        .zip(&out_col_kinds)
                         .enumerate()
-                        .filter(|(_, c)| c.eq_ignore_ascii_case(name))
+                        .filter(|(_, (c, &k))| {
+                            k == OutColKind::Column && c.eq_ignore_ascii_case(name)
+                        })
                         .map(|(i, _)| i)
                         .collect();
-                    if matches.len() == 1 {
-                        skeys.push(proj[matches[0]].clone());
+                    if col_matches.len() == 1 {
+                        skeys.push(proj[col_matches[0]].clone());
                         continue;
-                    } else if matches.len() > 1 {
+                    } else if col_matches.len() > 1 {
                         return Err(Error::Sql(format!(
                             "Ambiguous column '{}' in ORDER BY",
                             name

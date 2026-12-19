@@ -38,6 +38,12 @@ jobs:
       - name: Run unit, integration, fuzz & crash tests (debug)
         run: cargo test --all-targets
 
+      - name: Run Arrow IPC tests (arrow feature only)
+        run: cargo test --features arrow --test file_formats
+
+      - name: Run Parquet and Arrow IPC tests (optional features)
+        run: cargo test --features parquet --test file_formats
+
       - name: Run release test suite & throughput checks
         run: cargo test --release --all-targets
 
@@ -61,6 +67,33 @@ jobs:
       - name: Test TypeScript / Node.js bindings (${{ matrix.os }})
         shell: bash
         run: node --test bindings/typescript/test/squishdb.test.mjs
+
+  wasm:
+    name: WebAssembly build and demo smoke test
+    runs-on: ubuntu-latest
+    needs: test
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-wasip1, wasm32-unknown-unknown
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Check wasm32-unknown-unknown compiles
+        run: cargo check --lib --target wasm32-unknown-unknown
+
+      - name: Build squishdb.wasm (wasm32-wasip1)
+        run: sh demo/wasm/build.sh
+
+      - name: Run the wasm smoke test in Node
+        run: node demo/wasm/test.mjs
 
   sqlite-benchmark-smoke:
     name: SQLite Lossless Verification (Linux)

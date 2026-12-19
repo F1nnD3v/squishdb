@@ -6,11 +6,21 @@ All notable changes to SquishDB are listed here. The format follows Keep a Chang
 
 ### Added
 
+- `squishdb import` and `squishdb export` CLI commands for CSV, TSV, Parquet, and Arrow IPC files.
+- `import_csv`, `export_csv`, and `export_csv_file` in the library. CSV support uses `std` only. Import checks the whole file before it writes a row, and infers INTEGER, REAL, or TEXT for new tables.
+- Optional `arrow` and `parquet` Cargo features with `squishdb::arrow_io::{import_arrow, export_arrow, import_parquet, export_parquet}`. Parquet reads Snappy, LZ4, gzip, and Brotli pages in pure Rust. The `parquet-zstd` feature adds Zstd pages and needs a C compiler.
 - `TIME_BUCKET(width, ts [, unit])` rounds an `INTEGER` Unix timestamp down to the start of its bucket. `width` is an integer or a duration string such as `'5m'` or `'1 hour'`, and `unit` is `'s'`, `'ms'`, `'us'`, or `'ns'`.
 - `NOW([unit])` returns the current Unix time for retention deletes such as `DELETE FROM t WHERE ts < NOW('ms') - 30 * 86400000`.
 - `FIRST(value, ts)` and `LAST(value, ts)` aggregates for open and close prices in OHLC rollups.
 - `INSERT INTO t [(cols)] SELECT ...` to store downsampled rollups in a table.
 - `GROUP BY` resolves `SELECT` aliases when no real column has that name.
+- WebAssembly build for `wasm32-wasip1` and a browser demo in `demo/wasm/` that loads a CSV into a `.sqdb` file and compares its size with the CSV, the gzipped CSV, and SQLite.
+- `squishdb_wasm_alloc` and `squishdb_wasm_free` in the C ABI on wasm targets.
+- CI job that builds the wasm module, checks `wasm32-unknown-unknown`, and runs the Node smoke test.
+
+### Changed
+
+- File locks on targets without `flock` or `LockFileEx` use a path-keyed table inside the process, so the library compiles for wasm.
 
 ## [0.5.0-alpha.3] - 2026-12-17
 

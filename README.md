@@ -70,12 +70,35 @@ squishdb sensors.sqdb -c "
 # Migrate an existing SQLite 3 database directly to .sqdb (pure Rust, no libsqlite3)
 squishdb migrate legacy.sqlite migrated.sqdb --cluster readings:device_id,ts
 
+# Load a CSV file into a new or existing table, and write a table back out
+squishdb import ticks.sqdb ticks.csv --table ticks --cluster ts
+squishdb export ticks.sqdb ticks ticks-copy.csv
+
 # Open the interactive REPL
 squishdb sensors.sqdb
 
 # Print storage, compression ratio, index, and cache stats
 squishdb stats sensors.sqdb
 ```
+
+### Import and export files
+
+`squishdb import` and `squishdb export` read and write CSV, TSV, Parquet, and Arrow IPC. The file extension picks the format. Pass `--format csv|tsv|parquet|arrow` to override it.
+
+```bash
+squishdb import market.sqdb quotes.parquet --table quotes --cluster symbol,ts
+squishdb import market.sqdb fills.tsv --table fills --no-header
+squishdb export market.sqdb quotes quotes.arrow
+```
+
+The default build reads and writes CSV and TSV with `std` only. Parquet and Arrow IPC need an optional Cargo feature, so the default binary keeps its 13-crate dependency tree:
+
+```bash
+cargo install squishdb --features parquet       # Parquet and Arrow IPC, pure Rust
+cargo install squishdb --features parquet-zstd  # adds Zstd Parquet pages, needs a C compiler
+```
+
+Import into a new table infers INTEGER, REAL, or TEXT for each CSV column and keeps zero-padded codes such as `01234` as TEXT. Create the table first to fix the types yourself. An empty unquoted CSV field is NULL and `""` is an empty string. BLOB values use the `\x` hex form. Parquet and Arrow columns map by type, and timestamps and dates load as their raw stored integer. [src/arrow_io.rs](src/arrow_io.rs) lists the full type mapping. Nested Arrow types (lists, structs, maps) are not supported.
 
 ### Rust library
 
@@ -154,6 +177,7 @@ fn main() -> squishdb::types::Result<()> {
 - **C# / .NET** (`bindings/csharp/`). Zero-dependency P/Invoke library targeting `.NET 8+`. CI-verified on Linux (.NET 8). Windows and macOS are experimental.
 - **Go** (`bindings/go/`). `cgo` package linking directly against `include/squishdb.h`. CI-verified on Linux (Go 1.23). Windows and macOS are experimental.
 - **C & C++17** (`include/squishdb.h`, `include/squishdb.hpp`). C99 API and header-only RAII C++17 wrapper. CI-verified on Linux. Windows and macOS are experimental.
+- **WebAssembly** (`demo/wasm/`). The library builds for `wasm32-wasip1` and runs in the browser with an in-memory file system. The demo page loads a CSV and compares file sizes. Experimental.
 - **Other languages** (PHP, Ruby, Swift, Dart, Zig). Experimental. Call `libsquishdb` via FFI or connect to `squishdb rpc <file.sqdb>` over newline-delimited JSON-RPC stdio.
 
 See [docs/BINDINGS.md](docs/BINDINGS.md) for install commands, full CI status matrix, and examples in each language.
@@ -206,8 +230,8 @@ Measured against vacuumed SQLite C and Apache Parquet with Zstd level 9 on the s
 
 | Benchmark | SQLite C | Parquet (Zstd L9) | SquishDB v0.5 | Comparison |
 |---|---:|---:|---:|---:|
-| GROUP BY + SUM/AVG/COUNT (100k rows) | 22.97 ms, 9.21 MB | n/a | 2.48 ms, 1.16 MB | 9.27x faster, 7.97x smaller |
-| 200 random UUID lookups (40k rows, B-tree) | 16.45 ms, 4.64 MB | n/a | 14.75 ms, 2.41 MB | 1.12x faster, 1.93x smaller |
+| GROUP BY + SUM/AVG/COUNT (100k rows) | 24.86 ms, 9.21 MB | n/a | 2.57 ms, 1.16 MB | 9.68x faster, 7.97x smaller |
+| 200 random UUID lookups (40k rows, B-tree) | 16.72 ms, 4.64 MB | n/a | 14.39 ms, 2.41 MB | 1.16x faster, 1.93x smaller |
 | UUID B-tree index disk overhead (40k rows) | +1,752 KB | n/a | +932 KB | 1.88x smaller B-tree index |
 | Multi-device IoT clustered (150k rows) | 7.82 MB | 1.50 MB | 0.49 MB | 16.02x smaller than SQLite, 3.08x smaller than Parquet |
 | JSON telemetry logs (80k rows) | 14.81 MB | 1.47 MB | 1.04 MB | 14.28x smaller than SQLite |
@@ -217,10 +241,10 @@ Measured against vacuumed SQLite C and Apache Parquet with Zstd level 9 on the s
 
 Measured in release mode:
 
-- Single-row auto-commit with `sync_wal = true` (fsync per row) measured 1,185 rows/sec.
-- Single-row auto-commit with `sync_wal = false` (buffered WAL) measured 117,288 rows/sec.
-- Batched WAL transaction at 1,000 rows per `COMMIT` with `sync_wal = true` measured 369,435 rows/sec.
-- Direct bulk PAX-v4 load plus parallel Brotli checkpoint over 50,000 rows measured 1,788,627 rows/sec.
+- Single-row auto-commit with `sync_wal = true` (fsync per row) measured 866 rows/sec.
+- Single-row auto-commit with `sync_wal = false` (buffered WAL) measured 121,734 rows/sec.
+- Batched WAL transaction at 1,000 rows per `COMMIT` with `sync_wal = true` measured 371,552 rows/sec.
+- Direct bulk PAX-v4 load plus parallel Brotli checkpoint over 50,000 rows measured 1,736,968 rows/sec.
 
 Single-row fsynced writes are bound by disk fsync latency, so wrap bulk writes in `BEGIN` / `COMMIT` or call `insert_batch` or `bulk_insert`.
 

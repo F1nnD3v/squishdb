@@ -760,6 +760,22 @@ fn test_high_cardinality_text_groupby_dict_and_raw_matches_fallback() {
             );
             compare_row_sets(vec_rows, ref_rows, &format!("{} unfiltered", label));
 
+            // Match FIRST and LAST across text encodings, worker shards and buffered rows.
+            let timed = format!(
+                "SELECT {col}, FIRST(tag, dist), LAST(tag, dist)
+                 FROM flights WHERE tag BETWEEN 'T1' AND 'T8'
+                 GROUP BY {col} ORDER BY {col}"
+            );
+            let reference = timed.replace(
+                &format!("GROUP BY {col}"),
+                &format!("GROUP BY CAST({col} AS TEXT)"),
+            );
+            let plan = explain_text(&db.execute(&format!("EXPLAIN {timed}")).unwrap());
+            assert!(plan.contains("VECTORIZED COLUMNAR SCAN"), "{plan}");
+            let actual = db.execute(&timed).unwrap();
+            let expected = db.execute(&reference).unwrap();
+            compare_row_sets(rows_of(&actual), rows_of(&expected), label);
+
             // 2. Filtered vectorized GROUP BY
             let filt_vec_sql = format!(
                 "SELECT {c}, COUNT(*), SUM(dist), AVG(delay), MIN(delay), MAX(delay)

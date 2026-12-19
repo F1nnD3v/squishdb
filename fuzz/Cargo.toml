@@ -1,0 +1,68 @@
+[package]
+name = "squishdb-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+crc32fast = "1.5.2"
+
+[dependencies.squishdb]
+path = ".."
+
+[[bin]]
+name = "parse_sql"
+path = "fuzz_targets/parse_sql.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "execute_sql"
+path = "fuzz_targets/execute_sql.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "decode_column"
+path = "fuzz_targets/decode_column.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "decode_blocks"
+path = "fuzz_targets/decode_blocks.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "catalog"
+path = "fuzz_targets/catalog.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "open_file"
+path = "fuzz_targets/open_file.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sqlite_import"
+path = "fuzz_targets/sqlite_import.rs"
+test = false
+doc = false
+bench = false
+
+# Keep this crate out of the main package so `cargo test` never builds libFuzzer.
+[workspace]
+members = ["."]

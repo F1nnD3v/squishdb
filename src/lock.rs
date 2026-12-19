@@ -171,6 +171,99 @@ mod sys {
     }
 }
 
+/// In-process lock table for targets without OS file locks (WASI, `wasm32-unknown-unknown`).
+/// A WebAssembly instance is one process, so a path-keyed table keeps the same
+/// shared/exclusive rules between connections inside that instance.
+/// shortcut: does not coordinate separate wasm instances or tabs on the same file, add a host lock if that becomes possible.
+#[cfg_attr(any(unix, windows), allow(dead_code))]
+mod inproc {
+    use std::collections::HashMap;
+    use std::ffi::OsString;
+    use std::path::{Component, Path, PathBuf};
+    use std::sync::{Mutex, OnceLock};
+
+    /// Positive count = shared holders, -1 = one exclusive holder.
+    fn table() -> &'static Mutex<HashMap<PathBuf, i64>> {
+        static TABLE: OnceLock<Mutex<HashMap<PathBuf, i64>>> = OnceLock::new();
+        TABLE.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    /// Normalizes a lock path lexically so aliases like `demo.sqdb.lock`,
+    /// `./demo.sqdb.lock`, `a/../demo.sqdb.lock`, and `/demo.sqdb.lock` map
+    /// to the same table key.
+    fn normalize_path(path: &Path) -> PathBuf {
+        let mut parts: Vec<OsString> = Vec::new();
+        for comp in path.components() {
+            match comp {
+                Component::Prefix(p) => {
+                    parts.clear();
+                    parts.push(p.as_os_str().to_os_string());
+                }
+                Component::RootDir | Component::CurDir => {}
+                Component::ParentDir => {
+                    parts.pop();
+                }
+                Component::Normal(s) => parts.push(s.to_os_string()),
+            }
+        }
+        let mut out = PathBuf::new();
+        for part in parts {
+            out.push(part);
+        }
+        out
+    }
+
+    pub fn try_lock(path: &Path, exclusive: bool) -> std::io::Result<bool> {
+        let key = normalize_path(path);
+        let mut t = table().lock().unwrap_or_else(|e| e.into_inner());
+        let held = t.get(&key).copied().unwrap_or(0);
+        if exclusive {
+            if held != 0 {
+                return Ok(false);
+            }
+            t.insert(key, -1);
+        } else {
+            if held < 0 {
+                return Ok(false);
+            }
+            t.insert(key, held + 1);
+        }
+        Ok(true)
+    }
+
+    /// Wasm runs these callers on one thread, so waiting would never end.
+    /// A conflict returns `WouldBlock` instead of hanging the instance.
+    pub fn lock_blocking(path: &Path, exclusive: bool) -> std::io::Result<()> {
+        if try_lock(path, exclusive)? {
+            Ok(())
+        } else {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                format!("lock '{}' is held by another connection", path.display()),
+            ))
+        }
+    }
+
+    pub fn unlock(path: &Path) {
+        let key = normalize_path(path);
+        let mut t = table().lock().unwrap_or_else(|e| e.into_inner());
+        match t.get(&key).copied() {
+            Some(n) if n > 1 => {
+                t.insert(key, n - 1);
+            }
+            Some(_) => {
+                t.remove(&key);
+            }
+            None => {}
+        }
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+mod sys {
+    pub use super::inproc::{lock_blocking, try_lock, unlock};
+}
+
 impl OsFileLock {
     pub fn lock_path_for(db_path: &Path) -> PathBuf {
         let mut os = db_path.as_os_str().to_os_string();
@@ -213,7 +306,10 @@ impl OsFileLock {
     ) -> Result<Self> {
         let file = Self::open_lock_file(&lock_path, exclusive)?;
 
+        #[cfg(any(unix, windows))]
         let acquired = sys::try_lock(&file, exclusive)?;
+        #[cfg(not(any(unix, windows)))]
+        let acquired = sys::try_lock(&lock_path, exclusive)?;
         if !acquired {
             return Err(Error::Busy(format!(
                 "Database '{}' is locked by another {} connection",
@@ -231,7 +327,10 @@ impl OsFileLock {
     /// Acquires a blocking OS-level lock on an explicit lock file path (waits until available).
     pub fn acquire_blocking_path(lock_path: PathBuf, exclusive: bool) -> Result<Self> {
         let file = Self::open_lock_file(&lock_path, exclusive)?;
+        #[cfg(any(unix, windows))]
         sys::lock_blocking(&file, exclusive)?;
+        #[cfg(not(any(unix, windows)))]
+        sys::lock_blocking(&lock_path, exclusive)?;
         Ok(OsFileLock {
             _file: file,
             _path: lock_path,
@@ -246,7 +345,10 @@ impl OsFileLock {
 
 impl Drop for OsFileLock {
     fn drop(&mut self) {
+        #[cfg(any(unix, windows))]
         sys::unlock(&self._file);
+        #[cfg(not(any(unix, windows)))]
+        sys::unlock(&self._path);
     }
 }
 
@@ -314,5 +416,83 @@ pub fn atomic_replace_file(src: &Path, dst: &Path) -> std::io::Result<()> {
             let _ = dir.sync_all();
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::inproc;
+    use std::path::Path;
+
+    #[test]
+    fn inproc_lock_follows_shared_and_exclusive_rules() {
+        let p = Path::new("/inproc-test/a.sqdb.lock");
+        assert!(inproc::try_lock(p, false).unwrap());
+        assert!(inproc::try_lock(p, false).unwrap());
+        assert!(
+            !inproc::try_lock(p, true).unwrap(),
+            "writer must wait for readers"
+        );
+        inproc::unlock(p);
+        assert!(
+            !inproc::try_lock(p, true).unwrap(),
+            "one reader still holds it"
+        );
+        inproc::unlock(p);
+        assert!(inproc::try_lock(p, true).unwrap());
+        assert!(
+            !inproc::try_lock(p, false).unwrap(),
+            "reader must wait for writer"
+        );
+        assert!(!inproc::try_lock(p, true).unwrap());
+        let err = inproc::lock_blocking(p, false).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+        inproc::unlock(p);
+        assert!(inproc::try_lock(p, false).unwrap());
+        inproc::unlock(p);
+        inproc::unlock(p); // extra unlock is a no-op
+        assert!(inproc::try_lock(p, true).unwrap());
+        inproc::unlock(p);
+    }
+
+    #[test]
+    fn inproc_lock_keys_by_path() {
+        let a = Path::new("/inproc-test/b1.lock");
+        let b = Path::new("/inproc-test/b2.lock");
+        assert!(inproc::try_lock(a, true).unwrap());
+        assert!(inproc::try_lock(b, true).unwrap());
+        inproc::unlock(a);
+        inproc::unlock(b);
+    }
+
+    #[test]
+    fn inproc_lock_normalizes_aliased_paths() {
+        let aliases = [
+            Path::new("demo.sqdb.lock"),
+            Path::new("./demo.sqdb.lock"),
+            Path::new("a/../demo.sqdb.lock"),
+            Path::new("/demo.sqdb.lock"),
+            Path::new("/./demo.sqdb.lock"),
+        ];
+        assert!(inproc::try_lock(aliases[0], true).unwrap());
+        for alias in &aliases[1..] {
+            assert!(
+                !inproc::try_lock(alias, true).unwrap(),
+                "alias '{}' must collide with exclusive lock",
+                alias.display()
+            );
+            assert!(
+                !inproc::try_lock(alias, false).unwrap(),
+                "alias '{}' must block shared lock while exclusive is held",
+                alias.display()
+            );
+            let err = inproc::lock_blocking(alias, true).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+        }
+        inproc::unlock(aliases[3]);
+        assert!(inproc::try_lock(aliases[4], true).unwrap());
+        inproc::unlock(aliases[0]);
+        assert!(inproc::try_lock(aliases[2], false).unwrap());
+        inproc::unlock(aliases[1]);
     }
 }

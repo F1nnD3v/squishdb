@@ -1,4 +1,7 @@
+#[cfg(feature = "arrow")]
+pub mod arrow_io;
 pub mod cache;
+pub mod csv_io;
 pub mod encoding;
 pub mod ffi;
 pub mod index;
@@ -14,6 +17,7 @@ pub mod types;
 pub mod vector;
 pub mod wal;
 
+pub use csv_io::{export_csv, export_csv_file, import_csv, CsvOptions, ImportReport};
 pub use mvcc::{MvccConnection, SharedDatabase};
 pub use sqlite_import::{migrate_sqlite, MigrateOptions, MigrationReport};
 
@@ -42,7 +46,9 @@ use crate::storage::{
 use crate::types::{
     CheckConstraint, ColumnDef, Error, FkAction, ForeignKeyDef, Result, Row, TableSchema, Value,
 };
-use crate::vector::{ColumnBatch, ColumnVector, VecAggKind, VecFilter, VectorGroupTable};
+use crate::vector::{
+    ColumnBatch, ColumnVector, VecAggKind, VecFilter, VecGroupKey, VectorGroupTable,
+};
 use crate::wal::{WalFile, WalOp};
 
 #[derive(Debug, Clone)]
@@ -3834,7 +3840,7 @@ impl Database {
     pub fn vectorized_group_by(
         &mut self,
         table: &str,
-        group_cols: &[usize],
+        group_keys: &[VecGroupKey],
         agg_kinds: &[VecAggKind],
         vec_filter: Option<&VecFilter>,
         where_expr: Option<&Expr>,
@@ -3880,7 +3886,7 @@ impl Database {
         }
 
         metrics.pages_scanned = candidate_indices.len();
-        let mut group_table = VectorGroupTable::new(group_cols.to_vec(), agg_kinds.to_vec());
+        let mut group_table = VectorGroupTable::new(group_keys.to_vec(), agg_kinds.to_vec());
 
         // Parallel vectorized scan + partial aggregation across worker pool!
         let num_workers = self.pool.worker_count();
@@ -3900,7 +3906,7 @@ impl Database {
 
             let partials: Vec<Result<VectorGroupTable>> =
                 self.pool.execute_shards(eff_workers, |shard_id, total_shards| {
-                    let mut local = VectorGroupTable::new(group_cols.to_vec(), agg_kinds.to_vec());
+                    let mut local = VectorGroupTable::new(group_keys.to_vec(), agg_kinds.to_vec());
                     let chunk = (cand_ref.len() + total_shards - 1) / total_shards;
                     let start = shard_id * chunk;
                     if start >= cand_ref.len() {
@@ -3917,7 +3923,7 @@ impl Database {
                             needed_cols,
                             false,
                         )?;
-                        local.ingest_batch(&batch, &page_meta.deleted_slots, vec_filter);
+                        local.ingest_batch(&batch, &page_meta.deleted_slots, vec_filter)?;
                     }
                     Ok(local)
                 });
@@ -3934,7 +3940,7 @@ impl Database {
                 let batch = self
                     .storage
                     .read_pax_batch(&schema, page_meta, needed_cols, false)?;
-                group_table.ingest_batch(&batch, &page_meta.deleted_slots, vec_filter);
+                group_table.ingest_batch(&batch, &page_meta.deleted_slots, vec_filter)?;
             }
         }
 
@@ -3954,7 +3960,7 @@ impl Database {
                     rowids: hot.iter().map(|r| r.rowid).collect(),
                     columns: cols,
                 };
-                group_table.ingest_batch(&hot_batch, &[], vec_filter);
+                group_table.ingest_batch(&hot_batch, &[], vec_filter)?;
             }
         }
 
