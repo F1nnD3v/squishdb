@@ -47,6 +47,7 @@ Set `SQUISHDB_LIB_PATH` (for FFI bindings) or `SQUISHDB_BIN` (for RPC bindings) 
 | **Go** | `bindings/go/` | In-process `cgo` against `include/squishdb.h` | None (stdlib + cgo) | CI-verified on Go 1.23 (Linux). Windows and macOS are experimental |
 | **C** | `include/squishdb.h` | Direct C99 header + shared/static lib | None | CI-verified (Linux). Windows and macOS are experimental |
 | **C++17** | `include/squishdb.hpp` | Header-only RAII wrapper over `squishdb.h` | None | CI-verified (Linux). Windows and macOS are experimental |
+| **WebAssembly** (browser, Node) | `demo/wasm/` | C ABI compiled to `wasm32-wasip1` with an in-memory WASI file system in JavaScript | None | Build and Node smoke test in CI (Linux). Browsers are experimental |
 | **PHP / Ruby / Swift / Dart / Zig / etc.** | `include/squishdb.h` or `squishdb rpc` | C FFI or newline-delimited JSON-RPC over stdio | None | Experimental (protocol tested via Rust RPC tests) |
 
 ---
@@ -209,6 +210,23 @@ See runnable examples in:
 - `bindings/cpp/example.cpp`
 
 ---
+
+## WebAssembly (browser)
+
+`demo/wasm/build.sh` builds `squishdb.wasm` for `wasm32-wasip1`. `demo/wasm/squishdb.js` loads it with a WASI host whose files live in memory, so the database file is a byte array you can download or upload again.
+
+```js
+import { loadSquishDB } from "./squishdb.js";
+
+const engine = await loadSquishDB(new URL("./squishdb.wasm", import.meta.url));
+const db = engine.open("/app.sqdb", { profile: "balanced" });
+db.exec("CREATE TABLE t (id INTEGER, name TEXT)");
+db.bulkInsert("t", ["INTEGER", "TEXT"], [[1n, "a"], [2n, "b"]]);
+db.checkpoint();
+const bytes = engine.fs.readFile("app.sqdb"); // Uint8Array of the .sqdb file
+```
+
+The wasm build only adds `squishdb_wasm_alloc` and `squishdb_wasm_free` to the C ABI. File locks on targets without `flock` or `LockFileEx` use a table inside the process, so they do not coordinate two tabs. See [demo/wasm/README.md](../demo/wasm/README.md) for the demo and its limits.
 
 ## Persistent JSON-RPC Protocol (`squishdb rpc`)
 

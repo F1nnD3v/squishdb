@@ -228,6 +228,14 @@ char* squishdb_stats_json(const SquishDb* db);
 /** Returns a newly allocated JSON array of table names. Free with squishdb_string_free(). */
 char* squishdb_table_names_json(const SquishDb* db);
 
+#if defined(__wasm__)
+/** WebAssembly builds only. Allocates len bytes in linear memory for a JavaScript host. Returns NULL for len 0. */
+uint8_t* squishdb_wasm_alloc(size_t len);
+
+/** WebAssembly builds only. Frees a buffer from squishdb_wasm_alloc. len must match the allocation. */
+void squishdb_wasm_free(uint8_t* p, size_t len);
+#endif
+
 #ifdef __cplusplus
 }
 #endif

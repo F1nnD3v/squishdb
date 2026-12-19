@@ -11,6 +11,13 @@ All notable changes to SquishDB are listed here. The format follows Keep a Chang
 - `FIRST(value, ts)` and `LAST(value, ts)` aggregates for open and close prices in OHLC rollups.
 - `INSERT INTO t [(cols)] SELECT ...` to store downsampled rollups in a table.
 - `GROUP BY` resolves `SELECT` aliases when no real column has that name.
+- WebAssembly build for `wasm32-wasip1` and a browser demo in `demo/wasm/` that loads a CSV into a `.sqdb` file and compares its size with the CSV, the gzipped CSV, and SQLite.
+- `squishdb_wasm_alloc` and `squishdb_wasm_free` in the C ABI on wasm targets.
+- CI job that builds the wasm module, checks `wasm32-unknown-unknown`, and runs the Node smoke test.
+
+### Changed
+
+- File locks on targets without `flock` or `LockFileEx` use a path-keyed table inside the process, so the library compiles for wasm.
 
 ## [0.5.0-alpha.3] - 2026-12-17
 
