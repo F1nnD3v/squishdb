@@ -70,12 +70,35 @@ squishdb sensors.sqdb -c "
 # Migrate an existing SQLite 3 database directly to .sqdb (pure Rust, no libsqlite3)
 squishdb migrate legacy.sqlite migrated.sqdb --cluster readings:device_id,ts
 
+# Load a CSV file into a new or existing table, and write a table back out
+squishdb import ticks.sqdb ticks.csv --table ticks --cluster ts
+squishdb export ticks.sqdb ticks ticks-copy.csv
+
 # Open the interactive REPL
 squishdb sensors.sqdb
 
 # Print storage, compression ratio, index, and cache stats
 squishdb stats sensors.sqdb
 ```
+
+### Import and export files
+
+`squishdb import` and `squishdb export` read and write CSV, TSV, Parquet, and Arrow IPC. The file extension picks the format. Pass `--format csv|tsv|parquet|arrow` to override it.
+
+```bash
+squishdb import market.sqdb quotes.parquet --table quotes --cluster symbol,ts
+squishdb import market.sqdb fills.tsv --table fills --no-header
+squishdb export market.sqdb quotes quotes.arrow
+```
+
+The default build reads and writes CSV and TSV with `std` only. Parquet and Arrow IPC need an optional Cargo feature, so the default binary keeps its 13-crate dependency tree:
+
+```bash
+cargo install squishdb --features parquet       # Parquet and Arrow IPC, pure Rust
+cargo install squishdb --features parquet-zstd  # adds Zstd Parquet pages, needs a C compiler
+```
+
+Import into a new table infers INTEGER, REAL, or TEXT for each CSV column and keeps zero-padded codes such as `01234` as TEXT. Create the table first to fix the types yourself. An empty unquoted CSV field is NULL and `""` is an empty string. BLOB values use the `\x` hex form. Parquet and Arrow columns map by type, and timestamps and dates load as their raw stored integer. [src/arrow_io.rs](src/arrow_io.rs) lists the full type mapping. Nested Arrow types (lists, structs, maps) are not supported.
 
 ### Rust library
 

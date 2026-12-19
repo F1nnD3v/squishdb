@@ -1,4 +1,7 @@
+#[cfg(feature = "arrow")]
+pub mod arrow_io;
 pub mod cache;
+pub mod csv_io;
 pub mod encoding;
 pub mod ffi;
 pub mod index;
@@ -14,6 +17,7 @@ pub mod types;
 pub mod vector;
 pub mod wal;
 
+pub use csv_io::{export_csv, export_csv_file, import_csv, CsvOptions, ImportReport};
 pub use mvcc::{MvccConnection, SharedDatabase};
 pub use sqlite_import::{migrate_sqlite, MigrateOptions, MigrationReport};
 
