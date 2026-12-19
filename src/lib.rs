@@ -3927,7 +3927,11 @@ impl Database {
                     }
                     Ok(local)
                 });
-            for part_res in partials {
+            let mut partials_iter = partials.into_iter();
+            if let Some(first_res) = partials_iter.next() {
+                group_table = first_res?;
+            }
+            for part_res in partials_iter {
                 group_table.merge_from(part_res?);
             }
         } else {

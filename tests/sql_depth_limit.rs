@@ -442,7 +442,7 @@ fn hundred_thousand_term_chain_and_deep_expr_drop_do_not_overflow() {
 }
 
 #[test]
-fn time_series_functions_count_the_deepest_argument() {
+fn function_calls_count_the_deepest_argument() {
     on_small_stack(|| {
         // SELECT costs two levels, the expression one and the call one.
         let chain = "1+".repeat(MAX_EXPR_DEPTH - 4) + "1";
@@ -452,6 +452,7 @@ fn time_series_functions_count_the_deepest_argument() {
             format!("TIME_BUCKET({chain}, 1, 's')"),
             format!("TIME_BUCKET(1, {chain})"),
             format!("NOW({chain})"),
+            format!("CAST({chain} AS INTEGER)"),
         ] {
             parse_sql(&format!("SELECT {call} FROM t")).unwrap();
             let err = parse_sql(&format!("SELECT {call} + 1 FROM t")).unwrap_err();
@@ -473,6 +474,10 @@ fn deep_time_series_expressions_drop_on_a_small_stack() {
             };
             expr = Expr::Aggregate(AggFunc::First(Box::new(expr), Box::new(leaf())));
             expr = Expr::Aggregate(AggFunc::Last(Box::new(leaf()), Box::new(expr)));
+            expr = Expr::Cast {
+                expr: Box::new(expr),
+                target_type: squishdb::types::ColumnType::Integer,
+            };
         }
         drop(expr);
     });

@@ -107,6 +107,10 @@ pub enum Expr {
         whens: Vec<(Expr, Expr)>,
         else_expr: Option<Box<Expr>>,
     },
+    Cast {
+        expr: Box<Expr>,
+        target_type: ColumnType,
+    },
     Aggregate(AggFunc),
     Window {
         func: WindowFunc,
@@ -154,7 +158,10 @@ impl Expr {
         }
         match self {
             Expr::Literal(_) | Expr::Column { .. } => {}
-            Expr::UnaryNot(e) | Expr::UnaryNeg(e) | Expr::IsNull { expr: e, .. } => {
+            Expr::UnaryNot(e)
+            | Expr::UnaryNeg(e)
+            | Expr::Cast { expr: e, .. }
+            | Expr::IsNull { expr: e, .. } => {
                 push_box(stack, e);
             }
             Expr::Binary { left, right, .. } => {
@@ -1045,13 +1052,11 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn parse_column_def(
-        &mut self,
-        checks_out: &mut Vec<CheckConstraint>,
-        fks_out: &mut Vec<ForeignKeyDef>,
-    ) -> Result<ColumnDef> {
-        let col_name = self.expect_ident()?;
+    fn parse_column_type(&mut self) -> Result<ColumnType> {
         let type_word = self.expect_ident()?;
+        if type_word.eq_ignore_ascii_case("DOUBLE") {
+            let _ = self.eat_kw("PRECISION");
+        }
         if matches!(self.peek(), Token::LParen) {
             self.next();
             while !matches!(self.peek(), Token::RParen | Token::Eof) {
@@ -1059,17 +1064,24 @@ impl<'a> Parser<'a> {
             }
             self.expect_tok(Token::RParen)?;
         }
-        let col_type = match type_word.to_ascii_uppercase().as_str() {
+        match type_word.to_ascii_uppercase().as_str() {
             "INT" | "INTEGER" | "BIGINT" | "SMALLINT" | "TINYINT" | "BOOLEAN" | "BOOL" => {
-                ColumnType::Integer
+                Ok(ColumnType::Integer)
             }
-            "REAL" | "FLOAT" | "DOUBLE" | "NUMERIC" | "DECIMAL" => ColumnType::Real,
-            "TEXT" | "VARCHAR" | "CHAR" | "STRING" | "CLOB" => ColumnType::Text,
-            "BLOB" | "BYTES" | "BINARY" | "VARBINARY" => ColumnType::Blob,
-            other => {
-                return Err(Error::Sql(format!("Unsupported column type: {}", other)));
-            }
-        };
+            "REAL" | "FLOAT" | "DOUBLE" | "NUMERIC" | "DECIMAL" => Ok(ColumnType::Real),
+            "TEXT" | "VARCHAR" | "CHAR" | "STRING" | "CLOB" => Ok(ColumnType::Text),
+            "BLOB" | "BYTES" | "BINARY" | "VARBINARY" => Ok(ColumnType::Blob),
+            other => Err(Error::Sql(format!("Unsupported column type: {}", other))),
+        }
+    }
+
+    fn parse_column_def(
+        &mut self,
+        checks_out: &mut Vec<CheckConstraint>,
+        fks_out: &mut Vec<ForeignKeyDef>,
+    ) -> Result<ColumnDef> {
+        let col_name = self.expect_ident()?;
+        let col_type = self.parse_column_type()?;
         let mut primary_key = false;
         let mut not_null = false;
         let mut unique = false;
@@ -2311,9 +2323,24 @@ impl<'a> Parser<'a> {
                     let h = self.check_expr_depth(max_child + 1)?;
                     return Ok((Expr::Case { whens, else_expr }, h));
                 }
-                // Window & Aggregate functions
+                // CAST, Window & Aggregate functions
                 if matches!(self.peek(), Token::LParen) {
                     let upper = s.to_ascii_uppercase();
+                    if upper == "CAST" {
+                        self.next(); // (
+                        let (expr, child_h) = self.parse_expr_with_depth()?;
+                        self.expect_kw("AS")?;
+                        let target_type = self.parse_column_type()?;
+                        self.expect_tok(Token::RParen)?;
+                        let h = self.check_expr_depth(child_h + 1)?;
+                        return Ok((
+                            Expr::Cast {
+                                expr: Box::new(expr),
+                                target_type,
+                            },
+                            h,
+                        ));
+                    }
                     if matches!(upper.as_str(), "ROW_NUMBER" | "RANK") {
                         self.next();
                         self.expect_tok(Token::RParen)?;
@@ -2507,6 +2534,11 @@ pub fn format_expr(expr: &Expr) -> Result<String> {
             s.push_str(" END)");
             Ok(s)
         }
+        Expr::Cast { expr, target_type } => Ok(format!(
+            "CAST({} AS {})",
+            format_expr(expr)?,
+            target_type.as_str()
+        )),
         Expr::InSubquery { .. } => Err(Error::Sql(
             "Subqueries are not allowed in CHECK constraints".into(),
         )),
@@ -2545,7 +2577,10 @@ pub fn rename_column_in_expr(expr: &mut Expr, table_name: &str, old_name: &str, 
                 *name = new_name.to_string();
             }
         }
-        Expr::UnaryNot(e) | Expr::UnaryNeg(e) | Expr::IsNull { expr: e, .. } => {
+        Expr::UnaryNot(e)
+        | Expr::UnaryNeg(e)
+        | Expr::IsNull { expr: e, .. }
+        | Expr::Cast { expr: e, .. } => {
             rename_column_in_expr(e, table_name, old_name, new_name);
         }
         Expr::Binary { left, right, .. } => {
@@ -2853,7 +2888,9 @@ pub fn collect_expr_columns(expr: &Expr, schema: &TableSchema, mask: &mut [bool]
             }
             Ok(())
         }
-        Expr::UnaryNot(inner) | Expr::UnaryNeg(inner) => collect_expr_columns(inner, schema, mask),
+        Expr::UnaryNot(inner) | Expr::UnaryNeg(inner) | Expr::Cast { expr: inner, .. } => {
+            collect_expr_columns(inner, schema, mask)
+        }
         Expr::Binary { left, right, .. } => {
             collect_expr_columns(left, schema, mask)?;
             collect_expr_columns(right, schema, mask)
@@ -3215,6 +3252,13 @@ fn substitute_select_aliases(
             schema,
             prefer_alias,
         )?))),
+        Expr::Cast {
+            expr: e,
+            target_type,
+        } => Ok(Expr::Cast {
+            expr: Box::new(substitute_select_aliases(e, items, schema, prefer_alias)?),
+            target_type: *target_type,
+        }),
         Expr::IsNull { expr: e, negated } => Ok(Expr::IsNull {
             expr: Box::new(substitute_select_aliases(e, items, schema, prefer_alias)?),
             negated: *negated,
@@ -3341,9 +3385,10 @@ fn validate_where_columns(expr: &Expr, schema: &EvalSchema) -> Result<()> {
             schema.resolve(table.as_deref(), name)?;
             Ok(())
         }
-        Expr::UnaryNot(e) | Expr::UnaryNeg(e) | Expr::IsNull { expr: e, .. } => {
-            validate_where_columns(e, schema)
-        }
+        Expr::UnaryNot(e)
+        | Expr::UnaryNeg(e)
+        | Expr::IsNull { expr: e, .. }
+        | Expr::Cast { expr: e, .. } => validate_where_columns(e, schema),
         Expr::Binary { left, right, .. } => {
             validate_where_columns(left, schema)?;
             validate_where_columns(right, schema)
@@ -3579,6 +3624,10 @@ fn eval_expr_ctx(
             } else {
                 Ok(Value::Null)
             }
+        }
+        Expr::Cast { expr, target_type } => {
+            let v = eval_expr_ctx(expr, schema, row, rowid, group_rows)?;
+            Ok(cast_value(v, *target_type))
         }
         Expr::Binary { left, op, right } => match op {
             BinOp::And => {
@@ -3924,9 +3973,10 @@ fn expr_contains_aggregate(expr: &Expr) -> bool {
     match expr {
         Expr::Aggregate(_) => true,
         Expr::Literal(_) | Expr::Column { .. } | Expr::Window { .. } => false,
-        Expr::UnaryNot(e) | Expr::UnaryNeg(e) | Expr::IsNull { expr: e, .. } => {
-            expr_contains_aggregate(e)
-        }
+        Expr::UnaryNot(e)
+        | Expr::UnaryNeg(e)
+        | Expr::IsNull { expr: e, .. }
+        | Expr::Cast { expr: e, .. } => expr_contains_aggregate(e),
         Expr::Binary { left, right, .. } => {
             expr_contains_aggregate(left) || expr_contains_aggregate(right)
         }
@@ -3993,6 +4043,9 @@ fn default_expr_label(expr: &Expr) -> String {
             WindowFunc::Sum(e) => format!("SUM({}) OVER", default_expr_label(e)),
             WindowFunc::Avg(e) => format!("AVG({}) OVER", default_expr_label(e)),
         },
+        Expr::Cast { expr, target_type } => {
+            format!("CAST({} AS {})", default_expr_label(expr), target_type.as_str())
+        }
         _ => "expr".into(),
     }
 }
@@ -4042,6 +4095,172 @@ fn eval_arith(lv: Value, rv: Value, op: BinOp) -> Result<Value> {
                 _ => unreachable!(),
             }
         }
+    }
+}
+
+#[inline]
+fn is_sql_space(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
+}
+
+fn cast_bytes_to_i64(bytes: &[u8]) -> i64 {
+    let mut i = 0;
+    while i < bytes.len() && is_sql_space(bytes[i]) {
+        i += 1;
+    }
+    if i >= bytes.len() {
+        return 0;
+    }
+    let mut neg = false;
+    if bytes[i] == b'-' {
+        neg = true;
+        i += 1;
+    } else if bytes[i] == b'+' {
+        i += 1;
+    }
+    let digit_start = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == digit_start {
+        return 0;
+    }
+    let limit: u64 = if neg {
+        (i64::MAX as u64) + 1
+    } else {
+        i64::MAX as u64
+    };
+    let mut acc: u64 = 0;
+    for &b in &bytes[digit_start..i] {
+        let d = (b - b'0') as u64;
+        if acc > limit / 10 || (acc == limit / 10 && d > limit % 10) {
+            return if neg { i64::MIN } else { i64::MAX };
+        }
+        acc = acc * 10 + d;
+    }
+    if neg {
+        if acc == (i64::MAX as u64) + 1 {
+            i64::MIN
+        } else {
+            -(acc as i64)
+        }
+    } else {
+        acc as i64
+    }
+}
+
+fn cast_bytes_to_f64(bytes: &[u8]) -> f64 {
+    let mut i = 0;
+    while i < bytes.len() && is_sql_space(bytes[i]) {
+        i += 1;
+    }
+    if i >= bytes.len() {
+        return 0.0;
+    }
+    let start = i;
+    if bytes[i] == b'+' || bytes[i] == b'-' {
+        i += 1;
+    }
+    let mut has_digits = false;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        has_digits = true;
+        i += 1;
+    }
+    if i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            has_digits = true;
+            i += 1;
+        }
+    }
+    if !has_digits {
+        return 0.0;
+    }
+    let mut end = i;
+    if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
+        let mut j = i + 1;
+        if j < bytes.len() && (bytes[j] == b'+' || bytes[j] == b'-') {
+            j += 1;
+        }
+        let exp_start = j;
+        while j < bytes.len() && bytes[j].is_ascii_digit() {
+            j += 1;
+        }
+        if j > exp_start {
+            end = j;
+        }
+    }
+    let s = std::str::from_utf8(&bytes[start..end]).unwrap_or("");
+    s.parse::<f64>().unwrap_or(0.0)
+}
+
+fn format_real_for_cast(r: f64) -> String {
+    if r.is_nan() {
+        return "NaN".to_string();
+    }
+    if r.is_infinite() {
+        return if r.is_sign_positive() {
+            "Inf".to_string()
+        } else {
+            "-Inf".to_string()
+        };
+    }
+    let r = if r == 0.0 { 0.0 } else { r };
+    let s = r.to_string();
+    if !s.contains('.') && !s.contains('e') && !s.contains('E') {
+        format!("{}.0", s)
+    } else {
+        s
+    }
+}
+
+fn cast_value(v: Value, target_type: ColumnType) -> Value {
+    if v.is_null() {
+        return Value::Null;
+    }
+    match target_type {
+        ColumnType::Integer => match v {
+            Value::Null => Value::Null,
+            Value::Integer(n) => Value::Integer(n),
+            Value::Real(r) => {
+                let i = if r.is_nan() {
+                    0
+                } else if r >= (i64::MAX as f64) {
+                    i64::MAX
+                } else if r <= (i64::MIN as f64) {
+                    i64::MIN
+                } else {
+                    r.trunc() as i64
+                };
+                Value::Integer(i)
+            }
+            Value::Text(s) => Value::Integer(cast_bytes_to_i64(s.as_bytes())),
+            Value::Blob(b) => Value::Integer(cast_bytes_to_i64(&b)),
+        },
+        ColumnType::Real => match v {
+            Value::Null => Value::Null,
+            Value::Real(r) => Value::Real(r),
+            Value::Integer(n) => Value::Real(n as f64),
+            Value::Text(s) => Value::Real(cast_bytes_to_f64(s.as_bytes())),
+            Value::Blob(b) => Value::Real(cast_bytes_to_f64(&b)),
+        },
+        ColumnType::Text => match v {
+            Value::Null => Value::Null,
+            Value::Text(s) => Value::Text(s),
+            Value::Integer(n) => Value::Text(n.to_string()),
+            Value::Real(r) => Value::Text(format_real_for_cast(r)),
+            Value::Blob(b) => match String::from_utf8(b) {
+                Ok(s) => Value::Text(s),
+                Err(e) => Value::Text(String::from_utf8_lossy(e.as_bytes()).into_owned()),
+            },
+        },
+        ColumnType::Blob => match v {
+            Value::Null => Value::Null,
+            Value::Blob(b) => Value::Blob(b),
+            Value::Text(s) => Value::Blob(s.into_bytes()),
+            Value::Integer(n) => Value::Blob(n.to_string().into_bytes()),
+            Value::Real(r) => Value::Blob(format_real_for_cast(r).into_bytes()),
+        },
     }
 }
 
@@ -4632,70 +4851,172 @@ fn try_vectorized_group_by(
         &needed,
     )?;
 
-    let mut out_rows: Vec<(Vec<Value>, Vec<Value>)> = Vec::with_capacity(groups.len());
-    for (gkeys, agg_vals) in groups {
-        if let Some((target, op, ref lit)) = having_check {
-            let v = match target {
-                VecSelectItem::GroupCol(gp) => &gkeys[gp],
-                VecSelectItem::Agg(ai) => &agg_vals[ai],
-            };
-            if v.is_null() || lit.is_null() {
-                continue;
-            }
-            let ord = v.sql_cmp(lit);
-            let ok = match op {
-                BinOp::Eq => ord == Ordering::Equal,
-                BinOp::Ne => ord != Ordering::Equal,
-                BinOp::Lt => ord == Ordering::Less,
-                BinOp::Le => ord != Ordering::Greater,
-                BinOp::Gt => ord == Ordering::Greater,
-                BinOp::Ge => ord != Ordering::Less,
-                _ => false,
-            };
-            if !ok {
-                continue;
-            }
+    // Detect if every item_plan source is unique so values can be moved without cloning.
+    let mut g_uses = vec![0usize; group_keys.len()];
+    let mut a_uses = vec![0usize; agg_kinds.len()];
+    for p in &item_plan {
+        match *p {
+            VecSelectItem::GroupCol(gp) => g_uses[gp] += 1,
+            VecSelectItem::Agg(ai) => a_uses[ai] += 1,
         }
-        let mut proj = Vec::with_capacity(item_plan.len());
-        for p in &item_plan {
-            match *p {
-                VecSelectItem::GroupCol(gp) => proj.push(gkeys[gp].clone()),
-                VecSelectItem::Agg(ai) => proj.push(agg_vals[ai].clone()),
-            }
-        }
-        let mut skeys = Vec::with_capacity(order_plan.len());
-        for &(op_item, _) in &order_plan {
-            match op_item {
-                VecSelectItem::GroupCol(gp) => skeys.push(gkeys[gp].clone()),
-                VecSelectItem::Agg(ai) => skeys.push(agg_vals[ai].clone()),
-            }
-        }
-        out_rows.push((proj, skeys));
     }
+    let proj_order_indices: Option<Vec<(usize, bool)>> = if order_plan.is_empty() {
+        Some(Vec::new())
+    } else {
+        order_plan
+            .iter()
+            .map(|&(op_item, asc)| {
+                item_plan
+                    .iter()
+                    .position(|p| match (*p, op_item) {
+                        (VecSelectItem::GroupCol(a), VecSelectItem::GroupCol(b)) => a == b,
+                        (VecSelectItem::Agg(a), VecSelectItem::Agg(b)) => a == b,
+                        _ => false,
+                    })
+                    .map(|idx| (idx, asc))
+            })
+            .collect()
+    };
+    let can_move_proj = proj_order_indices.is_some()
+        && g_uses.iter().all(|&u| u <= 1)
+        && a_uses.iter().all(|&u| u <= 1);
 
-    if !order_plan.is_empty() {
-        out_rows.sort_by(|a, b| {
-            for (i, &(_, asc)) in order_plan.iter().enumerate() {
-                let o = a.1[i].sql_cmp(&b.1[i]);
-                if o != Ordering::Equal {
-                    return if asc { o } else { o.reverse() };
+    let final_rows: Vec<Vec<Value>> = if let Some(ref proj_ord) = proj_order_indices {
+        let mut out_rows: Vec<Vec<Value>> = Vec::with_capacity(groups.len());
+        for (mut gkeys, mut agg_vals) in groups {
+            if let Some((target, op, ref lit)) = having_check {
+                let v = match target {
+                    VecSelectItem::GroupCol(gp) => &gkeys[gp],
+                    VecSelectItem::Agg(ai) => &agg_vals[ai],
+                };
+                if v.is_null() || lit.is_null() {
+                    continue;
+                }
+                let ord = v.sql_cmp(lit);
+                let ok = match op {
+                    BinOp::Eq => ord == Ordering::Equal,
+                    BinOp::Ne => ord != Ordering::Equal,
+                    BinOp::Lt => ord == Ordering::Less,
+                    BinOp::Le => ord != Ordering::Greater,
+                    BinOp::Gt => ord == Ordering::Greater,
+                    BinOp::Ge => ord != Ordering::Less,
+                    _ => false,
+                };
+                if !ok {
+                    continue;
                 }
             }
-            Ordering::Equal
-        });
-    }
+            let mut proj = Vec::with_capacity(item_plan.len());
+            if can_move_proj {
+                for p in &item_plan {
+                    match *p {
+                        VecSelectItem::GroupCol(gp) => {
+                            proj.push(std::mem::replace(&mut gkeys[gp], Value::Null))
+                        }
+                        VecSelectItem::Agg(ai) => {
+                            proj.push(std::mem::replace(&mut agg_vals[ai], Value::Null))
+                        }
+                    }
+                }
+            } else {
+                for p in &item_plan {
+                    match *p {
+                        VecSelectItem::GroupCol(gp) => proj.push(gkeys[gp].clone()),
+                        VecSelectItem::Agg(ai) => proj.push(agg_vals[ai].clone()),
+                    }
+                }
+            }
+            out_rows.push(proj);
+        }
 
-    let start = sel.offset.unwrap_or(0).min(out_rows.len());
-    let end = match sel.limit {
-        Some(l) => start.saturating_add(l).min(out_rows.len()),
-        None => out_rows.len(),
+        if !proj_ord.is_empty() {
+            out_rows.sort_by(|a, b| {
+                for &(col_i, asc) in proj_ord {
+                    let o = a[col_i].sql_cmp(&b[col_i]);
+                    if o != Ordering::Equal {
+                        return if asc { o } else { o.reverse() };
+                    }
+                }
+                Ordering::Equal
+            });
+        }
+
+        let start = sel.offset.unwrap_or(0).min(out_rows.len());
+        let end = match sel.limit {
+            Some(l) => start.saturating_add(l).min(out_rows.len()),
+            None => out_rows.len(),
+        };
+        if start == 0 && end == out_rows.len() {
+            out_rows
+        } else {
+            out_rows.into_iter().skip(start).take(end - start).collect()
+        }
+    } else {
+        let mut out_rows: Vec<(Vec<Value>, Vec<Value>)> = Vec::with_capacity(groups.len());
+        for (gkeys, agg_vals) in groups {
+            if let Some((target, op, ref lit)) = having_check {
+                let v = match target {
+                    VecSelectItem::GroupCol(gp) => &gkeys[gp],
+                    VecSelectItem::Agg(ai) => &agg_vals[ai],
+                };
+                if v.is_null() || lit.is_null() {
+                    continue;
+                }
+                let ord = v.sql_cmp(lit);
+                let ok = match op {
+                    BinOp::Eq => ord == Ordering::Equal,
+                    BinOp::Ne => ord != Ordering::Equal,
+                    BinOp::Lt => ord == Ordering::Less,
+                    BinOp::Le => ord != Ordering::Greater,
+                    BinOp::Gt => ord == Ordering::Greater,
+                    BinOp::Ge => ord != Ordering::Less,
+                    _ => false,
+                };
+                if !ok {
+                    continue;
+                }
+            }
+            let mut proj = Vec::with_capacity(item_plan.len());
+            for p in &item_plan {
+                match *p {
+                    VecSelectItem::GroupCol(gp) => proj.push(gkeys[gp].clone()),
+                    VecSelectItem::Agg(ai) => proj.push(agg_vals[ai].clone()),
+                }
+            }
+            let mut skeys = Vec::with_capacity(order_plan.len());
+            for &(op_item, _) in &order_plan {
+                match op_item {
+                    VecSelectItem::GroupCol(gp) => skeys.push(gkeys[gp].clone()),
+                    VecSelectItem::Agg(ai) => skeys.push(agg_vals[ai].clone()),
+                }
+            }
+            out_rows.push((proj, skeys));
+        }
+
+        if !order_plan.is_empty() {
+            out_rows.sort_by(|a, b| {
+                for (i, &(_, asc)) in order_plan.iter().enumerate() {
+                    let o = a.1[i].sql_cmp(&b.1[i]);
+                    if o != Ordering::Equal {
+                        return if asc { o } else { o.reverse() };
+                    }
+                }
+                Ordering::Equal
+            });
+        }
+
+        let start = sel.offset.unwrap_or(0).min(out_rows.len());
+        let end = match sel.limit {
+            Some(l) => start.saturating_add(l).min(out_rows.len()),
+            None => out_rows.len(),
+        };
+        out_rows
+            .into_iter()
+            .skip(start)
+            .take(end - start)
+            .map(|(p, _)| p)
+            .collect()
     };
-    let final_rows: Vec<Vec<Value>> = out_rows
-        .into_iter()
-        .skip(start)
-        .take(end - start)
-        .map(|(p, _)| p)
-        .collect();
 
     let parallel_note = if m.parallel_workers > 1 {
         format!(" | PARALLEL (workers={})", m.parallel_workers)
@@ -4775,6 +5096,10 @@ fn resolve_subqueries_in_expr(
         Expr::UnaryNeg(e) => Ok(Expr::UnaryNeg(Box::new(resolve_subqueries_in_expr(
             db, e, ctes,
         )?))),
+        Expr::Cast { expr, target_type } => Ok(Expr::Cast {
+            expr: Box::new(resolve_subqueries_in_expr(db, expr, ctes)?),
+            target_type: *target_type,
+        }),
         Expr::IsNull { expr, negated } => Ok(Expr::IsNull {
             expr: Box::new(resolve_subqueries_in_expr(db, expr, ctes)?),
             negated: *negated,
@@ -5199,9 +5524,10 @@ fn expr_inner_rel_mask(expr: &Expr, all_rels: &[RelMeta], inner_count: usize) ->
                 *mask |= 1u64 << ri;
                 Some(())
             }
-            Expr::UnaryNot(e) | Expr::UnaryNeg(e) | Expr::IsNull { expr: e, .. } => {
-                walk(e, all_rels, inner_count, mask)
-            }
+            Expr::UnaryNot(e)
+            | Expr::UnaryNeg(e)
+            | Expr::IsNull { expr: e, .. }
+            | Expr::Cast { expr: e, .. } => walk(e, all_rels, inner_count, mask),
             Expr::Binary { left, right, .. } => {
                 walk(left, all_rels, inner_count, mask)?;
                 walk(right, all_rels, inner_count, mask)
@@ -6180,7 +6506,8 @@ fn execute_select_with_ctes(
                                 }
                                 Expr::UnaryNot(x)
                                 | Expr::UnaryNeg(x)
-                                | Expr::IsNull { expr: x, .. } => collect_col_refs(x, out),
+                                | Expr::IsNull { expr: x, .. }
+                                | Expr::Cast { expr: x, .. } => collect_col_refs(x, out),
                                 Expr::Binary { left, right, .. } => {
                                     collect_col_refs(left, out);
                                     collect_col_refs(right, out);
