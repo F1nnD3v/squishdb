@@ -142,6 +142,14 @@ pub fn bitpack_encode(values: &[u64], bit_width: u8, out: &mut Vec<u8>) {
     bitpack_encode_iter(values.iter().copied(), bit_width, out);
 }
 
+/// Reads fewer than eight little-endian bytes. Kept out of line so the loop in `bitpack_decode`
+/// stays tight.
+#[cold]
+#[inline(never)]
+fn load_tail(bytes: &[u8]) -> u64 {
+    bytes.iter().rev().fold(0, |w, &b| (w << 8) | b as u64)
+}
+
 pub fn bitpack_decode(buf: &[u8], pos: &mut usize, count: usize, bit_width: u8) -> Result<Vec<u64>> {
     if bit_width > 64 {
         return Err(Error::Corruption(format!(
@@ -166,29 +174,28 @@ pub fn bitpack_decode(buf: &[u8], pos: &mut usize, count: usize, bit_width: u8) 
         }
         return Ok(out);
     }
-    let bw = bit_width as u32;
+    let bw = bit_width as usize;
     let total_bits = count
-        .checked_mul(bit_width as usize)
+        .checked_mul(bw)
         .ok_or_else(|| Error::Corruption("Bitpack bit count overflow".into()))?;
-    let total_bytes = total_bits.div_ceil(8);
-    let raw = read_slice(buf, pos, total_bytes)?;
+    let raw = read_slice(buf, pos, total_bits.div_ceil(8))?;
 
+    let mask = (1u64 << bw) - 1;
     let mut out = Vec::with_capacity(count);
-    let mut acc: u128 = 0;
-    let mut acc_bits: u32 = 0;
-    let mut byte_idx = 0usize;
-    let mask: u128 = (1u128 << bw) - 1;
-
-    for _ in 0..count {
-        while acc_bits < bw && byte_idx < raw.len() {
-            acc |= (raw[byte_idx] as u128) << acc_bits;
-            acc_bits += 8;
-            byte_idx += 1;
+    out.extend((0..count).map(|i| {
+        let bit = i * bw;
+        let (at, shift) = (bit >> 3, bit & 7);
+        let word = match raw.get(at..at + 8) {
+            Some(b) => u64::from_le_bytes(b.try_into().unwrap()),
+            None => load_tail(&raw[at..]),
+        };
+        let mut v = word >> shift;
+        if bw > 57 {
+            // The value can end in a ninth byte. Two shifts, because `<< 64` overflows.
+            v |= raw.get(at + 8).map_or(0, |&b| (b as u64) << 1 << (63 - shift));
         }
-        out.push((acc & mask) as u64);
-        acc >>= bw;
-        acc_bits -= bw;
-    }
+        v & mask
+    }));
     Ok(out)
 }
 
