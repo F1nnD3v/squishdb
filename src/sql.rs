@@ -2880,9 +2880,6 @@ pub fn collect_expr_columns(expr: &Expr, schema: &TableSchema, mask: &mut [bool]
     match expr {
         Expr::Literal(_) => Ok(()),
         Expr::Column { name, .. } => {
-            if name.eq_ignore_ascii_case("rowid") {
-                return Ok(());
-            }
             if let Some(idx) = schema.col_index(name) {
                 mask[idx] = true;
             }
@@ -3013,15 +3010,15 @@ pub fn page_might_match(
             if lit.is_null() {
                 return (false, true);
             }
-            let zm_ok = if col_name.eq_ignore_ascii_case("rowid") {
-                cmp_bounds(cmp_op, lit, &Value::Integer(min_rowid), &Value::Integer(max_rowid))
-            } else if let Some(idx) = schema.col_index(col_name) {
+            let zm_ok = if let Some(idx) = schema.col_index(col_name) {
                 match zone_maps.get(idx).and_then(|zm| {
                     zm.min_val.as_ref().zip(zm.max_val.as_ref())
                 }) {
                     Some((lo, hi)) => cmp_bounds(cmp_op, lit, lo, hi),
                     None => true,
                 }
+            } else if col_name.eq_ignore_ascii_case("rowid") {
+                cmp_bounds(cmp_op, lit, &Value::Integer(min_rowid), &Value::Integer(max_rowid))
             } else {
                 true
             };
@@ -3051,12 +3048,12 @@ pub fn page_might_match(
                 if lv.is_null() || hv.is_null() {
                     return (false, true);
                 }
-                let bounds = if name.eq_ignore_ascii_case("rowid") {
-                    Some((Value::Integer(min_rowid), Value::Integer(max_rowid)))
-                } else if let Some(idx) = schema.col_index(name) {
+                let bounds = if let Some(idx) = schema.col_index(name) {
                     zone_maps
                         .get(idx)
                         .and_then(|zm| zm.min_val.clone().zip(zm.max_val.clone()))
+                } else if name.eq_ignore_ascii_case("rowid") {
+                    Some((Value::Integer(min_rowid), Value::Integer(max_rowid)))
                 } else {
                     None
                 };
@@ -5965,12 +5962,12 @@ fn execute_select_with_ctes(
                                     simple_proj = false;
                                     break;
                                 }
-                                if table.is_none() && name.eq_ignore_ascii_case("rowid") {
-                                    proj_cols.push(None);
-                                    out_cols.push(alias.clone().unwrap_or_else(|| "rowid".into()));
-                                } else if let Some(ci) = base_schema.col_index(name) {
+                                if let Some(ci) = base_schema.col_index(name) {
                                     proj_cols.push(Some(ci));
                                     out_cols.push(alias.clone().unwrap_or_else(|| name.clone()));
+                                } else if table.is_none() && name.eq_ignore_ascii_case("rowid") {
+                                    proj_cols.push(None);
+                                    out_cols.push(alias.clone().unwrap_or_else(|| "rowid".into()));
                                 } else {
                                     simple_proj = false;
                                     break;
