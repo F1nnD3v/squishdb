@@ -3375,7 +3375,7 @@ fn substitute_select_aliases(
     }
 }
 
-fn validate_where_columns(expr: &Expr, schema: &EvalSchema) -> Result<()> {
+pub(crate) fn validate_where_columns(expr: &Expr, schema: &EvalSchema) -> Result<()> {
     match expr {
         Expr::Literal(_) => Ok(()),
         Expr::Column { table, name } => {

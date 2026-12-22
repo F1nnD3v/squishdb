@@ -1,3 +1,4 @@
+pub mod advise;
 pub mod analyze;
 #[cfg(feature = "arrow")]
 pub mod arrow_io;
@@ -31,8 +32,8 @@ pub mod wal;
 
 pub use check::{check_database, CheckCounts, CheckFinding, CheckOutcome, CheckReport};
 pub use analyze::{
-    analyze_database, AnalyzeProblem, AnalyzeReport, CodecUse, ColumnCost, IndexCost, LogicalBytes,
-    TableCost,
+    analyze_database, analyze_database_with_advice, AnalyzeProblem, AnalyzeReport, CodecUse,
+    ColumnCost, IndexCost, LogicalBytes, TableCost,
 };
 pub use csv_io::{export_csv, export_csv_file, import_csv, CsvOptions, ImportReport};
 pub use mvcc::{MvccConnection, SharedDatabase};

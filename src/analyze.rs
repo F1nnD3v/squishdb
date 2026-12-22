@@ -8,6 +8,7 @@ use std::fmt::{self, Write as _};
 use std::num::NonZeroUsize;
 use std::path::Path;
 
+use crate::advise::{AdviseOptions, ClusterPlan};
 use crate::encoding::{column_codec, decode_column_vector, int_codec_name};
 use crate::index::{IndexEntry, IndexKind};
 use crate::pax::{decompress_bytes, ColumnChunkMeta, PaxHeader};
@@ -131,6 +132,8 @@ pub struct TableCost {
     /// Pages whose chunks were decoded, or `None` without a sample.
     pub sampled_pages: Option<u64>,
     pub indexes: Vec<IndexCost>,
+    /// `CLUSTER BY` advice, only from `analyze_database_with_advice`.
+    pub cluster_plan: Option<ClusterPlan>,
 }
 
 /// One statement about a named object, such as `table 'a' page 3`. It never contains row values.
@@ -180,7 +183,28 @@ pub fn analyze_database<P: AsRef<Path>>(
     table: Option<&str>,
     sample_pages: Option<NonZeroUsize>,
 ) -> Result<AnalyzeReport> {
-    let (mut db, wal_end) = open_snapshot(path.as_ref())?;
+    analyze(path.as_ref(), table, sample_pages, None)
+}
+
+/// Like `analyze_database`, and also fills in `TableCost::cluster_plan` from the same snapshot.
+///
+/// A table whose sampled pages cannot be read has an entry in `problems` and no plan.
+pub fn analyze_database_with_advice<P: AsRef<Path>>(
+    path: P,
+    table: Option<&str>,
+    sample_pages: Option<NonZeroUsize>,
+    advice: &AdviseOptions,
+) -> Result<AnalyzeReport> {
+    analyze(path.as_ref(), table, sample_pages, Some(advice))
+}
+
+fn analyze(
+    path: &Path,
+    table: Option<&str>,
+    sample_pages: Option<NonZeroUsize>,
+    advice: Option<&AdviseOptions>,
+) -> Result<AnalyzeReport> {
+    let (mut db, wal_end) = open_snapshot(path)?;
     let selected = match table {
         Some(name) => match db.find_table_idx(name) {
             Some(i) => i..i + 1,
@@ -223,6 +247,17 @@ pub fn analyze_database<P: AsRef<Path>>(
             .map(|ix| index_cost(ix))
             .collect();
         r.tables.push(cost);
+    }
+    if let Some(advice) = advice {
+        for t in &mut r.tables {
+            match db.advise_cluster(&t.name, advice) {
+                Ok(plan) => t.cluster_plan = Some(plan),
+                Err(e @ (Error::Corruption(_) | Error::Io(_))) => {
+                    problem(&mut r.problems, format!("table '{}' advice", t.name), e.to_string())
+                }
+                Err(e) => return Err(e),
+            }
+        }
     }
     Ok(r)
 }
@@ -534,6 +569,7 @@ fn analyze_table(
         unattributed_bytes,
         sampled_pages: sampling.then_some(decoded),
         indexes: Vec::new(),
+        cluster_plan: None,
     }
 }
 
@@ -698,7 +734,9 @@ impl TableCost {
                 ix.buffered_entries
             );
         });
-        s.push_str("]}");
+        s.push_str("],\"cluster_plan\":");
+        s.push_str(&self.cluster_plan.as_ref().map_or("null".into(), ClusterPlan::to_json));
+        s.push('}');
     }
 }
 
@@ -861,6 +899,9 @@ impl fmt::Display for TableCost {
                 ix.entries,
                 ix.buffered_entries
             )?;
+        }
+        if let Some(plan) = &self.cluster_plan {
+            write!(f, "\n\n{}", plan)?;
         }
         Ok(())
     }
