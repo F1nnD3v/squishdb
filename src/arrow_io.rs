@@ -29,6 +29,7 @@ use arrow_schema::{ArrowError, DataType, Field as ArrowField, Schema, SchemaRef}
 
 use crate::csv_io::ImportReport;
 use crate::export_file::export_to_file;
+use crate::memory::LOAD_BATCH_BYTES;
 use crate::types::{ColumnDef, ColumnType, Error, Result, TableSchema, Value};
 use crate::Database;
 
@@ -340,6 +341,11 @@ fn load_batch(db: &mut Database, table: &str, plan: &LoadPlan, batch: &RecordBat
     Ok(db.bulk_insert(table, rows)? as u64)
 }
 
+/// Rows that take about `max_bytes` if `rows` rows take `bytes`. At least 1.
+fn rows_within(max_bytes: usize, bytes: usize, rows: usize) -> usize {
+    (max_bytes / (bytes / rows.max(1)).max(1)).max(1)
+}
+
 fn load_batches<I>(
     db: &mut Database,
     table: &str,
@@ -353,8 +359,14 @@ where
     db.import_atomically(|db| {
         let plan = plan_load(db, table, &schema, cluster_by)?;
         let mut rows = 0u64;
+        let max_bytes = db.memory().share(LOAD_BATCH_BYTES);
         for b in batches {
-            rows += load_batch(db, table, &plan, &b.map_err(arrow_err)?)?;
+            let batch = b.map_err(arrow_err)?;
+            let step = rows_within(max_bytes, batch.get_array_memory_size(), batch.num_rows());
+            for start in (0..batch.num_rows()).step_by(step) {
+                let part = batch.slice(start, step.min(batch.num_rows() - start));
+                rows += load_batch(db, table, &plan, &part)?;
+            }
         }
         Ok(ImportReport {
             rows,
@@ -406,9 +418,14 @@ pub fn import_parquet<P: AsRef<Path>>(
     use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
     crate::csv_io::validate_table_name(table)?;
     let file = File::open(path.as_ref())?;
-    let reader = ParquetRecordBatchReaderBuilder::try_new(file)
-        .map_err(parquet_err)?
-        .with_batch_size(8192)
+    let builder = ParquetRecordBatchReaderBuilder::try_new(file).map_err(parquet_err)?;
+    let max_bytes = db.memory().share(LOAD_BATCH_BYTES);
+    let groups = builder.metadata().row_groups().iter();
+    let batch_rows = groups
+        .map(|g| rows_within(max_bytes, g.total_byte_size() as usize, g.num_rows() as usize))
+        .fold(8192, usize::min);
+    let reader = builder
+        .with_batch_size(batch_rows)
         .build()
         .map_err(parquet_err)?;
     let schema = reader.schema();
@@ -521,10 +538,11 @@ fn export_batches(
         write(&RecordBatch::try_new(arrow_schema.clone(), arrays).map_err(arrow_err)?)
     };
     let (mut total, mut rows, mut bytes) = (0u64, 0usize, 0usize);
+    let batch_bytes = db.memory().share(EXPORT_BATCH_BYTES);
     db.scan_batches(table, |page| {
         for row in page {
             let row_bytes: usize = row.values.iter().map(value_bytes).sum();
-            if rows == EXPORT_BATCH_ROWS || (rows > 0 && bytes + row_bytes > EXPORT_BATCH_BYTES) {
+            if rows == EXPORT_BATCH_ROWS || (rows > 0 && bytes + row_bytes > batch_bytes) {
                 flush(&mut builders)?;
                 (rows, bytes) = (0, 0);
             }
@@ -595,7 +613,7 @@ pub fn export_parquet<W: Write + Send>(db: &mut Database, table: &str, out: W) -
     let (schema, arrow_schema) = export_schema(db, table)?;
     let props = WriterProperties::builder()
         .set_compression(Compression::SNAPPY)
-        .set_max_row_group_bytes(Some(PARQUET_ROW_GROUP_BYTES))
+        .set_max_row_group_bytes(Some(db.memory().share(PARQUET_ROW_GROUP_BYTES).max(1)))
         .build();
     let mut writer =
         ArrowWriter::try_new(out, arrow_schema.clone(), Some(props)).map_err(parquet_err)?;

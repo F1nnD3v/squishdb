@@ -3,6 +3,7 @@
 //! A page whose bounds all satisfy the comparison is deleted after reading only its rowids. A page
 //! whose bounds all fail is not read. Other pages decode the compared column and the rowids.
 
+use crate::memory::DELETED_ROW_BYTES;
 use crate::sql::{cmp_matches, column_cutoff};
 use crate::storage::PageMeta;
 use crate::types::{Result, Row, Value};
@@ -36,6 +37,7 @@ impl Database {
         // Read everything first, so a corrupt page fails the statement before any row changes.
         let mut rowids: Vec<i64> = Vec::new();
         let mut page_deletes: Vec<PageDeletes> = Vec::new();
+        let mut held = self.memory.hold();
         for (p_idx, page) in self.catalog.tables[table_idx].pages.iter().enumerate() {
             if page.live_rows() == 0 {
                 continue;
@@ -45,6 +47,7 @@ impl Database {
                 continue;
             }
             if page_match == Some(true) {
+                held.add("DELETE", || page.row_count as usize * DELETED_ROW_BYTES)?;
                 let ids = self.storage.read_pax_column(&schema, page, None)?;
                 if let ColumnVector::Int64 { data, .. } = ids {
                     rowids.extend(live_slots(page).map(|slot| data[slot as usize]));
@@ -60,6 +63,7 @@ impl Database {
                     .filter(|&slot| matches(&values.get_value(slot as usize)))
                     .collect();
                 if !slots.is_empty() {
+                    held.add("DELETE", || slots.len() * DELETED_ROW_BYTES)?;
                     rowids.extend(slots.iter().map(|&slot| batch.rowids[slot as usize]));
                     page_deletes.push((p_idx, Some(slots)));
                 }
@@ -67,7 +71,9 @@ impl Database {
         }
         let key = schema.name.to_ascii_lowercase();
         if let Some(hot) = self.hot_buffers.get(&key) {
+            let paged = rowids.len();
             rowids.extend(hot.iter().filter(|r| matches(&r.values[col])).map(|r| r.rowid));
+            held.add("DELETE", || (rowids.len() - paged) * DELETED_ROW_BYTES)?;
         }
         if rowids.is_empty() {
             return Ok(Some(0));
@@ -113,6 +119,7 @@ impl Database {
             *hot = rows.into();
             return Err(e);
         }
+        self.keep_for_transaction(held);
         Ok(Some(count))
     }
 }

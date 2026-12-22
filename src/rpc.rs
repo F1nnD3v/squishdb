@@ -536,6 +536,7 @@ fn error_code_str(err: &Error) -> &'static str {
         Error::Schema(_) => "Schema",
         Error::InvalidData(_) => "InvalidData",
         Error::Busy(_) => "Busy",
+        Error::MemoryLimit(_) => "MemoryLimit",
     }
 }
 

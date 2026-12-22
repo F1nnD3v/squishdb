@@ -228,9 +228,11 @@ Export writes to a temporary `.squishdb-export-N.tmp` file in the destination di
 
 In Rust, `export_csv_file`, `arrow_io::export_arrow_file`, and `arrow_io::export_parquet_file` follow these rules. `export_csv`, `export_arrow`, and `export_parquet` accept any writer, and the caller must discard partial output after an error.
 
-Exports read the table page by page, so memory use does not grow with the row count. These buffers set the limit:
+Imports outside a transaction pass rows on in batches of about 16 MiB, and write pages once about 64 MiB of rows wait. This also holds for `import-bin` and the SQLite migration. An indexed table still collects its new index entries in memory until the checkpoint at the end.
 
-- Decoded pages. Workers read ahead up to one page each while the estimated decoded size stays within 32 MiB. A page above that is decoded alone, whatever its size. Pages hold 16,384 rows by default, so wide `BLOB` or `TEXT` columns need a smaller `DbOptions.page_rows`. The estimate counts a `TEXT` value repeated within a page once.
+Exports, `export-bin` included, read the table page by page, so memory use does not grow with the row count. These buffers set the limit:
+
+- Decoded pages. Workers read ahead up to one page each while the estimated decoded size stays within 32 MiB. A page above that is decoded alone. New pages end once their rows take 64 MiB in memory. Files from older versions can hold larger pages, which `VACUUM` splits. The estimate counts a `TEXT` value repeated within a page once.
 - Arrow and Parquet record batches of at most 65,536 rows and 16 MiB. A row above 16 MiB gets its own batch. A single value above 2 GiB fails with an error.
 - The Parquet row group. It stays in memory until it reaches 1,048,576 rows or about 64 MiB encoded.
 
@@ -320,6 +322,7 @@ let opts = DbOptions {
     cache_pages: 64,
     index_cache_blocks: 64,
     parallel_workers: 4,
+    memory_limit: Some(256 << 20), // None by default, see "Working memory"
 };
 let mut durable_db = Database::open_with_options("durable.sqdb", opts)?;
 
@@ -560,6 +563,7 @@ RELEASE [SAVEPOINT] sp1;
 COMMIT [TRANSACTION];   -- or ROLLBACK [TRANSACTION];
 
 SET max_parallel_workers = 4;      -- configure parallel scan / GROUP BY workers
+SET memory_limit = '256MB';        -- working memory per statement, 0 for no limit (the default)
 PRAGMA foreign_keys = ON;          -- toggle foreign key enforcement (ON by default)
 PRAGMA format_version;             -- inspect on-disk format version (5)
 
@@ -568,6 +572,41 @@ VACUUM;                            -- reclaim deleted slots and re-cluster all t
 VACUUM readings SORT BY device, ts; -- update CLUSTER BY and vacuum in one step
 BACKUP TO 'snapshot.sqdb';         -- atomic online backup
 ```
+
+### Working memory
+
+By default a statement uses as much memory as it needs. `SET memory_limit = '256MB'`, `Database::set_memory_limit` or `DbOptions.memory_limit` set a limit in bytes. Units are B, KB, MB and GB in powers of 1024. A statement that needs more ends with `Error::MemoryLimit`, code 9 in the C API. It returns no partial result, and a failed write changes nothing. Inside a transaction the earlier statements stay, so you can still commit or roll back.
+
+The limit counts estimated bytes of live data, not the process. Resident memory is higher because of the items under "Outside the limit" and the free memory that the allocator keeps. To keep a process below 512 MiB, start with 256 MB and measure with your own data. Each connection of a `SharedDatabase` has its own limit.
+
+| Operation | With a limit | Without a limit |
+|---|---|---|
+| `scan_batches`, exports | Reads ahead less. Error if one page is above the limit | About 32 MiB of pages |
+| Imports, `bulk_insert` | Writes shorter pages. Error if the index entries do not fit | 64 MiB of rows, plus index entries |
+| `VACUUM` | Smaller sort buffers and more sort files. Error if one page is above the limit | [64 MiB per sort](#vacuum-memory-and-disk-space) |
+| `GROUP BY` on one table | Error if the groups do not fit | Grows with the groups |
+| Joins, `ORDER BY`, `DISTINCT`, `COUNT(DISTINCT)`, windows, CTEs, subqueries | Error if their rows do not fit | Grows with the rows |
+| `UPDATE`, `DELETE` | Error if the changed rows do not fit | Grows with the changed rows |
+| Transactions, savepoints | Error in the statement that passes the limit | Grows with the written rows |
+| `CREATE INDEX` | Error if the entries do not fit | Grows with the rows |
+
+Queries do not spill to disk. `LIMIT` cuts the result after the scan, so it does not reduce the memory of the scan. A range in `WHERE` does if the table is sorted by that column, such as a `CLUSTER BY` column or a timestamp in insert order, because SquishDB then skips the pages outside the range.
+
+Outside the limit:
+
+- Rows after the call returns them. `query` and `execute` build the complete result, which counts until they return, and then your program owns it. Rows you pass to `insert_batch` or `bulk_insert` are yours too.
+- The page cache, the column cache and the index block cache. With a limit, each gets at most a sixteenth of it, or one entry.
+- The table catalog, with the metadata of every page and index. It grows with the file.
+- The WAL replay when a database opens, and rows that another connection committed. A lower limit never hides committed rows.
+- The compressor. With the `max` profile each worker takes 32 MiB or more, because Brotli allocates a table of that size for a column chunk of 64 KiB or less. Every checkpoint does this once, for the catalog, in the `balanced` profile as well. Set fewer workers if you use `max` on a small machine.
+
+To read more rows than fit in memory, use one of these instead of `SELECT *`:
+
+- In Rust, `Database::scan_batches(table, |rows| ...)` calls your closure with one decoded page of rows at a time.
+- From the command line, `squishdb export` writes the table to a file and `squishdb export-bin` writes it to standard output.
+- From SQL and the bindings, read one key range per query, such as `WHERE ts >= ? AND ts < ?` on a column the table is sorted by. Each result is still complete in memory, so choose ranges that fit.
+
+[MEMORY.md](MEMORY.md) has measured process sizes per operation.
 
 ## Compression tips
 
@@ -584,9 +623,9 @@ SquishDB picks the smallest lossless codec per column per 16,384-row page, so de
 
 ## VACUUM memory and disk space
 
-`VACUUM` reads each table a few pages at a time and writes the new file as it goes. The row sort holds up to 64 MiB of decoded rows, and all index sorts together hold another 64 MiB. Beyond that, `VACUUM` writes sorted runs to disk and merges them. A table without `CLUSTER BY` skips the row sort if its pages do not overlap in rowid. Updates of older rows and `INTEGER PRIMARY KEY` values inserted out of order cause such overlaps.
+`VACUUM` reads each table a few pages at a time and writes the new file as it goes. The row sort holds up to 64 MiB of decoded rows, and all index sorts together hold another 64 MiB. With a [`memory_limit`](#working-memory), each of the two gets at most an eighth of it. Beyond that, `VACUUM` writes sorted runs to disk and merges them. A table without `CLUSTER BY` skips the row sort if its pages do not overlap in rowid. Updates of older rows and `INTEGER PRIMARY KEY` values inserted out of order cause such overlaps.
 
-Two things can push memory above these limits. `VACUUM` decodes and compresses whole pages, so a page of large text or BLOB values must fit in memory. The page and index directory in the catalog also stays in memory, as it does for any open database.
+Two things can push memory above these limits. `VACUUM` decodes whole pages, so an existing page of large text or BLOB values must fit in memory. New pages end once their rows take 64 MiB in memory. The page and index directory in the catalog also stays in memory, as it does for any open database.
 
 `VACUUM` needs free disk space next to the database for these files:
 
@@ -715,9 +754,13 @@ python3 benchmarks/test_bench_verification.py
 
 `bench_v2.py` compares every query value with SQLite after the timed runs. It exits nonzero on a mismatch and names the query, key, column, and both values. It also writes Parquet and SquishDB files in original and clustered row order, and exits nonzero if a file holds different rows or a different order.
 
+`python3 benchmarks/memory_budget.py` measures the peak memory of large operations. [MEMORY.md](MEMORY.md) has the results and the report format.
+
 ## Troubleshooting
 
 **`Error::Busy` on open.** Another process, or another `Database` handle in the same process, holds the exclusive write lock on that `.sqdb` file. Close the writer or open extra handles with `Database::open_read_only`.
+
+**`Memory limit exceeded`.** The message names the step and its size. Raise `memory_limit`, read fewer rows or columns, or use a method from [Working memory](#working-memory) that streams.
 
 **File size did not drop after `DELETE`.** Deletes write slot tombstones instead of rewriting compressed pages. Run `VACUUM;` to rebuild pages and reclaim space.
 

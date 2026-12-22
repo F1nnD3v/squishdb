@@ -13,6 +13,7 @@ use squishdb::{
 };
 
 const MAX_STREAM_ITEM_BYTES: usize = 256 * 1024 * 1024; // 256 MiB safety cap
+const IMPORT_BATCH_BYTES: usize = 16 * 1024 * 1024; // text and blob bytes per bulk_insert
 const MAX_STREAM_IDENT_BYTES: usize = 65_536;
 const MAX_STREAM_COLS: usize = 65_536;
 
@@ -588,6 +589,7 @@ fn run_import_bin(
         let num_rows = read_u64_le(&mut reader)?;
         let chunk_size = squishdb::pax::DEFAULT_PAGE_ROWS * 4;
         let mut batch: Vec<Vec<Value>> = Vec::with_capacity(chunk_size);
+        let mut batch_bytes = 0;
 
         for _ in 0..num_rows {
             let mut row = Vec::with_capacity(num_cols);
@@ -605,6 +607,7 @@ fn run_import_bin(
                                 len
                             )));
                         }
+                        batch_bytes += len;
                         let mut buf = vec![0u8; len];
                         reader.read_exact(&mut buf)?;
                         let s = String::from_utf8(buf)
@@ -619,6 +622,7 @@ fn run_import_bin(
                                 len
                             )));
                         }
+                        batch_bytes += len;
                         let mut buf = vec![0u8; len];
                         reader.read_exact(&mut buf)?;
                         Value::Blob(buf)
@@ -628,7 +632,8 @@ fn run_import_bin(
                 row.push(val);
             }
             batch.push(row);
-            if batch.len() >= chunk_size {
+            if batch.len() >= chunk_size || batch_bytes >= IMPORT_BATCH_BYTES {
+                batch_bytes = 0;
                 db.bulk_insert(&table_name, std::mem::take(&mut batch))?;
             }
         }
@@ -644,42 +649,53 @@ fn run_import_bin(
 }
 
 fn run_export_bin(db_path: &Path, table_name: &str) -> Result<()> {
-    let mut db = Database::open_readonly(db_path)?;
-    let rows = db.scan_all(table_name)?;
+    let db = Database::open_readonly(db_path)?;
+    let rows = db.count_rows(table_name)?;
 
     let stdout = io::stdout();
     let mut w = BufWriter::with_capacity(1 << 20, stdout.lock());
-    w.write_all(&(rows.len() as u64).to_le_bytes())?;
-    for r in &rows {
-        for v in &r.values {
-            match v {
-                Value::Null => w.write_all(&[0u8])?,
-                Value::Integer(i) => {
-                    w.write_all(&[1u8])?;
-                    w.write_all(&(*i as u64).to_le_bytes())?;
-                }
-                Value::Real(f) => {
-                    w.write_all(&[2u8])?;
-                    w.write_all(&f.to_bits().to_le_bytes())?;
-                }
-                Value::Text(s) => {
-                    let len = u32::try_from(s.len()).map_err(|_| {
-                        Error::InvalidData("Exported text value exceeds 4 GiB binary limit".into())
-                    })?;
-                    w.write_all(&[3u8])?;
-                    w.write_all(&len.to_le_bytes())?;
-                    w.write_all(s.as_bytes())?;
-                }
-                Value::Blob(b) => {
-                    let len = u32::try_from(b.len()).map_err(|_| {
-                        Error::InvalidData("Exported blob value exceeds 4 GiB binary limit".into())
-                    })?;
-                    w.write_all(&[4u8])?;
-                    w.write_all(&len.to_le_bytes())?;
-                    w.write_all(b)?;
+    w.write_all(&rows.to_le_bytes())?;
+    let mut written = 0;
+    db.scan_batches(table_name, |batch| {
+        written += batch.len() as u64;
+        for r in batch {
+            for v in &r.values {
+                match v {
+                    Value::Null => w.write_all(&[0u8])?,
+                    Value::Integer(i) => {
+                        w.write_all(&[1u8])?;
+                        w.write_all(&(*i as u64).to_le_bytes())?;
+                    }
+                    Value::Real(f) => {
+                        w.write_all(&[2u8])?;
+                        w.write_all(&f.to_bits().to_le_bytes())?;
+                    }
+                    Value::Text(s) => {
+                        let len = u32::try_from(s.len()).map_err(|_| {
+                            Error::InvalidData("Exported text value exceeds 4 GiB binary limit".into())
+                        })?;
+                        w.write_all(&[3u8])?;
+                        w.write_all(&len.to_le_bytes())?;
+                        w.write_all(s.as_bytes())?;
+                    }
+                    Value::Blob(b) => {
+                        let len = u32::try_from(b.len()).map_err(|_| {
+                            Error::InvalidData("Exported blob value exceeds 4 GiB binary limit".into())
+                        })?;
+                        w.write_all(&[4u8])?;
+                        w.write_all(&len.to_le_bytes())?;
+                        w.write_all(b)?;
+                    }
                 }
             }
         }
+        Ok(())
+    })?;
+    if written != rows {
+        return Err(Error::Corruption(format!(
+            "Table '{}' has {} rows, but its catalog says {}",
+            table_name, written, rows
+        )));
     }
     w.flush()?;
     Ok(())

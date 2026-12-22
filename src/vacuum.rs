@@ -14,9 +14,11 @@ use std::mem::size_of;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use crate::index::{cmp_key_tuple, BTreeLeafEntry, IndexEntry, INDEX_BLOCK_ENTRIES};
+use crate::index::{btree_entry_bytes, cmp_key_tuple, BTreeLeafEntry, IndexEntry, INDEX_BLOCK_ENTRIES};
+use crate::memory::{page_chunks, row_bytes, MemoryBudget, PAGE_BYTES};
 use crate::parallel::ParallelPool;
 use crate::pax::{encode_pax_page, CompressionProfile};
+use crate::scan::decoded_bytes;
 use crate::shared::HotRows;
 use crate::storage::{read_pax_page_from_file, Catalog, PageMeta, StorageFile, TableEntry};
 use crate::types::{
@@ -25,8 +27,7 @@ use crate::types::{
 };
 
 /// Bytes of decoded rows that the row sort holds. All index sorts together get the same amount.
-/// shortcut: a page is decoded and encoded whole, so pages wider than this raise the peak.
-/// Split pages by bytes when tables with large BLOBs need a hard limit.
+/// A page is decoded whole, so an old page wider than this raises the peak.
 const BUDGET_BYTES: usize = 64 * 1024 * 1024;
 
 /// Block header in a sort file: payload length (u64) and CRC32 (u32).
@@ -59,6 +60,7 @@ pub(crate) struct Source<'a> {
     pub catalog: &'a Catalog,
     pub hot: &'a HashMap<String, HotRows>,
     pub pool: &'a ParallelPool,
+    pub memory: &'a MemoryBudget,
     pub page_rows: usize,
     pub profile: CompressionProfile,
 }
@@ -66,7 +68,7 @@ pub(crate) struct Source<'a> {
 /// Writes every live row and a fresh copy of every index to `out` and adds them to `catalog`.
 pub(crate) fn rebuild(src: &Source, out: &mut StorageFile, catalog: &mut Catalog) -> Result<()> {
     remove_stale_sort_files(src.path);
-    let budget = budget_bytes();
+    let budget = src.memory.share(budget_bytes());
     let files = SortFiles {
         db: src.path,
         next: Cell::new(0),
@@ -96,8 +98,11 @@ pub(crate) fn rebuild(src: &Source, out: &mut StorageFile, catalog: &mut Catalog
                 })
                 .collect(),
             budget,
+            page_bytes: src.memory.share(PAGE_BYTES),
             rows: Vec::new(),
             bytes: 0,
+            last_page: (0, 0),
+            full_pages: 0,
             pages: Vec::new(),
         };
 
@@ -170,6 +175,7 @@ fn for_each_page(
     mut f: impl FnMut(Vec<Row>) -> Result<()>,
 ) -> Result<()> {
     let mut largest = 0usize;
+    let mut held = src.memory.hold();
     let mut rest = pages;
     while !rest.is_empty() {
         // Decode one page first to learn its size, then as many at once as a quarter of the
@@ -178,8 +184,17 @@ fn for_each_page(
             0 => 1,
             n => (budget / 4 / n).clamp(1, src.pool.worker_count()),
         };
-        let (now, later) = rest.split_at(batch.min(rest.len()));
+        // Later pages can be larger than any so far.
+        let mut estimate = 0;
+        let fits = rest.iter().take(batch).take_while(|m| {
+            estimate += decoded_bytes(m, schema, None);
+            estimate <= budget / 4
+        });
+        let (now, later) = rest.split_at(fits.count().max(1));
         rest = later;
+        held.set(&format!("Reading a page of '{}'", schema.name), || {
+            now.iter().map(|m| decoded_bytes(m, schema, None)).sum()
+        })?;
         let decoded = src.pool.execute_indexed(now, |_, meta| -> Result<(usize, Vec<Row>)> {
             let rows = read_pax_page_from_file(&mut File::open(src.path)?, schema, meta, None)?;
             let bytes: usize = rows.iter().map(Spill::mem_bytes).sum();
@@ -208,27 +223,35 @@ struct PageBuilder<'a, 'f> {
     /// Indexes of this table with the positions of their key columns.
     indexes: Vec<(Vec<usize>, &'a mut IndexBuild<'f>)>,
     budget: usize,
+    /// A page ends early once its rows take this much memory.
+    page_bytes: usize,
     rows: Vec<Row>,
     bytes: usize,
+    /// Rows and bytes of the page that is not full yet, at the end of `rows`.
+    last_page: (usize, usize),
+    full_pages: usize,
     pages: Vec<PageMeta>,
 }
 
 impl PageBuilder<'_, '_> {
     fn push(&mut self, row: Row) -> Result<()> {
-        self.bytes += row.mem_bytes();
+        let bytes = row.mem_bytes();
+        self.bytes += bytes;
+        self.last_page.0 += 1;
+        self.last_page.1 += bytes;
         self.rows.push(row);
-        let page_rows = self.src.page_rows;
-        if self.rows.len() % page_rows == 0
-            && (self.rows.len() / page_rows >= self.src.pool.worker_count()
-                || self.bytes >= self.budget)
-        {
-            self.flush()?;
+        if self.last_page.0 == self.src.page_rows || self.last_page.1 >= self.page_bytes {
+            self.last_page = (0, 0);
+            self.full_pages += 1;
+            if self.full_pages >= self.src.pool.worker_count() || self.bytes >= self.budget {
+                self.flush()?;
+            }
         }
         Ok(())
     }
 
     fn flush(&mut self) -> Result<()> {
-        let chunks: Vec<&[Row]> = self.rows.chunks(self.src.page_rows).collect();
+        let chunks = page_chunks(&self.rows, self.src.page_rows, self.page_bytes);
         let encoded = self.src.pool.execute_indexed(&chunks, |_, chunk| {
             encode_pax_page(self.schema, chunk, self.src.profile)
         });
@@ -242,6 +265,7 @@ impl PageBuilder<'_, '_> {
         }
         self.rows.clear();
         self.bytes = 0;
+        self.full_pages = 0;
         Ok(())
     }
 }
@@ -315,18 +339,6 @@ trait Spill: Sized {
     fn read(buf: &[u8], pos: &mut usize) -> Result<Self>;
 }
 
-/// Bookkeeping that the allocator adds to each heap block.
-const ALLOC_OVERHEAD: usize = 16;
-
-fn values_mem_bytes(values: &[Value]) -> usize {
-    let heap = |v: &Value| match v {
-        Value::Text(s) => s.len() + ALLOC_OVERHEAD,
-        Value::Blob(b) => b.len() + ALLOC_OVERHEAD,
-        _ => 0,
-    };
-    ALLOC_OVERHEAD + std::mem::size_of_val(values) + values.iter().map(heap).sum::<usize>()
-}
-
 fn write_values(values: &[Value], out: &mut Vec<u8>) {
     write_uvarint(values.len() as u64, out);
     for v in values {
@@ -348,7 +360,7 @@ fn read_values(buf: &[u8], pos: &mut usize) -> Result<Vec<Value>> {
 
 impl Spill for Row {
     fn mem_bytes(&self) -> usize {
-        size_of::<Row>() + values_mem_bytes(&self.values)
+        row_bytes(self)
     }
     fn write(&self, out: &mut Vec<u8>) {
         write_zigzag_varint(self.rowid, out);
@@ -382,7 +394,7 @@ impl Spill for (u64, u64, u32) {
 
 impl Spill for BTreeLeafEntry {
     fn mem_bytes(&self) -> usize {
-        size_of::<Self>() + values_mem_bytes(&self.0)
+        btree_entry_bytes(self)
     }
     fn write(&self, out: &mut Vec<u8>) {
         write_values(&self.0, out);

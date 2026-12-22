@@ -14,6 +14,7 @@ use std::io::{BufRead, BufReader, BufWriter, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use crate::export_file::export_to_file;
+use crate::memory::{values_bytes, LOAD_BATCH_BYTES};
 use crate::types::{ColumnDef, ColumnType, Error, Result, Value};
 use crate::Database;
 
@@ -498,6 +499,8 @@ pub fn import_csv<P: AsRef<Path>>(
         }
         let mut batch: Vec<Vec<Value>> = Vec::with_capacity(IMPORT_BATCH_ROWS);
         let mut loaded = 0u64;
+        let max_bytes = db.memory().share(LOAD_BATCH_BYTES);
+        let mut batch_bytes = 0;
         while let Some((line, fields)) = reader.next_record()? {
             if fields.len() != mapping.len() {
                 return Err(Error::InvalidData(format!(
@@ -513,8 +516,10 @@ pub fn import_csv<P: AsRef<Path>>(
                 let col = &target_cols[ci];
                 row[ci] = convert_field(f, col.col_type, line, &col.name)?;
             }
+            batch_bytes += values_bytes(&row);
             batch.push(row);
-            if batch.len() >= IMPORT_BATCH_ROWS {
+            if batch.len() >= IMPORT_BATCH_ROWS || batch_bytes >= max_bytes {
+                batch_bytes = 0;
                 loaded += db.bulk_insert(table, std::mem::take(&mut batch))? as u64;
             }
         }
