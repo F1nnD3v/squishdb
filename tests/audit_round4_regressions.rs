@@ -477,3 +477,23 @@ fn a_user_column_named_rowid_survives_a_checkpoint() {
     // Without such a column, the name still reads the internal row id.
     check("SELECT COUNT(*) FROM u WHERE rowid <= 1", &[1]);
 }
+
+#[test]
+fn zero_page_rows_means_the_default() {
+    let path = tmp_path("zero_page_rows");
+    let opts = squishdb::DbOptions {
+        page_rows: 0,
+        ..Default::default()
+    };
+    let rows = || vec![vec![Value::Integer(7)]; 40_000];
+    let mut db = Database::open_with_options(&path, opts.clone()).unwrap();
+    db.execute("CREATE TABLE t (n INTEGER);").unwrap();
+    db.bulk_insert("t", rows()).unwrap();
+    db.execute("CHECKPOINT; VACUUM;").unwrap();
+    assert_eq!(db.stats().unwrap().tables[0].page_count, 3);
+    drop(db);
+
+    let shared = SharedDatabase::open_with_options(&path, opts).unwrap();
+    shared.connect().execute("INSERT INTO t VALUES (8)").unwrap();
+    shared.checkpoint().unwrap();
+}
