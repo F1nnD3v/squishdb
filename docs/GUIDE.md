@@ -463,6 +463,19 @@ let shared = squishdb::SharedDatabase::open("concurrent.sqdb")?;
 let mut conn = shared.connect();
 ```
 
+### Choosing the page size
+
+SquishDB writes 16,384 rows per page by default. A read of one row decodes a whole page, so tables with wide rows cost more per lookup. If your rows are wider than about 500 bytes and you mostly read or update single rows, open the database with 4,096-row pages:
+
+```rust
+let opts = DbOptions { page_rows: 4_096, ..DbOptions::default() };
+let mut db = Database::open_with_options("documents.sqdb", opts)?;
+```
+
+On a table with 1 KB of text per row, this cut the memory of a primary key lookup from 39.7 MB to 9.9 MB and changed the file size by 0.07%. On narrow tables, the file grew by 3%. [Experiment 36](experiments/36-page-size.md) has the measurements.
+
+The file does not store this setting. Pass the same value on each writable open, because `VACUUM` rewrites all tables with the page size of the current connection.
+
 ### Running queries
 
 ```rust
