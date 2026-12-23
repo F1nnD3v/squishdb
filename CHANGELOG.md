@@ -21,6 +21,11 @@ All notable changes to SquishDB are listed here. The format follows Keep a Chang
 ### Changed
 
 - File locks on targets without `flock` or `LockFileEx` use a path-keyed table inside the process, so the library compiles for wasm.
+- `benchmarks/update_charts.py` and `benchmarks/generate_social_assets.py` refuse a `v2_results.json` that `bench_v2.py` did not verify, and the speed chart prints "slower" when SquishDB loses.
+
+### Fixed
+
+- `benchmarks/bench_v2.py` compares every UUID lookup and `GROUP BY` value with SQLite in an untimed pass. It used to compare row counts only and print `exact match!`.
 
 ## [0.5.0-alpha.3] - 2026-12-17
 

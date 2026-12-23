@@ -4,6 +4,9 @@ SquishDB v0.2 Capability & Performance Benchmark vs SQLite & Parquet:
   2. High-Cardinality Unsorted Point Lookup Latency & Index Size Overhead
      (200 random UUID lookups on 40,000 rows: SQLite vs SquishDB Bloom vs SquishDB Indexed+Cache)
   3. Analytical SQL (GROUP BY + SUM/AVG/COUNT + HAVING) correctness & timing vs SQLite
+
+After the timed runs, an untimed pass runs the same SQL on the same files and compares every
+value with SQLite. A mismatch raises ResultMismatch and leaves v2_results.json unchanged.
 """
 
 import json
@@ -13,6 +16,7 @@ import sqlite3
 import subprocess
 import tempfile
 import time
+from pathlib import Path
 
 import pyarrow.parquet as pq
 
@@ -28,6 +32,8 @@ from compare_sqlite import (
     gen_high_entropy_mixed,
     pack_stream,
 )
+from result_check import TOLERANCE_LABEL, ResultMismatch, verify_descending, verify_rows
+from verify_real_dataset import RpcClient
 
 
 def gen_multidevice_iot(n=150_000):
@@ -73,6 +79,33 @@ def gen_multidevice_iot(n=150_000):
 
 def mb(b: int) -> float:
     return b / (1024 * 1024)
+
+
+def fetch_squish(db_path, queries):
+    """Run each query through `squishdb rpc` and return one row list per query."""
+    client = RpcClient(Path(SQUISH_BIN), Path(db_path))
+    try:
+        return [client.query(q)[1] for q in queries]
+    finally:
+        client.close()
+
+
+def lookup_sql(uuid):
+    return f"SELECT id, metric_a FROM mixed WHERE uuid = '{uuid}';"
+
+
+def verify_lookups(label, sqlite_conn, squish_path, uuids):
+    """Compare the rows for each requested UUID, plus five UUIDs that are not in the table."""
+    keys = list(dict.fromkeys(uuids)) + [f"00000000-0000-4000-8000-{i:012x}" for i in range(5)]
+    queries = [lookup_sql(u) for u in keys]
+    expected = [(u, *r) for u, q in zip(keys, queries) for r in sqlite_conn.execute(q).fetchall()]
+    actual = [(u, *r) for u, rows in zip(keys, fetch_squish(squish_path, queries)) for r in rows]
+    verify_rows(f"{label}: {lookup_sql('<key>')}", ["uuid", "id", "metric_a"], "uuid", expected, actual)
+
+
+def check_timed_rows(label, res, expected):
+    if res["matched_rows"] != expected:
+        raise ResultMismatch(f"{label}: timed run returned {res['matched_rows']} rows, expected {expected}")
 
 
 def run_clustering_bench():
@@ -169,8 +202,7 @@ def run_point_lookup_bench():
 
         t0 = time.perf_counter()
         for u in sample_uuids:
-            r = conn.execute("SELECT id, metric_a FROM mixed WHERE uuid = ?", (u,)).fetchall()
-            assert len(r) == 1
+            conn.execute("SELECT id, metric_a FROM mixed WHERE uuid = ?", (u,)).fetchall()
         sqlite_scan_ms = (time.perf_counter() - t0) * 1000.0
 
         conn.execute("CREATE INDEX idx_uuid ON mixed (uuid)")
@@ -180,10 +212,8 @@ def run_point_lookup_bench():
 
         t0 = time.perf_counter()
         for u in sample_uuids:
-            r = conn.execute("SELECT id, metric_a FROM mixed WHERE uuid = ?", (u,)).fetchall()
-            assert len(r) == 1
+            conn.execute("SELECT id, metric_a FROM mixed WHERE uuid = ?", (u,)).fetchall()
         sqlite_idx_ms = (time.perf_counter() - t0) * 1000.0
-        conn.close()
 
         # SquishDB (Bloom-only vs Secondary Index + LRU Cache)
         squish_path = os.path.join(tmp, "db.sqdb")
@@ -196,7 +226,7 @@ def run_point_lookup_bench():
         squish_bloom_sz = os.path.getsize(squish_path)
 
         sql_batch = "\n".join(
-            f"SELECT id, metric_a FROM mixed WHERE uuid = '{u}';" for u in sample_uuids
+            lookup_sql(u) for u in sample_uuids
         ).encode("utf-8")
 
         p_bloom = subprocess.run(
@@ -206,7 +236,8 @@ def run_point_lookup_bench():
             check=True,
         )
         bloom_res = json.loads(p_bloom.stdout.decode("utf-8"))
-        assert bloom_res["matched_rows"] == 200
+        check_timed_rows("UUID lookup (Bloom)", bloom_res, len(sample_uuids))
+        verify_lookups("UUID lookup (Bloom)", conn, squish_path, sample_uuids)
 
         # Create Secondary Index in SquishDB
         subprocess.run(
@@ -223,7 +254,9 @@ def run_point_lookup_bench():
             check=True,
         )
         idx_res = json.loads(p_idx.stdout.decode("utf-8"))
-        assert idx_res["matched_rows"] == 200
+        check_timed_rows("UUID lookup (index)", idx_res, len(sample_uuids))
+        verify_lookups("UUID lookup (index)", conn, squish_path, sample_uuids)
+        conn.close()
 
         sqlite_idx_overhead = sqlite_with_idx_sz - sqlite_no_idx_sz
         squish_idx_overhead = squish_idx_sz - squish_bloom_sz
@@ -231,7 +264,8 @@ def run_point_lookup_bench():
             f"  SQLite (no index):       {sqlite_scan_ms:6.2f} ms total ({sqlite_scan_ms/200:.3f} ms/q) | DB {mb(sqlite_no_idx_sz):.2f} MB\n"
             f"  SQLite (B-tree index):   {sqlite_idx_ms:6.2f} ms total ({sqlite_idx_ms/200:.3f} ms/q) | DB {mb(sqlite_with_idx_sz):.2f} MB (+{sqlite_idx_overhead/1024:.0f} KB index!)\n"
             f"  SquishDB (auto Bloom):   {bloom_res['elapsed_ms']:6.2f} ms total ({bloom_res['avg_ms']:.3f} ms/q) | DB {mb(squish_bloom_sz):.2f} MB (cache hits={bloom_res['cache_hits']})\n"
-            f"  SquishDB (2nd Index):    {idx_res['elapsed_ms']:6.2f} ms total ({idx_res['avg_ms']:.3f} ms/q) | DB {mb(squish_idx_sz):.2f} MB (+{squish_idx_overhead/1024:.0f} KB index!)"
+            f"  SquishDB (2nd Index):    {idx_res['elapsed_ms']:6.2f} ms total ({idx_res['avg_ms']:.3f} ms/q) | DB {mb(squish_idx_sz):.2f} MB (+{squish_idx_overhead/1024:.0f} KB index!)\n"
+            "  Verified: every UUID lookup equals SQLite exactly, including 5 missing keys"
         )
         return {
             "sqlite_scan_ms": sqlite_scan_ms,
@@ -285,10 +319,15 @@ def run_analytics_bench():
             check=True,
         )
         sq_res = json.loads(p.stdout.decode("utf-8"))
-        assert sq_res["matched_rows"] == len(sq_rows)
+        check_timed_rows(query, sq_res, len(sq_rows))
+        squish_rows = fetch_squish(squish_path, [query])[0]
+        columns = ["country", "orders", "revenue", "avg_order"]
+        verify_rows(query, columns, "country", sq_rows, squish_rows, approx=("revenue", "avg_order"))
+        verify_descending(query, columns, "revenue", squish_rows)
         print(
             f"  SQLite GROUP BY (100k rows):   {sqlite_ms:6.2f} ms ({len(sq_rows)} groups)\n"
-            f"  SquishDB GROUP BY (100k rows): {sq_res['elapsed_ms']:6.2f} ms ({sq_res['matched_rows']} groups, exact match!)"
+            f"  SquishDB GROUP BY (100k rows): {sq_res['elapsed_ms']:6.2f} ms ({sq_res['matched_rows']} groups)\n"
+            f"  Verified: country and COUNT equal SQLite exactly, SUM and AVG within {TOLERANCE_LABEL}"
         )
         return {
             "sqlite_ms": sqlite_ms,
@@ -303,7 +342,7 @@ def main():
     a = run_analytics_bench()
     out_path = os.path.join(os.path.dirname(__file__), "v2_results.json")
     with open(out_path, "w", encoding="utf-8") as f:
-        json.dump({"clustering": c, "point_lookups": p, "analytics": a}, f, indent=2)
+        json.dump({"verified": True, "clustering": c, "point_lookups": p, "analytics": a}, f, indent=2)
 
 
 if __name__ == "__main__":

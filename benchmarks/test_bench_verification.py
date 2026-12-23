@@ -15,6 +15,8 @@ import unittest
 BENCH_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, BENCH_DIR)
 
+from result_check import ResultMismatch, require_verified, verify_descending, verify_rows  # noqa: E402
+
 # Skips the clustering benchmark and redirects v2_results.json to a temporary directory.
 DRIVER = """
 import os, sys
@@ -91,6 +93,61 @@ class BenchV2RejectsWrongResults(unittest.TestCase):
 
     def test_missing_and_duplicated_group(self):
         self.assert_rejected(MISSING_AND_DUPLICATED_GROUP, "GROUP BY country", "duplicate key")
+
+
+COLS = ["country", "orders", "revenue"]
+
+
+class ResultCheck(unittest.TestCase):
+    def verify(self, sqlite_rows, squish_rows):
+        verify_rows("Q", COLS, "country", sqlite_rows, squish_rows, approx=("revenue",))
+
+    def test_nulls_and_float_rounding_match_in_any_row_order(self):
+        self.verify(
+            [(None, 1, None), ("US", 3, 0.1 + 0.2), ("DE", 2, 0.0)],
+            [("DE", 2, 0.0), ("US", 3, 0.3), (None, 1, None)],
+        )
+
+    def test_diagnostic_names_query_key_column_and_values(self):
+        with self.assertRaises(ResultMismatch) as cm:
+            self.verify([("US", 3, 1.5)], [("US", 3, 2.5)])
+        self.assertEqual(
+            str(cm.exception), "Q\n  key country='US' column 'revenue': SQLite=1.5 SquishDB=2.5"
+        )
+
+    def test_mismatches(self):
+        base = [("US", 10**12, 1.5), ("DE", 2, None)]
+        cases = {
+            "integer off by one": [("US", 10**12 + 1, 1.5), base[1]],
+            "integer as float": [("US", 1e12, 1.5), base[1]],
+            "NULL became zero": [base[0], ("DE", 2, 0.0)],
+            "value became NULL": [("US", 10**12, None), base[1]],
+            "float outside tolerance": [("US", 10**12, 1.50001), base[1]],
+            "missing key": [base[0]],
+            "unexpected key": base + [("FR", 1, 1.0)],
+            "duplicate key": [base[0], base[0]],
+            "missing column": [("US", 10**12), base[1]],
+        }
+        for name, rows in cases.items():
+            with self.subTest(name), self.assertRaises(ResultMismatch):
+                self.verify(base, rows)
+
+    def test_float_outside_approx_columns_must_be_equal(self):
+        with self.assertRaises(ResultMismatch):
+            verify_rows("Q", COLS, "country", [("US", 3, 0.1 + 0.2)], [("US", 3, 0.3)])
+
+    def test_order_by_allows_ties_and_rejects_inversions(self):
+        a, b, c, n = ("US", 1, 9.0), ("DE", 1, 5.0), ("FR", 1, 5.0), ("NL", 1, None)
+        verify_descending("Q", COLS, "revenue", [a, b, c, n])
+        verify_descending("Q", COLS, "revenue", [a, c, b, n])
+        for rows in ([b, a], [n, a]):
+            with self.subTest(rows=rows), self.assertRaises(ResultMismatch):
+                verify_descending("Q", COLS, "revenue", rows)
+
+    def test_only_verified_results_can_be_published(self):
+        require_verified({"verified": True})
+        with self.assertRaises(SystemExit):
+            require_verified({"analytics": {}})
 
 
 if __name__ == "__main__":
