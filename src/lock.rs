@@ -353,25 +353,38 @@ impl Drop for OsFileLock {
 }
 
 /// Syncs the parent directory of `path` on Unix so newly created or renamed file entries are durable.
+/// Ignores errors. Use `try_sync_parent_dir` to report them.
 pub fn sync_parent_dir(path: &Path) {
-    #[cfg(not(windows))]
+    let _ = try_sync_parent_dir(path);
+}
+
+/// Syncs the parent directory of `path` on Unix and returns any error. Other targets have no
+/// directory sync, and Windows renames use `MOVEFILE_WRITE_THROUGH` instead.
+pub(crate) fn try_sync_parent_dir(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
     {
         let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
-        let dir_path = parent.unwrap_or_else(|| Path::new("."));
-        if let Ok(dir) = File::open(dir_path) {
-            let _ = dir.sync_all();
-        }
+        File::open(parent.unwrap_or_else(|| Path::new(".")))?.sync_all()?;
     }
-    #[cfg(windows)]
+    #[cfg(not(unix))]
     {
         let _ = path;
     }
+    Ok(())
 }
 
 /// Atomically replaces `dst` with `src` without ever deleting `dst` first!
 /// Uses `MoveFileExW(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)` on Windows
-/// and POSIX `std::fs::rename` on Unix.
+/// and POSIX `std::fs::rename` on Unix. An error means `dst` was not replaced. A failed directory
+/// sync after the rename is ignored, because `VACUUM` must reopen the new file either way.
 pub fn atomic_replace_file(src: &Path, dst: &Path) -> std::io::Result<()> {
+    rename_replace(src, dst)?;
+    sync_parent_dir(dst);
+    Ok(())
+}
+
+/// The rename step of `atomic_replace_file`, without the directory sync.
+pub(crate) fn rename_replace(src: &Path, dst: &Path) -> std::io::Result<()> {
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;
@@ -409,13 +422,7 @@ pub fn atomic_replace_file(src: &Path, dst: &Path) -> std::io::Result<()> {
     }
     #[cfg(not(windows))]
     {
-        std::fs::rename(src, dst)?;
-        let parent = dst.parent().filter(|p| !p.as_os_str().is_empty());
-        let dir_path = parent.unwrap_or_else(|| Path::new("."));
-        if let Ok(dir) = File::open(dir_path) {
-            let _ = dir.sync_all();
-        }
-        Ok(())
+        std::fs::rename(src, dst)
     }
 }
 

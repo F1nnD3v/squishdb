@@ -418,7 +418,21 @@ Or from Rust:
 db.backup_to("/path/to/backup-2026-11-21.sqdb")?;
 ```
 
-SquishDB checkpoints the WAL, writes a temporary file next to the destination, calls `sync_all`, and replaces the target atomically (`MoveFileExW` on Windows, `rename` on Unix). If copying fails halfway through, any existing backup at the destination stays untouched.
+A successful backup holds every committed row the caller can see, and the file opens without a WAL or any other sidecar. SquishDB checkpoints the WAL and copies the database to a temporary file with a unique name next to the destination. It syncs that file, then replaces the destination atomically (`MoveFileExW` on Windows, `rename` on Unix).
+
+Some states return an error instead of an older snapshot:
+
+| State | Result | How to retry |
+|---|---|---|
+| `Database` with an active transaction | Error | `COMMIT` or `ROLLBACK`, then back up |
+| `SharedDatabase` session, with or without a transaction | Copies the latest committed state, without the session's own uncommitted rows | Not needed |
+| Read-only `SharedDatabase` session | Error | Use a read-write session |
+| `Database::open_readonly`, and the WAL held committed rows at open | Error | Run `CHECKPOINT` on a writable handle, reopen the read-only handle |
+| `Database::open_readonly`, and another process checkpointed since | `Error::Busy` | Reopen the read-only handle |
+
+If the copy, the flush, the file sync, or the replacement fails, the call returns that error, removes its temporary file, and leaves the previous backup untouched. On Unix, SquishDB also syncs the directory after the rename. If only that sync fails, the error says that the new backup is already visible, because a power loss may still undo the rename. Run the backup again. On Windows, `MOVEFILE_WRITE_THROUGH` covers this step.
+
+A process killed during a backup can leave a `<destination>.<pid>-<n>.backup_tmp` file. Delete it once no backup is running.
 
 For offline copies, run `CHECKPOINT;`, close the writer, and copy the single `.sqdb` file with `cp`, `rsync`, or `aws s3 cp`.
 

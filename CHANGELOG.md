@@ -22,6 +22,14 @@ All notable changes to SquishDB are listed here. The format follows Keep a Chang
 
 - File locks on targets without `flock` or `LockFileEx` use a path-keyed table inside the process, so the library compiles for wasm.
 
+### Fixed
+
+- `Database::backup_to` and `BACKUP TO` return an error inside an active transaction, and on a read-only handle whose committed rows are only in the WAL. Both cases used to succeed with a backup that lacked those rows.
+- `BACKUP TO` on a `SharedDatabase` session includes deletes and schema changes that another handle committed to the WAL.
+- A read-only backup returns `Error::Busy` if another process checkpointed after the handle opened.
+- Backups return copy, flush, file sync, and directory sync errors. The destination changes only after the temporary file is synced, and an error after the rename says that the new backup is visible.
+- Each backup creates its own temporary file, so simultaneous backups to one destination no longer overwrite or delete each other's copy.
+
 ## [0.5.0-alpha.3] - 2026-12-17
 
 ### Added

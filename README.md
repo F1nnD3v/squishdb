@@ -280,7 +280,7 @@ Run an online atomic backup from SQL:
 BACKUP TO 'backup.sqdb';
 ```
 
-This checkpoints the WAL, writes a temporary copy, calls `sync_all`, and atomically replaces the target file. You can also run `CHECKPOINT;`, close the writer, and copy the `.sqdb` file directly.
+This checkpoints the WAL, writes and syncs a temporary copy, and atomically replaces the target file. It returns an error if a transaction is active, or if a read-only handle sees rows that are only in the WAL. The [guide](docs/GUIDE.md#backups-and-recovery) lists each case and how to retry. You can also run `CHECKPOINT;`, close the writer, and copy the `.sqdb` file directly.
 
 ## Running tests and benchmarks
 
