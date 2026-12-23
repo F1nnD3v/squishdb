@@ -404,6 +404,8 @@ Multiple processes can open a database concurrently with `Database::open_readonl
 
 Set `DbOptions { sync_wal: true, .. }` to fsync the WAL on every commit. Every superblock, PAX-v4 page, column chunk, and WAL frame carries a CRC32 checksum. After a crash, SquishDB replays every valid WAL frame and drops any torn tail frame.
 
+A commit that returns an error did not persist, unless `Error::is_commit_outcome_unknown` returns true. [DURABILITY.md](DURABILITY.md) defines each result and lists the failures the tests cover.
+
 ## Backups and recovery
 
 Run `BACKUP TO` while the database is open:
@@ -432,6 +434,9 @@ cargo test --release --test integration
 cargo test --release --test fuzz_and_crash
 cargo test --release --test adversarial_bugs
 cargo test --release --test audit_regressions
+
+# Injected storage failures at each persistence boundary
+cargo test --release --lib fault_tests
 ```
 
 Benchmark scripts require Python 3, plus `pyarrow` if you want the Apache Parquet comparison:

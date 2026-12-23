@@ -17,10 +17,27 @@ All notable changes to SquishDB are listed here. The format follows Keep a Chang
 - WebAssembly build for `wasm32-wasip1` and a browser demo in `demo/wasm/` that loads a CSV into a `.sqdb` file and compares its size with the CSV, the gzipped CSV, and SQLite.
 - `squishdb_wasm_alloc` and `squishdb_wasm_free` in the C ABI on wasm targets.
 - CI job that builds the wasm module, checks `wasm32-unknown-unknown`, and runs the Node smoke test.
+- Storage fault tests that fail or interrupt each WAL, checkpoint, `VACUUM`, and MVCC log step, an optional Linux run on a disposable filesystem in `scripts/storage_faults_linux.sh`, and `docs/DURABILITY.md` with the commit contract and test matrix.
+- `Error::is_commit_outcome_unknown` for a commit that failed and could not be removed from the WAL.
 
 ### Changed
 
 - File locks on targets without `flock` or `LockFileEx` use a path-keyed table inside the process, so the library compiles for wasm.
+- `SharedDatabase` writes the MVCC log record before the WAL frame.
+- A failed automatic checkpoint no longer fails the commit that triggered it.
+
+### Fixed
+
+- Fixed commits that recovery skipped after a checkpoint failed at the superblock fsync or the WAL truncate.
+- Fixed statements outside a transaction that failed at the WAL append but stayed in memory and reached disk at the next checkpoint.
+- Fixed commits that landed behind the bytes of a failed WAL append.
+- Fixed MVCC commits that failed at the MVCC log but persisted, applied their rows twice in memory, and hid from conflict detection.
+- Fixed missed MVCC conflicts after another process ran `VACUUM` and its new log grew past the old one.
+- Fixed lost MVCC commits after a process died between a checkpoint and its WAL truncate, or inside a WAL append.
+- Fixed a `Database` handle that kept the old catalog after `VACUUM` replaced the file and the reopen failed.
+- Fixed a leftover `.vacuum` file after a failed `VACUUM`.
+- Fixed a new database that could not open after an interrupted creation.
+- Fixed a failed `bulk_insert` on a clustered table that dropped earlier unflushed rows and kept rejected ones.
 
 ## [0.5.0-alpha.3] - 2026-12-17
 

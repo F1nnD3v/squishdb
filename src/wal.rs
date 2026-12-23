@@ -1,7 +1,8 @@
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
+use crate::fault::{self, Point};
 use crate::index::IndexKind;
 use crate::storage::{
     read_check_constraint, read_col_def, read_foreign_key, write_check_constraint, write_col_def,
@@ -474,6 +475,11 @@ pub struct WalFile {
     file: Option<File>,
     read_only: bool,
     scratch: Vec<u8>,
+    /// Length to cut the file back to before the next append. Set when a commit
+    /// failed and its bytes could not be removed.
+    rollback_to: Option<u64>,
+    /// The directory entry of a new WAL is not known to be durable.
+    dir_unsynced: bool,
 }
 
 impl WalFile {
@@ -492,14 +498,14 @@ impl WalFile {
             .create(true)
             .truncate(false)
             .open(&path)?;
-        if !existed {
-            crate::lock::sync_parent_dir(&path);
-        }
+        let dir_unsynced = !existed && crate::lock::try_sync_parent_dir(&path).is_err();
         Ok(WalFile {
             path,
             file: Some(file),
             read_only: false,
             scratch: Vec::new(),
+            rollback_to: None,
+            dir_unsynced,
         })
     }
 
@@ -515,6 +521,8 @@ impl WalFile {
             file,
             read_only: true,
             scratch: Vec::new(),
+            rollback_to: None,
+            dir_unsynced: false,
         })
     }
 
@@ -591,6 +599,8 @@ impl WalFile {
         Ok((frames, start_offset + pos as u64))
     }
 
+    /// Appends one commit. After an error the frame is gone from the file, unless
+    /// `Error::is_commit_outcome_unknown` returns true.
     pub fn append_frame(&mut self, base_generation: u64, ops: &[WalOp], sync: bool) -> Result<()> {
         if self.read_only {
             return Err(Error::Sql("Cannot write to read-only database".into()));
@@ -623,18 +633,50 @@ impl WalFile {
                 "WAL file handle is closed",
             ))
         })?;
+        if sync && self.dir_unsynced {
+            crate::lock::try_sync_parent_dir(&self.path)?;
+            self.dir_unsynced = false;
+        }
+        if let Some(len) = self.rollback_to {
+            Self::cut_back(f, len, sync)?;
+            self.rollback_to = None;
+        }
         let pre_len = f.seek(SeekFrom::End(0))?;
-        if let Err(e) = f.write_all(&self.scratch) {
-            let _ = f.set_len(pre_len);
+        let mut res = fault::write_all(Point::WalAppend, f, &self.scratch);
+        if sync && res.is_ok() {
+            res = fault::sync(Point::WalSync, f);
+        }
+        if let Err(e) = res {
+            if Self::cut_back(f, pre_len, sync).is_err() {
+                self.rollback_to = Some(pre_len);
+                return Err(Error::commit_outcome_unknown(e));
+            }
             return Err(Error::Io(e));
         }
-        if sync {
-            if let Err(e) = f.sync_data() {
-                let _ = f.set_len(pre_len);
-                return Err(Error::Io(e));
-            }
-        }
         Ok(())
+    }
+
+    fn cut_back(f: &File, len: u64, sync: bool) -> std::io::Result<()> {
+        fault::step(Point::WalRollback, || {
+            if f.metadata()?.len() > len {
+                f.set_len(len)?;
+            }
+            // The failed frame may already be on disk, so the cut needs its own sync.
+            if sync {
+                f.sync_data()?;
+            }
+            Ok(())
+        })
+    }
+
+    pub(crate) fn has_failed_commit(&self) -> bool {
+        self.rollback_to.is_some()
+    }
+
+    /// Keeps the bytes of a failed commit. MVCC re-reads the WAL under the commit
+    /// lock instead, because another process may have appended after them.
+    pub(crate) fn cancel_rollback(&mut self) {
+        self.rollback_to = None;
     }
 
     pub fn truncate(&mut self) -> Result<()> {
@@ -648,7 +690,7 @@ impl WalFile {
         if let Some(f) = self.file.as_mut() {
             let cur = f.metadata()?.len();
             if cur > offset || offset == 0 {
-                f.set_len(offset)?;
+                fault::step(Point::WalTruncate, || f.set_len(offset))?;
                 f.seek(SeekFrom::Start(offset))?;
                 f.sync_data()?;
             }
