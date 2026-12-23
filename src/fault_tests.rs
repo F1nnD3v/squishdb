@@ -524,7 +524,8 @@ fn run_case(tpl: &TestDir, seed: u64, sync: bool, mvcc: bool, fault: Option<Faul
                     points.borrow_mut().push(p);
                 }
                 let Some(f) = fault.filter(|_| !already) else { return Ok(()) };
-                let here = points.borrow().len() - 1;
+                // A rename hook contains a directory sync hook, so look up this point by name.
+                let here = points.borrow().iter().rposition(|q| *q == p).unwrap();
                 if fired.get().is_none() && here == f.boundary && phase == f.phase {
                     fired.set(Some(p));
                     return Err(disk_error());
