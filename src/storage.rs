@@ -972,6 +972,15 @@ impl StorageFile {
         })
     }
 
+    /// Reads raw bytes. The caller checks `len` against the file length first.
+    pub(crate) fn read_raw(&mut self, offset: u64, len: usize) -> Result<Vec<u8>> {
+        let f = self.ensure_file_mut()?;
+        f.seek(SeekFrom::Start(offset))?;
+        let mut buf = vec![0u8; len];
+        f.read_exact(&mut buf)?;
+        Ok(buf)
+    }
+
     pub fn open(path: &Path) -> Result<(Self, Catalog)> {
         Self::open_mode(path, false)
     }
@@ -1216,7 +1225,7 @@ impl StorageFile {
         }))
     }
 
-    fn read_catalog_versioned(&mut self, format_version: u32) -> Result<Catalog> {
+    pub(crate) fn read_catalog_versioned(&mut self, format_version: u32) -> Result<Catalog> {
         let sb = self.superblock.clone();
         let f = self.ensure_file_mut()?;
         f.seek(SeekFrom::Start(sb.catalog_offset))?;

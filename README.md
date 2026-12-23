@@ -79,6 +79,9 @@ squishdb sensors.sqdb
 
 # Print storage, compression ratio, index, and cache stats
 squishdb stats sensors.sqdb
+
+# Verify every chunk, index block, and WAL frame without changing the file
+squishdb check sensors.sqdb --full
 ```
 
 ### Import and export files
@@ -230,8 +233,8 @@ Measured against vacuumed SQLite C and Apache Parquet with Zstd level 9 on the s
 
 | Benchmark | SQLite C | Parquet (Zstd L9) | SquishDB v0.5 | Comparison |
 |---|---:|---:|---:|---:|
-| GROUP BY + SUM/AVG/COUNT (100k rows) | 24.86 ms, 9.21 MB | n/a | 2.57 ms, 1.16 MB | 9.68x faster, 7.97x smaller |
-| 200 random UUID lookups (40k rows, B-tree) | 16.72 ms, 4.64 MB | n/a | 14.39 ms, 2.41 MB | 1.16x faster, 1.93x smaller |
+| GROUP BY + SUM/AVG/COUNT (100k rows) | 21.90 ms, 9.21 MB | n/a | 1.89 ms, 1.16 MB | 11.57x faster, 7.97x smaller |
+| 200 random UUID lookups (40k rows, B-tree) | 1.42 ms, 4.64 MB | n/a | 14.86 ms, 2.41 MB | 10.45x slower, 1.93x smaller |
 | UUID B-tree index disk overhead (40k rows) | +1,752 KB | n/a | +932 KB | 1.88x smaller B-tree index |
 | Multi-device IoT clustered (150k rows) | 7.82 MB | 1.50 MB | 0.49 MB | 16.02x smaller than SQLite, 3.08x smaller than Parquet |
 | JSON telemetry logs (80k rows) | 14.81 MB | 1.47 MB | 1.04 MB | 14.28x smaller than SQLite |
@@ -241,10 +244,10 @@ Measured against vacuumed SQLite C and Apache Parquet with Zstd level 9 on the s
 
 Measured in release mode:
 
-- Single-row auto-commit with `sync_wal = true` (fsync per row) measured 866 rows/sec.
-- Single-row auto-commit with `sync_wal = false` (buffered WAL) measured 121,734 rows/sec.
-- Batched WAL transaction at 1,000 rows per `COMMIT` with `sync_wal = true` measured 371,552 rows/sec.
-- Direct bulk PAX-v4 load plus parallel Brotli checkpoint over 50,000 rows measured 1,736,968 rows/sec.
+- Single-row auto-commit with `sync_wal = true` (fsync per row) measured 6,780 rows/sec.
+- Single-row auto-commit with `sync_wal = false` (buffered WAL) measured 794,823 rows/sec.
+- Batched WAL transaction at 1,000 rows per `COMMIT` with `sync_wal = true` measured 621,320 rows/sec.
+- Direct bulk PAX-v4 load plus parallel Brotli checkpoint over 50,000 rows measured 2,406,009 rows/sec.
 
 Single-row fsynced writes are bound by disk fsync latency, so wrap bulk writes in `BEGIN` / `COMMIT` or call `insert_batch` or `bulk_insert`.
 
@@ -281,6 +284,14 @@ BACKUP TO 'backup.sqdb';
 ```
 
 This checkpoints the WAL, writes a temporary copy, calls `sync_all`, and atomically replaces the target file. You can also run `CHECKPOINT;`, close the writer, and copy the `.sqdb` file directly.
+
+Verify a backup before you rely on it:
+
+```bash
+squishdb check backup.sqdb --full
+```
+
+The command exits with 0 only if it read and verified every reachable column chunk, rowid chunk, and index block. [docs/GUIDE.md](docs/GUIDE.md#checking-a-file) lists what each mode covers and every exit code.
 
 ## Running tests and benchmarks
 

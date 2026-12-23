@@ -469,6 +469,138 @@ pub struct WalFrame {
     pub ops: Vec<WalOp>,
 }
 
+enum RawFrame<'a> {
+    Complete {
+        base_generation: u64,
+        payload: &'a [u8],
+        end: usize,
+    },
+    /// The file ends before the frame does.
+    Incomplete,
+    /// The frame magic or CRC32 is wrong.
+    Damaged,
+}
+
+fn parse_frame(raw: &[u8], pos: usize) -> RawFrame<'_> {
+    if raw.len().saturating_sub(pos) < 20 {
+        return RawFrame::Incomplete;
+    }
+    if &raw[pos..pos + 4] != WAL_MAGIC {
+        return RawFrame::Damaged;
+    }
+    let base_generation = u64::from_le_bytes(raw[pos + 4..pos + 12].try_into().unwrap());
+    let payload_len = u32::from_le_bytes(raw[pos + 12..pos + 16].try_into().unwrap()) as usize;
+    let expected_crc = u32::from_le_bytes(raw[pos + 16..pos + 20].try_into().unwrap());
+    let end = (pos + 20).saturating_add(payload_len);
+    if end > raw.len() {
+        return RawFrame::Incomplete;
+    }
+    let payload = &raw[pos + 20..end];
+    let mut hasher = crc32fast::Hasher::new();
+    hasher.update(&raw[pos..pos + 16]);
+    hasher.update(payload);
+    if hasher.finalize() != expected_crc {
+        return RawFrame::Damaged;
+    }
+    RawFrame::Complete {
+        base_generation,
+        payload,
+        end,
+    }
+}
+
+fn decode_ops(payload: &[u8]) -> Result<Vec<WalOp>> {
+    let mut p = 0usize;
+    let num_ops = usize::try_from(read_uvarint(payload, &mut p)?)
+        .map_err(|_| Error::Corruption("WAL op count overflow".into()))?;
+    if num_ops > payload.len().saturating_sub(p) {
+        return Err(Error::Corruption("WAL op count exceeds payload".into()));
+    }
+    let mut ops = Vec::with_capacity(num_ops);
+    for _ in 0..num_ops {
+        ops.push(WalOp::read_binary(payload, &mut p)?);
+    }
+    Ok(ops)
+}
+
+fn generation_ahead(frame_gen: u64, current_gen: u64) -> Error {
+    Error::Corruption(format!(
+        "WAL frame generation {} exceeds database generation {}",
+        frame_gen, current_gen
+    ))
+}
+
+/// What the integrity check found in a WAL.
+#[derive(Default)]
+pub(crate) struct WalInspection {
+    /// Frames that opening the database replays.
+    pub live_frames: u64,
+    /// Frames an earlier checkpoint already wrote to the main file.
+    pub stale_frames: u64,
+    /// Bytes after the last complete frame that recovery discards.
+    pub discarded_tail_bytes: u64,
+    /// Byte offset and description of damage in committed frames.
+    pub problem: Option<(u64, String)>,
+}
+
+/// Classifies every byte of a WAL against the main file's generation.
+/// An unfinished last frame was never committed. A bad frame with a valid frame after it, or a
+/// frame that is all there but fails its CRC32, is damage: recovery would drop that transaction.
+pub(crate) fn inspect_wal(raw: &[u8], current_gen: u64) -> WalInspection {
+    let mut out = WalInspection::default();
+    let mut pos = 0usize;
+    while pos < raw.len() {
+        let incomplete = match parse_frame(raw, pos) {
+            RawFrame::Complete {
+                base_generation,
+                payload,
+                end,
+            } => {
+                let bad = if base_generation > current_gen {
+                    Some(generation_ahead(base_generation, current_gen))
+                } else if base_generation == current_gen {
+                    decode_ops(payload).err()
+                } else {
+                    None
+                };
+                if let Some(e) = bad {
+                    out.problem = Some((pos as u64, e.to_string()));
+                    return out;
+                }
+                if base_generation == current_gen {
+                    out.live_frames += 1;
+                } else {
+                    out.stale_frames += 1;
+                }
+                pos = end;
+                continue;
+            }
+            RawFrame::Incomplete => true,
+            RawFrame::Damaged => false,
+        };
+        let later_live_frame = (pos + 1..raw.len().saturating_sub(19)).find(|&p| {
+            &raw[p..p + 4] == WAL_MAGIC
+                && matches!(parse_frame(raw, p),
+                    RawFrame::Complete { base_generation, .. } if base_generation >= current_gen)
+        });
+        // Nothing here is replayed when the frames before the damage are stale.
+        let only_stale = out.live_frames == 0 && out.stale_frames > 0;
+        let unwritten = raw[pos..].iter().all(|&b| b == 0);
+        if let Some(p) = later_live_frame {
+            out.problem = Some((
+                pos as u64,
+                format!("damaged frame before a committed frame at byte {}", p),
+            ));
+        } else if incomplete || only_stale || unwritten {
+            out.discarded_tail_bytes = (raw.len() - pos) as u64;
+        } else {
+            out.problem = Some((pos as u64, "frame magic or CRC32 mismatch".into()));
+        }
+        break;
+    }
+    out
+}
+
 pub struct WalFile {
     path: PathBuf,
     file: Option<File>,
@@ -543,48 +675,20 @@ impl WalFile {
 
         let mut frames = Vec::new();
         let mut pos = 0usize;
-        while pos + 20 <= raw.len() {
-            if &raw[pos..pos + 4] != WAL_MAGIC {
-                break;
+        while let RawFrame::Complete {
+            base_generation,
+            payload,
+            end,
+        } = parse_frame(&raw, pos)
+        {
+            if base_generation > current_gen {
+                return Err(generation_ahead(base_generation, current_gen));
             }
-            let base_gen = u64::from_le_bytes(raw[pos + 4..pos + 12].try_into().unwrap());
-            let payload_len =
-                u32::from_le_bytes(raw[pos + 12..pos + 16].try_into().unwrap()) as usize;
-            let expected_crc = u32::from_le_bytes(raw[pos + 16..pos + 20].try_into().unwrap());
-            let payload_start = pos + 20;
-            let payload_end = payload_start.saturating_add(payload_len);
-            if payload_end > raw.len() {
-                break;
-            }
-            let payload = &raw[payload_start..payload_end];
-            let mut hasher = crc32fast::Hasher::new();
-            hasher.update(&raw[pos..pos + 16]);
-            hasher.update(payload);
-            if hasher.finalize() != expected_crc {
-                break;
-            }
-            if base_gen > current_gen {
-                return Err(Error::Corruption(format!(
-                    "WAL frame generation {} exceeds database generation {}",
-                    base_gen, current_gen
-                )));
-            }
-            pos = payload_end;
-
-            if base_gen == current_gen {
-                let mut p = 0usize;
-                let num_ops = usize::try_from(read_uvarint(payload, &mut p)?)
-                    .map_err(|_| Error::Corruption("WAL op count overflow".into()))?;
-                if num_ops > payload.len().saturating_sub(p) {
-                    return Err(Error::Corruption("WAL op count exceeds payload".into()));
-                }
-                let mut ops = Vec::with_capacity(num_ops);
-                for _ in 0..num_ops {
-                    ops.push(WalOp::read_binary(payload, &mut p)?);
-                }
+            pos = end;
+            if base_generation == current_gen {
                 frames.push(WalFrame {
-                    base_generation: base_gen,
-                    ops,
+                    base_generation,
+                    ops: decode_ops(payload)?,
                 });
             }
         }

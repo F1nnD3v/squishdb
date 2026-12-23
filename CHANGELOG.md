@@ -6,6 +6,7 @@ All notable changes to SquishDB are listed here. The format follows Keep a Chang
 
 ### Added
 
+- `squishdb check <file.sqdb> [--full] [--json]` and `check_database` in the library verify a database or backup without writing to the main file or WAL. The default mode checks superblocks, catalog, WAL, and page headers. `--full` reads every column chunk, rowid chunk, and index block, and compares index entries with live rows. Exit codes are 0 for a pass, 1 if the check could not run, 2 for corruption, and 3 for an incomplete check.
 - `squishdb import` and `squishdb export` CLI commands for CSV, TSV, Parquet, and Arrow IPC files.
 - `import_csv`, `export_csv`, and `export_csv_file` in the library. CSV support uses `std` only. Import checks the whole file before it writes a row, and infers INTEGER, REAL, or TEXT for new tables.
 - Optional `arrow` and `parquet` Cargo features with `squishdb::arrow_io::{import_arrow, export_arrow, import_parquet, export_parquet}`. Parquet reads Snappy, LZ4, gzip, and Brotli pages in pure Rust. The `parquet-zstd` feature adds Zstd pages and needs a C compiler.

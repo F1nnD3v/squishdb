@@ -39,6 +39,7 @@ squishdb = { git = "https://github.com/F1nnD3v/squishdb" }
 squishdb <file.sqdb>                                  Interactive SQL REPL
 squishdb <file.sqdb> -c "<SQL>"                       Execute SQL statement(s)
 squishdb stats <file.sqdb>                            Show storage, index & cache stats
+squishdb check <file.sqdb> [--full] [--json]          Verify a database or backup without changing it
 squishdb migrate <src.sqlite> <dst.sqdb> [--profile P] [--cluster tbl:c1,c2] [--threads N]
                                                       Migrate SQLite 3 database directly to .sqdb
 squishdb import <file.sqdb> <src> --table T [--format F] [--delimiter C] [--no-header]
@@ -237,6 +238,9 @@ let stats = db.stats()?;
 println!("{}", stats.format_report());
 
 db.backup_to("metrics-backup.sqdb")?;
+
+let report = squishdb::check_database("metrics-backup.sqdb", true)?; // true = full mode
+assert_eq!(report.outcome(), squishdb::CheckOutcome::Verified);
 ```
 
 ## SQL reference
@@ -421,6 +425,41 @@ db.backup_to("/path/to/backup-2026-11-21.sqdb")?;
 SquishDB checkpoints the WAL, writes a temporary file next to the destination, calls `sync_all`, and replaces the target atomically (`MoveFileExW` on Windows, `rename` on Unix). If copying fails halfway through, any existing backup at the destination stays untouched.
 
 For offline copies, run `CHECKPOINT;`, close the writer, and copy the single `.sqdb` file with `cp`, `rsync`, or `aws s3 cp`.
+
+### Checking a file
+
+```bash
+squishdb check archive.sqdb                # structural checks
+squishdb check archive.sqdb --full --json  # read everything, print one JSON object
+```
+
+`check` never repairs a file and never writes to the main file or the WAL. It creates the same lock sidecars as a read-only open. On read-only media it runs without them.
+
+The default mode reads both superblocks, the catalog, the WAL, and every page header. It checks checksums, bounds, overlaps, row counts, deleted slots, and the table and columns behind each index. It lists the column chunks, rowid chunks, and index blocks that it did not read under `skipped`.
+
+`--full` also reads those, one page or index block at a time. It checks each column against its zone map and Bloom filter, and compares every index with the live rows of its table.
+
+| Exit code | JSON `result` | Meaning |
+|---|---|---|
+| 0 | `verified` | Full mode read and verified every reachable object |
+| 0 | `structure_ok` | The default checks passed. Damage in column data or index blocks can still exist |
+| 1 | none, the error goes to stderr | The check did not run: wrong arguments, missing file, unsupported format, or a writer holds the lock |
+| 2 | `corrupt` | `problems` names each damaged table, page, column, index block, or WAL byte offset. Row values are never printed |
+| 3 | `incomplete` | No damage was found, but the database changed while the check ran without its lock files. Run it again |
+
+Crash leftovers appear under `notes` and do not fail the check:
+
+- An unfinished last WAL frame, or WAL frames that a checkpoint already wrote to the main file.
+- A damaged superblock slot when the other slot holds the newest commit, or when the WAL can replay the interrupted checkpoint.
+- Bytes after the end of the committed data.
+
+These cases are corruption, because opening the file would drop committed data:
+
+- The newest catalog is damaged, even if the older superblock still opens.
+- A superblock slot is damaged, data follows the surviving generation, and no WAL can replay it.
+- A WAL frame is complete but fails its CRC32, or a damaged frame comes before a valid one. With `sync_wal = false`, a power loss can also leave a last frame like this.
+
+`check` reads WAL frames and their operations but does not apply them. Index comparisons cover the last checkpoint. A `SharedDatabase` can keep committing during a check. The result then covers the generation that the check started with, and `changed_during_check` is true. `VACUUM` and `Database::open` return `Error::Busy` until the check ends.
 
 ## Tests and benchmarks
 
