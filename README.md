@@ -230,8 +230,8 @@ Measured against vacuumed SQLite C and Apache Parquet with Zstd level 9 on the s
 
 | Benchmark | SQLite C | Parquet (Zstd L9) | SquishDB v0.5 | Comparison |
 |---|---:|---:|---:|---:|
-| GROUP BY + SUM/AVG/COUNT (100k rows) | 24.86 ms, 9.21 MB | n/a | 2.57 ms, 1.16 MB | 9.68x faster, 7.97x smaller |
-| 200 random UUID lookups (40k rows, B-tree) | 16.72 ms, 4.64 MB | n/a | 14.39 ms, 2.41 MB | 1.16x faster, 1.93x smaller |
+| GROUP BY + SUM/AVG/COUNT (100k rows) | 19.13 ms, 9.21 MB | n/a | 1.56 ms, 1.16 MB | 12.26x faster, 7.97x smaller |
+| 200 random UUID lookups (40k rows, B-tree) | 1.71 ms, 4.64 MB | n/a | 18.08 ms, 2.41 MB | 10.58x slower, 1.93x smaller |
 | UUID B-tree index disk overhead (40k rows) | +1,752 KB | n/a | +932 KB | 1.88x smaller B-tree index |
 | Multi-device IoT clustered (150k rows) | 7.82 MB | 1.50 MB | 0.49 MB | 16.02x smaller than SQLite, 3.08x smaller than Parquet |
 | JSON telemetry logs (80k rows) | 14.81 MB | 1.47 MB | 1.04 MB | 14.28x smaller than SQLite |
@@ -241,10 +241,10 @@ Measured against vacuumed SQLite C and Apache Parquet with Zstd level 9 on the s
 
 Measured in release mode:
 
-- Single-row auto-commit with `sync_wal = true` (fsync per row) measured 866 rows/sec.
-- Single-row auto-commit with `sync_wal = false` (buffered WAL) measured 121,734 rows/sec.
-- Batched WAL transaction at 1,000 rows per `COMMIT` with `sync_wal = true` measured 371,552 rows/sec.
-- Direct bulk PAX-v4 load plus parallel Brotli checkpoint over 50,000 rows measured 1,736,968 rows/sec.
+- Single-row auto-commit with `sync_wal = true` (fsync per row) measured 10,524 rows/sec.
+- Single-row auto-commit with `sync_wal = false` (buffered WAL) measured 720,994 rows/sec.
+- Batched WAL transaction at 1,000 rows per `COMMIT` with `sync_wal = true` measured 562,715 rows/sec.
+- Direct bulk PAX-v4 load plus parallel Brotli checkpoint over 50,000 rows measured 2,433,900 rows/sec.
 
 Single-row fsynced writes are bound by disk fsync latency, so wrap bulk writes in `BEGIN` / `COMMIT` or call `insert_batch` or `bulk_insert`.
 
