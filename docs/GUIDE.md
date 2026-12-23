@@ -123,6 +123,10 @@ SquishDB picks the format from the file extension (`.csv`, `.tsv`, `.parquet`, `
 
 When importing into a new table from CSV or TSV, SquishDB infers `INTEGER`, `REAL`, or `TEXT` per column and keeps zero-padded strings (`01234`) and leading-plus strings (`+14155550199`) as `TEXT`. Create the table first to enforce your own schema. Empty unquoted fields import as `NULL`, quoted empty strings (`""`) import as empty `TEXT`, and `BLOB` values use the `\x` hex form.
 
+Export writes to a temporary `.squishdb-export-N.tmp` file in the destination directory, syncs it, and renames it over the destination. A failed export keeps the previous file. The destination directory must allow new files, and a killed process can leave the temporary file behind. Export rejects the source database, its sidecar files such as `-wal` and `.lock`, and links to them. Pipes and devices such as `/dev/stdout` get the bytes directly, so a failed export can leave partial output there.
+
+In Rust, `export_csv_file`, `arrow_io::export_arrow_file`, and `arrow_io::export_parquet_file` follow these rules. `export_csv`, `export_arrow`, and `export_parquet` accept any writer, and the caller must discard partial output after an error.
+
 CSV and TSV work in the default build with no extra crates. Parquet and Arrow IPC require optional Cargo features:
 
 ```bash

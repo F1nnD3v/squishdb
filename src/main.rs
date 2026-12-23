@@ -248,13 +248,13 @@ fn run_export(db_path: &Path, table: &str, dst: &Path, args: &[String]) -> Resul
         FileFormat::Csv | FileFormat::Tsv => squishdb::export_csv_file(&mut db, table, dst, &o.csv)?,
         #[cfg(feature = "arrow")]
         FileFormat::Arrow => {
-            squishdb::arrow_io::export_arrow(&mut db, table, std::fs::File::create(dst)?)?
+            squishdb::arrow_io::export_arrow_file(&mut db, table, dst)?
         }
         #[cfg(not(feature = "arrow"))]
         FileFormat::Arrow => return Err(feature_missing("Arrow")),
         #[cfg(feature = "parquet")]
         FileFormat::Parquet => {
-            squishdb::arrow_io::export_parquet(&mut db, table, std::fs::File::create(dst)?)?
+            squishdb::arrow_io::export_parquet_file(&mut db, table, dst)?
         }
         #[cfg(not(feature = "parquet"))]
         FileFormat::Parquet => return Err(feature_missing("Parquet")),

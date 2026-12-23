@@ -3,6 +3,7 @@ pub mod arrow_io;
 pub mod cache;
 pub mod csv_io;
 pub mod encoding;
+mod export_file;
 pub mod ffi;
 pub mod index;
 pub mod lock;
