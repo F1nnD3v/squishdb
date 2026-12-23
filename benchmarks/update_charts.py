@@ -171,6 +171,14 @@ def generate_storage_svg(v2, industry):
         f.write(svg)
 
 
+def speed_ratio(sqlite_ms: float, squish_ms: float) -> str:
+    if squish_ms <= 0 or sqlite_ms <= 0:
+        return "n/a"
+    if squish_ms <= sqlite_ms:
+        return f"{sqlite_ms / squish_ms:.2f}x faster"
+    return f"{squish_ms / sqlite_ms:.2f}x slower"
+
+
 def generate_speed_svg(v2, tp):
     gb_sq = v2["analytics"]["sqlite_ms"]
     gb_sh = v2["analytics"]["squish_ms"]
@@ -207,8 +215,8 @@ def generate_speed_svg(v2, tp):
     x_t2 = round(205.0 + t2 * px_per_ms, 1)
     x_t3 = round(205.0 + t3 * px_per_ms, 1)
 
-    gb_ratio = f"{gb_sq/gb_sh:.2f}x faster" if gb_sh > 0 else "n/a"
-    pt_ratio = f"{pt_sq/pt_sh:.2f}x faster" if pt_sh > 0 else "n/a"
+    gb_ratio = speed_ratio(gb_sq, gb_sh)
+    pt_ratio = speed_ratio(pt_sq, pt_sh)
 
     svg = f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 355" width="760" height="355" role="img" aria-label="Query latency and insert throughput comparison for SquishDB and SQLite">
   <defs>
