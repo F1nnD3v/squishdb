@@ -28,7 +28,7 @@ from export_memory import run_measured
 ROOT = Path(__file__).resolve().parent.parent
 TARGET = 512 << 20
 # Free space needed per source byte: the CSV source, its exported copy, the database, and the
-# sorted runs and the new file of VACUUM. 1 GiB needed 1.33. The rest is room for a merge with more
+# sorted runs and the new file of VACUUM. 1 GiB needed 1.9. The rest is room for a merge with more
 # passes, which can hold the runs twice.
 DISK_FACTOR = 3.0
 # Up to this size every query also runs without a limit, and both outputs must be the same.
