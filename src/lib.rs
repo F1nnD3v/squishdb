@@ -1,3 +1,4 @@
+pub mod advise;
 pub mod analyze;
 #[cfg(feature = "arrow")]
 pub mod arrow_io;
@@ -5,6 +6,7 @@ mod backup;
 pub mod cache;
 pub mod check;
 pub mod csv_io;
+mod disk_space;
 pub mod encoding;
 mod export_file;
 mod fault;
@@ -17,6 +19,7 @@ pub mod index;
 pub mod lock;
 mod memory;
 pub mod mvcc;
+pub mod optimize;
 pub mod parallel;
 pub mod pax;
 mod retention;
@@ -33,8 +36,8 @@ pub mod wal;
 
 pub use check::{check_database, CheckCounts, CheckFinding, CheckOutcome, CheckReport};
 pub use analyze::{
-    analyze_database, AnalyzeProblem, AnalyzeReport, CodecUse, ColumnCost, IndexCost, LogicalBytes,
-    TableCost,
+    analyze_database, analyze_database_with_advice, AnalyzeProblem, AnalyzeReport, CodecUse,
+    ColumnCost, IndexCost, LogicalBytes, TableCost,
 };
 pub use csv_io::{export_csv, export_csv_file, import_csv, CsvOptions, ImportReport};
 pub use mvcc::{MvccConnection, SharedDatabase};
@@ -77,6 +80,7 @@ use crate::wal::{WalFile, WalFrame, WalOp};
 
 #[derive(Debug, Clone)]
 pub struct DbOptions {
+    /// Rows per page. 0 means the default, as in the C and Python bindings.
     pub page_rows: usize,
     pub compression: CompressionProfile,
     /// When true, fsyncs WAL on every commit (SQLite FULL synchronous mode).
@@ -92,6 +96,14 @@ pub struct DbOptions {
     /// Estimated bytes of working memory that the statements of one handle may use. A statement
     /// that needs more fails with `Error::MemoryLimit`. The process uses more than this.
     pub memory_limit: Option<usize>,
+}
+
+impl DbOptions {
+    fn use_defaults_for_zero(&mut self) {
+        if self.page_rows == 0 {
+            self.page_rows = DEFAULT_PAGE_ROWS;
+        }
+    }
 }
 
 impl Default for DbOptions {
@@ -414,7 +426,8 @@ impl Database {
         Ok((db, wal_end))
     }
 
-    pub fn open_with_options<P: AsRef<Path>>(path: P, options: DbOptions) -> Result<Self> {
+    pub fn open_with_options<P: AsRef<Path>>(path: P, mut options: DbOptions) -> Result<Self> {
+        options.use_defaults_for_zero();
         let path_buf = path.as_ref().to_path_buf();
         let lock = OsFileLock::try_acquire(&path_buf, true)?;
         let (storage, catalog) = StorageFile::open(&path_buf)?;
@@ -475,8 +488,9 @@ impl Database {
     /// and skips unlocked checkpoint/WAL-removal in `Drop`.
     pub(crate) fn open_for_mvcc<P: AsRef<Path>>(
         path: P,
-        options: DbOptions,
+        mut options: DbOptions,
     ) -> Result<(Self, u64)> {
+        options.use_defaults_for_zero();
         let path_buf = path.as_ref().to_path_buf();
         let lock = OsFileLock::try_acquire(&path_buf, false)?;
         let (storage, catalog) = StorageFile::open(&path_buf)?;
@@ -5204,6 +5218,13 @@ impl Database {
     }
 
     pub fn vacuum(&mut self) -> Result<()> {
+        self.rewrite_file(None)
+    }
+
+    /// Writes a compacted copy of the database and replaces the file with it. With `changes`, only
+    /// the named tables get a new layout, every other table keeps its stored bytes, and the copy
+    /// must pass `vacuum::verify` before it replaces the original.
+    fn rewrite_file(&mut self, changes: Option<&vacuum::Changes>) -> Result<()> {
         self.require_writable()?;
         if self.active_tx.is_some() {
             return Err(Error::Sql(
@@ -5218,7 +5239,7 @@ impl Database {
         let _ = std::fs::remove_file(&tmp_path);
 
         let final_catalog = match self
-            .write_vacuum_file(&tmp_path)
+            .write_vacuum_file(&tmp_path, changes)
             .and_then(|_| self.storage.replace_from_temp(&tmp_path))
         {
             Ok(cat) => cat,
@@ -5246,7 +5267,11 @@ impl Database {
     }
 
     /// Writes and syncs a compacted copy of the committed rows, indexes, and catalog.
-    fn write_vacuum_file(&mut self, tmp_path: &Path) -> Result<()> {
+    fn write_vacuum_file(
+        &mut self,
+        tmp_path: &Path,
+        changes: Option<&vacuum::Changes>,
+    ) -> Result<()> {
         let mut new_storage = StorageFile::create_temp_for_vacuum(tmp_path)?;
         let mut new_catalog = Catalog::default();
         new_storage.superblock.next_table_id = self.storage.superblock.next_table_id;
@@ -5255,14 +5280,26 @@ impl Database {
         // Nothing below reads the caches, and a successful VACUUM empties them anyway.
         self.cache.clear();
         self.index_cache.clear();
+        let mut catalog = self.catalog.clone();
+        for (table, layout) in changes.into_iter().flatten() {
+            let t = self.find_table_idx(table).ok_or_else(|| {
+                Error::Schema(format!("No such table: '{}'", table))
+            })?;
+            catalog.tables[t].schema.cluster_by = layout.key.clone();
+        }
+        if changes.is_some() {
+            // Copied pages keep their ids, so new pages must not reuse one.
+            new_storage.superblock.next_page_id = self.storage.superblock.next_page_id;
+        }
         let source = vacuum::Source {
             path: &self.path,
-            catalog: &self.catalog,
+            catalog: &catalog,
             hot: &self.hot_buffers,
             pool: &self.pool,
             memory: &self.memory,
             page_rows: self.options.page_rows,
             profile,
+            changes,
         };
         vacuum::rebuild(&source, &mut new_storage, &mut new_catalog)?;
 
@@ -5270,7 +5307,11 @@ impl Database {
         // are ignored even if power fails between atomic file replacement and WAL truncation.
         new_storage.superblock.generation = self.storage.superblock.generation;
         new_storage.commit_catalog(&new_catalog, profile)?;
-        new_storage.mirror_superblock_both_slots()
+        new_storage.mirror_superblock_both_slots()?;
+        if changes.is_some() {
+            vacuum::verify(&source, tmp_path)?;
+        }
+        Ok(())
     }
 
     pub fn stats(&self) -> Result<DbStats> {

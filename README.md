@@ -98,9 +98,15 @@ printf '1\tAAPL\t100\n2\tMSFT\t50\n' > fills.tsv
 
 # Show which columns and indexes take the space, and decode 4 pages per table for codecs
 ./target/release/squishdb analyze ticks.sqdb --sample 4
+
+# Estimate which CLUSTER BY key makes a table smaller, for tables with at least 65,536 rows
+./target/release/squishdb analyze ticks.sqdb --table ticks --advise
+
+# Plan a smaller layout without changing the file. --out saves the plan, --apply rewrites the file
+./target/release/squishdb optimize ticks.sqdb --target size
 ```
 
-[docs/GUIDE.md](docs/GUIDE.md#storage-per-column) explains every figure in the `analyze` report, with a measured example.
+[docs/GUIDE.md](docs/GUIDE.md#storage-per-column) explains every figure in the `analyze` report, with a measured example. The [`--advise` section](docs/GUIDE.md#choosing-a-cluster-by-key) shows a plan next to a real rewrite. [Change a table's layout](docs/GUIDE.md#change-a-tables-layout) covers the targets of `optimize`, a measured telemetry example, and recovery.
 
 Parquet and Arrow IPC need an optional Cargo feature, so the default binary keeps its 13-crate dependency tree. Rebuild with `--features parquet` for both formats in pure Rust, or `--features parquet-zstd` to add Zstd Parquet pages with a C compiler:
 
@@ -232,7 +238,7 @@ See [docs/BINDINGS.md](docs/BINDINGS.md) for install commands, full CI status ma
 |---|---|---|---|
 | Typical binary size | ~1 MB C library | ~40 to 60 MB C++ library | ~3 MB pure-Rust binary (~1.5 MB compressed download, no C toolchain) |
 | Storage layout | 4 KB row-oriented B-tree pages | Columnar row groups (~122,880 rows) | Hybrid 16,384-row PAX-v4 columnar pages + compressed B-tree secondary indexes |
-| Disk footprint on structured data | Baseline (uncompressed pages) | Compact columnar files | 5.4x to 18.6x smaller than vacuumed SQLite on our benchmark suite (7.3x overall) |
+| Disk footprint on structured data | Baseline (uncompressed pages) | Compact columnar files | 5.4x to 18.7x smaller than vacuumed SQLite on our benchmark suite (7.3x overall) |
 | Direct SQLite migration | Native | Via SQLite scanner extension | Built-in `squishdb migrate` in pure Rust (no `libsqlite3`) |
 | Best fit | Heavy OLTP, random point updates, production reliability | Multi-GB OLAP, Parquet/CSV federation, complex analytical SQL | Embedded single-file archives, telemetry, market data, and local analytics where disk size and binary size matter |
 
@@ -266,7 +272,7 @@ A database lives in one `.sqdb` file with double-buffered A/B CRC32 superblocks,
 
 ## Benchmarks
 
-Measured against vacuumed SQLite C and Apache Parquet with Zstd level 9 on the same synthetic relational datasets. The timings come from one run on a 4 vCPU Linux cloud VM:
+Measured against vacuumed SQLite C and Apache Parquet with Zstd level 9 on the same synthetic relational datasets. The query and load timings come from one run on a 4 vCPU Linux cloud VM with an Intel Xeon at 2.10 GHz and 15 GiB of RAM:
 
 ![Disk size comparison on identical rows](docs/charts/storage-comparison.svg)
 
@@ -274,8 +280,8 @@ Measured against vacuumed SQLite C and Apache Parquet with Zstd level 9 on the s
 
 | Benchmark | SQLite C | Parquet (Zstd L9) | SquishDB v0.5 | Comparison |
 |---|---:|---:|---:|---:|
-| GROUP BY + SUM/AVG/COUNT (100k rows) | 19.78 ms, 9.21 MB | n/a | 1.68 ms, 1.16 MB | 11.75x faster, 7.97x smaller |
-| 200 random UUID lookups (40k rows, B-tree) | 1.95 ms, 4.64 MB | n/a | 18.83 ms, 2.41 MB | 9.64x slower, 1.93x smaller |
+| GROUP BY + SUM/AVG/COUNT (100k rows) | 24.57 ms, 9.21 MB | n/a | 2.39 ms, 1.16 MB | 10.29x faster, 7.97x smaller |
+| 200 random UUID lookups (40k rows, B-tree) | 1.92 ms, 4.64 MB | n/a | 21.86 ms, 2.41 MB | 11.40x slower, 1.93x smaller |
 | UUID B-tree index disk overhead (40k rows) | +1,752 KB | n/a | +932 KB | 1.88x smaller B-tree index |
 | Random 4 KB blobs (incompressible) | 8.80 MB | 7.85 MB | 7.81 MB | +0.58 B/row overhead |
 
@@ -299,9 +305,9 @@ Load time, median of three runs:
 
 | Dataset | Parquet write | Parquet sort and write | SquishDB load | SquishDB load with clustering |
 |---|---:|---:|---:|---:|
-| Multi-Device IoT (150k) | 97 ms | 120 ms | 142 ms | 237 ms |
-| JSON Logs (80k) | 152 ms | 176 ms | 203 ms | 354 ms |
-| E-Commerce (100k) | 139 ms | 181 ms | 222 ms | 407 ms |
+| Multi-Device IoT (150k) | 161 ms | 248 ms | 214 ms | 561 ms |
+| JSON Logs (80k) | 218 ms | 313 ms | 339 ms | 795 ms |
+| E-Commerce (100k) | 225 ms | 250 ms | 341 ms | 794 ms |
 <!-- row-order-tables:end -->
 
 Clustering cut the SquishDB IoT file by 49%. It made the SquishDB files for logs and orders 3% and 14% larger, because those rows arrive in ID and timestamp order and another sort order breaks up both columns.
@@ -316,12 +322,12 @@ Query timings are single runs on a 4-core Linux VM. After timing, `benchmarks/be
 
 ### Insert throughput
 
-Measured in release mode on a 4-vCPU Linux cloud VM:
+Measured in release mode in one run on the same 4 vCPU VM:
 
-- Single-row auto-commit with `sync_wal = true` (fsync per row) measured 10,919 rows/sec.
-- Single-row auto-commit with `sync_wal = false` (buffered WAL) measured 694,365 rows/sec.
-- Batched WAL transaction at 1,000 rows per `COMMIT` with `sync_wal = true` measured 394,090 rows/sec.
-- Direct bulk PAX-v4 load plus parallel Brotli checkpoint over 50,000 rows measured 2,285,597 rows/sec.
+- Single-row auto-commit with `sync_wal = true` (fsync per row) measured 8,800 rows/sec. Seven runs ranged from 5,350 to 11,889.
+- Single-row auto-commit with `sync_wal = false` (buffered WAL) measured 538,101 rows/sec.
+- Batched WAL transaction at 1,000 rows per `COMMIT` with `sync_wal = true` measured 792,500 rows/sec.
+- Direct bulk PAX-v4 load plus parallel Brotli checkpoint over 50,000 rows measured 1,347,934 rows/sec.
 
 Single-row fsynced writes are bound by disk fsync latency, so wrap bulk writes in `BEGIN` / `COMMIT` or call `insert_batch` or `bulk_insert`.
 

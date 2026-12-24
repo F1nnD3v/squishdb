@@ -29,7 +29,12 @@ fn print_usage() {
     eprintln!("  squishdb stats <file.sqdb>                            Show storage, index & cache stats");
     eprintln!("  squishdb check <file.sqdb> [--full] [--json]          Verify a database or backup without changing it");
     eprintln!("  squishdb analyze <file.sqdb> [--table T] [--sample N] [--json]");
+    eprintln!("                   [--advise [--seed N] [--where EXPR]] Suggest a CLUSTER BY key");
     eprintln!("                                                        Report storage bytes per column without changing the file");
+    eprintln!("  squishdb optimize <file.sqdb> --target size|speed|balanced [--table T] [--query SQL]");
+    eprintln!("                    [--sample N] [--seed N] [--out PLAN] [--json]");
+    eprintln!("                                                        Plan a smaller or faster layout, change nothing");
+    eprintln!("  squishdb optimize <file.sqdb> --apply PLAN [--json]   Rewrite the file as the reviewed plan says");
     eprintln!("  squishdb migrate <src.sqlite> <dst.sqdb> [--profile P] [--cluster tbl:c1,c2] [--threads N]");
     eprintln!("                   [--verify]                           Migrate SQLite 3 file directly to .sqdb");
     eprintln!("  squishdb import <file.sqdb> <src> --table T [--format F] [--delimiter C] [--no-header]");
@@ -310,6 +315,7 @@ fn run_check(path: &Path, args: &[String]) -> Result<()> {
 /// Exits with 2 if a page, chunk, or extent is damaged. An `Err` becomes exit code 1.
 fn run_analyze(path: &Path, args: &[String]) -> Result<()> {
     let (mut table, mut sample, mut json) = (None, None, false);
+    let (mut advise, mut advice) = (false, squishdb::advise::AdviseOptions::default());
     let mut args = args.iter();
     while let Some(flag) = args.next() {
         let mut value = || {
@@ -327,11 +333,30 @@ fn run_analyze(path: &Path, args: &[String]) -> Result<()> {
                     ))
                 })?);
             }
+            "--advise" => advise = true,
+            "--seed" => {
+                let v = value()?;
+                advice.seed = v
+                    .parse()
+                    .map_err(|_| Error::InvalidData(format!("Invalid --seed value: '{}'", v)))?;
+            }
+            "--where" => advice.predicates.push(value()?.clone()),
             "--json" => json = true,
             _ => return Err(Error::InvalidData(format!("Unknown analyze option: '{}'", flag))),
         }
     }
-    let report = squishdb::analyze_database(path, table, sample)?;
+    if !advise && (advice.seed != 0 || !advice.predicates.is_empty()) {
+        return Err(Error::InvalidData("--seed and --where need --advise".into()));
+    }
+    if table.is_none() && !advice.predicates.is_empty() {
+        return Err(Error::InvalidData("--where needs --table".into()));
+    }
+    let report = if advise {
+        advice.sample_pages = sample.map_or(0, NonZeroUsize::get);
+        squishdb::analyze_database_with_advice(path, table, sample, &advice)?
+    } else {
+        squishdb::analyze_database(path, table, sample)?
+    };
     if json {
         println!("{}", report.to_json());
     } else {
@@ -339,6 +364,84 @@ fn run_analyze(path: &Path, args: &[String]) -> Result<()> {
     }
     if !report.problems.is_empty() {
         std::process::exit(2);
+    }
+    Ok(())
+}
+
+/// Without `--apply` this only plans. `--apply` takes nothing but a plan file, so the rewrite is the
+/// one that the user reviewed.
+fn run_optimize(path: &Path, args: &[String]) -> Result<()> {
+    use squishdb::optimize::{apply_to_database, plan_database, OptimizeOptions, OptimizePlan, Target};
+
+    let (mut target, mut table, mut out, mut apply) = (None, None, None, None);
+    let (mut queries, mut sample_pages, mut seed, mut json) = (Vec::new(), None, None, false);
+    let mut args = args.iter();
+    while let Some(flag) = args.next() {
+        let mut value = || {
+            args.next()
+                .ok_or_else(|| Error::InvalidData(format!("Missing value for {}", flag)))
+        };
+        let number = |v: &String| {
+            v.parse::<u64>()
+                .map_err(|_| Error::InvalidData(format!("Invalid {} value: '{}'", flag, v)))
+        };
+        match flag.as_str() {
+            "--target" => target = Some(Target::parse(value()?)?),
+            "--table" => table = Some(value()?.clone()),
+            "--query" => queries.push(value()?.clone()),
+            "--sample" => {
+                let v = value()?;
+                let pages = v.parse::<NonZeroUsize>().map_err(|_| {
+                    Error::InvalidData(format!("Invalid --sample value: '{}'", v))
+                })?;
+                sample_pages = Some(pages.get());
+            }
+            "--seed" => seed = Some(number(value()?)?),
+            "--out" => out = Some(value()?),
+            "--apply" => apply = Some(value()?),
+            "--json" => json = true,
+            _ => return Err(Error::InvalidData(format!("Unknown optimize option: '{}'", flag))),
+        }
+    }
+    if let Some(file) = apply {
+        let planning = target.is_some() || table.is_some() || out.is_some() || !queries.is_empty();
+        if planning || sample_pages.is_some() || seed.is_some() {
+            return Err(Error::InvalidData("--apply takes no option except --json".into()));
+        }
+        let plan = OptimizePlan::from_json(&std::fs::read_to_string(file)?)?;
+        let report = apply_to_database(path, &plan)?;
+        if json {
+            println!("{}", report.to_json());
+        } else {
+            println!("{}", report);
+        }
+        return Ok(());
+    }
+    let options = OptimizeOptions {
+        target: target.ok_or_else(|| {
+            Error::InvalidData("optimize needs --target size|speed|balanced or --apply PLAN".into())
+        })?,
+        table,
+        queries,
+        sample_pages: sample_pages.unwrap_or(0),
+        seed: seed.unwrap_or(0),
+    };
+    let plan = plan_database(path, &options)?;
+    if let Some(file) = out {
+        // `create_new` cannot overwrite a database or an earlier plan.
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(file)?;
+        f.write_all(plan.to_json().as_bytes())?;
+    }
+    if json {
+        println!("{}", plan.to_json());
+        return Ok(());
+    }
+    println!("{}", plan);
+    if plan.changes_layout() {
+        match out {
+            Some(file) => println!("To apply it: squishdb optimize {} --apply {}", path.display(), file),
+            None => println!("To apply a plan, save it with --out PLAN and run optimize with --apply PLAN."),
+        }
     }
     Ok(())
 }
@@ -783,6 +886,13 @@ fn main() {
                 std::process::exit(1);
             }
             run_check(Path::new(&args[2]), &args[3..])
+        }
+        "optimize" => {
+            if args.len() < 3 {
+                print_usage();
+                std::process::exit(1);
+            }
+            run_optimize(Path::new(&args[2]), &args[3..])
         }
         "analyze" => {
             if args.len() < 3 {

@@ -21,7 +21,7 @@ const MAX_RPC_LINE_BYTES: usize = 64 * 1024 * 1024; // 64 MiB per request line
 // ============================================================================
 
 #[derive(Debug, Clone)]
-enum Json {
+pub(crate) enum Json {
     Null,
     Bool(bool),
     Int(i64),
@@ -29,6 +29,19 @@ enum Json {
     Str(String),
     Arr(Vec<Json>),
     Obj(HashMap<String, Json>),
+}
+
+impl Json {
+    /// Parses a document that holds exactly one value.
+    pub(crate) fn parse(text: &str) -> Result<Json> {
+        let mut parser = JsonParser::new(text);
+        let value = parser.parse_value()?;
+        parser.skip_ws();
+        if parser.pos < text.len() {
+            return Err(Error::InvalidData("Trailing data after the JSON value".into()));
+        }
+        Ok(value)
+    }
 }
 
 struct JsonParser<'a> {

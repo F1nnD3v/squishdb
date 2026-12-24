@@ -247,7 +247,12 @@ const SNAPSHOT_OBJECT: &str = "stable snapshot";
 /// Damage is reported in the `CheckReport`. An `Err` means that the check could not run, for
 /// example because a writer holds the database or the file format is unsupported.
 pub fn check_database<P: AsRef<Path>>(path: P, full: bool) -> Result<CheckReport> {
-    Snapshot::open(path.as_ref())?.check(full)
+    Snapshot::open(path.as_ref(), true)?.check(full)
+}
+
+/// Full check of a file that only the caller knows about, without creating lock files beside it.
+pub(crate) fn check_private_file(path: &Path) -> Result<CheckReport> {
+    Snapshot::open(path, false)?.check(true)
 }
 
 enum Slot {
@@ -344,7 +349,7 @@ fn read_head(path: &Path) -> Result<Vec<u8>> {
 }
 
 impl Snapshot {
-    fn open(path: &Path) -> Result<Self> {
+    fn open(path: &Path, lock_files: bool) -> Result<Self> {
         // Look before locking, so a mistyped path does not leave lock files behind.
         if !std::fs::metadata(path)?.is_file() {
             return Err(Error::InvalidData(format!(
@@ -353,11 +358,15 @@ impl Snapshot {
             )));
         }
         // Backups can sit on read-only media, where the lock file cannot be created.
-        let shared = |lock_path: PathBuf| match OsFileLock::try_acquire_path(lock_path, path, false)
-        {
-            Ok(l) => Ok(Some(l)),
-            Err(Error::Io(_)) => Ok(None),
-            Err(e) => Err(e),
+        let shared = |lock_path: PathBuf| {
+            if !lock_files {
+                return Ok(None);
+            }
+            match OsFileLock::try_acquire_path(lock_path, path, false) {
+                Ok(l) => Ok(Some(l)),
+                Err(Error::Io(_)) => Ok(None),
+                Err(e) => Err(e),
+            }
         };
         let lock = shared(OsFileLock::lock_path_for(path))?;
         let mut snap_name = path.as_os_str().to_os_string();
@@ -1102,7 +1111,7 @@ mod tests {
     #[test]
     fn checkpoints_during_the_check_leave_the_snapshot_verifiable() {
         let (path, db) = shared_db("locked");
-        let snapshot = Snapshot::open(&path).unwrap();
+        let snapshot = Snapshot::open(&path, true).unwrap();
         for i in 1..4 {
             insert(&db, i * 40);
             db.connect().execute(&format!("DELETE FROM t WHERE id = {};", i)).unwrap();
@@ -1125,7 +1134,7 @@ mod tests {
     fn a_change_without_locks_makes_the_check_incomplete() {
         let (path, db) = shared_db("unlocked");
         for full in [false, true] {
-            let mut snapshot = Snapshot::open(&path).unwrap();
+            let mut snapshot = Snapshot::open(&path, true).unwrap();
             snapshot.locked = false;
             insert(&db, if full { 1000 } else { 2000 });
             let r = snapshot.check(full).unwrap();

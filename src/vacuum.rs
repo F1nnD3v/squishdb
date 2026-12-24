@@ -9,13 +9,17 @@ use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
+use std::hash::Hasher;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use crate::index::{btree_entry_bytes, cmp_key_tuple, BTreeLeafEntry, IndexEntry, INDEX_BLOCK_ENTRIES};
+use crate::index::{
+    btree_entry_bytes, cmp_key_tuple, BTreeLeafEntry, IndexEntry, IndexKind, INDEX_BLOCK_ENTRIES,
+};
 use crate::memory::{page_chunks, row_bytes, MemoryBudget, PAGE_BYTES};
+use crate::optimize::Layout;
 use crate::parallel::ParallelPool;
 use crate::pax::{encode_pax_page, CompressionProfile};
 use crate::scan::decoded_bytes;
@@ -63,6 +67,21 @@ pub(crate) struct Source<'a> {
     pub memory: &'a MemoryBudget,
     pub page_rows: usize,
     pub profile: CompressionProfile,
+    /// `None` rebuilds every table with `profile`.
+    pub changes: Option<&'a Changes>,
+}
+
+/// New layouts by lowercase table name.
+pub(crate) type Changes = HashMap<String, Layout>;
+
+impl Source<'_> {
+    /// Profile for a table that the rebuild encodes again, or `None` if it copies the stored bytes.
+    fn rebuild_profile(&self, table: &str) -> Option<CompressionProfile> {
+        match self.changes {
+            None => Some(self.profile),
+            Some(changes) => changes.get(&table.to_ascii_lowercase()).map(|l| l.profile),
+        }
+    }
 }
 
 /// Writes every live row and a fresh copy of every index to `out` and adds them to `catalog`.
@@ -83,6 +102,10 @@ pub(crate) fn rebuild(src: &Source, out: &mut StorageFile, catalog: &mut Catalog
 
     for table in &src.catalog.tables {
         let schema = &table.schema;
+        let Some(profile) = src.rebuild_profile(&schema.name) else {
+            catalog.tables.push(copy_table(src, table, out)?.into());
+            continue;
+        };
         let hot = src.hot.get(&schema.name.to_ascii_lowercase());
         let hot = hot.into_iter().flat_map(|h| h.iter());
         let mut pages = PageBuilder {
@@ -99,6 +122,7 @@ pub(crate) fn rebuild(src: &Source, out: &mut StorageFile, catalog: &mut Catalog
                 .collect(),
             budget,
             page_bytes: src.memory.share(PAGE_BYTES),
+            profile,
             rows: Vec::new(),
             bytes: 0,
             last_page: (0, 0),
@@ -144,14 +168,146 @@ pub(crate) fn rebuild(src: &Source, out: &mut StorageFile, catalog: &mut Catalog
         }.into());
     }
 
-    for ix in indexes {
-        catalog.indexes.push(ix.finish(out, src.profile)?.into());
+    for (ix, old) in indexes.into_iter().zip(&src.catalog.indexes) {
+        let entry = match src.rebuild_profile(&old.table_name) {
+            Some(profile) => ix.finish(out, profile)?,
+            None => copy_index(src, old, out)?,
+        };
+        catalog.indexes.push(entry.into());
     }
     step(Step::Built)
 }
 
+/// Copies the stored pages of a table. Page ids and deleted slots stay as they are.
+fn copy_table(src: &Source, table: &TableEntry, out: &mut StorageFile) -> Result<TableEntry> {
+    if src.hot.get(&table.schema.name.to_ascii_lowercase()).is_some_and(|h| !h.is_empty()) {
+        return Err(Error::InvalidData("Checkpoint buffered rows before a rewrite".into()));
+    }
+    let mut from = File::open(src.path)?;
+    let mut table = table.clone();
+    for page in &mut table.pages {
+        page.offset = out.append_copy(&mut from, page.offset, page.stored_len, page.crc32)?;
+    }
+    Ok(table)
+}
+
+fn copy_index(src: &Source, old: &IndexEntry, out: &mut StorageFile) -> Result<IndexEntry> {
+    let mut from = File::open(src.path)?;
+    let mut ix = old.clone();
+    for b in &mut ix.blocks {
+        b.offset = out.append_copy(&mut from, b.offset, b.stored_len, b.crc32)?;
+    }
+    for b in &mut ix.btree_blocks {
+        b.offset = out.append_copy(&mut from, b.offset, b.stored_len, b.crc32)?;
+    }
+    Ok(ix)
+}
+
+/// Reads the finished copy at `tmp` back and compares it with the source: checksums, zone maps and
+/// index entries through the full `check`, then schemas, index definitions, and the rowid and
+/// values of every row in the tables that got a new layout.
+pub(crate) fn verify(src: &Source, tmp: &Path) -> Result<()> {
+    let differs = |what: String| Error::Corruption(format!("The rewritten copy is wrong: {}", what));
+    let report = crate::check::check_private_file(tmp)?;
+    if report.outcome() != crate::check::CheckOutcome::Verified {
+        let first = report.problems.iter().chain(&report.skipped).next();
+        return Err(differs(first.map_or_else(String::new, |f| format!("{}: {}", f.object, f.detail))));
+    }
+    let (_, catalog) = StorageFile::open_readonly(tmp)?;
+    if catalog.tables.len() != src.catalog.tables.len()
+        || catalog.indexes.len() != src.catalog.indexes.len()
+    {
+        return Err(differs("a table or an index is missing".into()));
+    }
+    for (new, old) in catalog.indexes.iter().zip(&src.catalog.indexes) {
+        let definition = |i: &IndexEntry| {
+            (i.name.clone(), i.table_name.clone(), i.columns.clone(), i.desc.clone(), i.kind, i.unique)
+        };
+        if definition(new) != definition(old) {
+            return Err(differs(format!("index '{}' changed", old.name)));
+        }
+    }
+    let copy = Source { path: tmp, catalog: &catalog, ..*src };
+    for (new, old) in catalog.tables.iter().zip(&src.catalog.tables) {
+        if new.schema != old.schema {
+            return Err(differs(format!("the schema of table '{}' changed", old.schema.name)));
+        }
+        // The full check covered the checksums of pages that were copied.
+        if src.rebuild_profile(&old.schema.name).is_some()
+            && row_sum(&copy, new)? != row_sum(src, old)?
+        {
+            return Err(differs(format!("the rows of table '{}' changed", old.schema.name)));
+        }
+    }
+    Ok(())
+}
+
+/// Count and order-independent sum of the hashes of all live rows, rowids included.
+fn row_sum(src: &Source, table: &TableEntry) -> Result<(u64, u64)> {
+    let pages: Vec<&PageMeta> = table.pages.iter().map(|p| &**p).collect();
+    let (mut count, mut sum, mut buf) = (0u64, 0u64, Vec::new());
+    for_each_page(src, &table.schema, &pages, src.memory.share(budget_bytes()), |rows| {
+        for row in rows {
+            buf.clear();
+            row.write(&mut buf);
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            hasher.write(&buf);
+            count += 1;
+            sum = sum.wrapping_add(hasher.finish());
+        }
+        Ok(())
+    })?;
+    Ok((count, sum))
+}
+
+/// Estimated size of the sort files that a rebuild of `rows` rows writes: one row sort if `sorts`
+/// is true, and one sort per entry of `indexes`, which holds the key columns and the kind.
+/// `total_indexes` is the number of indexes in the database, which share one budget.
+pub(crate) fn sort_file_bytes(
+    memory: &MemoryBudget,
+    sample: &[Row],
+    rows: u64,
+    sorts: bool,
+    indexes: &[(Vec<usize>, IndexKind)],
+    total_indexes: usize,
+) -> u64 {
+    fn spill<T: Spill>(items: impl Iterator<Item = T>, scale: f64, budget: usize) -> f64 {
+        let (mut held, mut stored, mut buf) = (0usize, 0usize, Vec::new());
+        for item in items {
+            held += item.mem_bytes();
+            buf.clear();
+            item.write(&mut buf);
+            stored += buf.len();
+        }
+        match held as f64 * scale / budget as f64 {
+            runs if runs <= 1.0 => 0.0,
+            // A merge holds one block of 1/256 budget per run in a quarter of the budget.
+            runs if runs <= 64.0 => stored as f64 * scale,
+            _ => 2.0 * stored as f64 * scale,
+        }
+    }
+    if sample.is_empty() {
+        return 0;
+    }
+    let scale = rows as f64 / sample.len() as f64;
+    let budget = memory.share(budget_bytes());
+    let mut bytes = if sorts { spill(sample.iter().cloned(), scale, budget) } else { 0.0 };
+    let budget = budget / total_indexes.max(1);
+    for (cols, kind) in indexes {
+        let slots = sample.iter().zip(0u32..);
+        bytes += match kind {
+            IndexKind::Hash => spill(slots.map(|(_, i)| (u64::MAX, rows, i)), scale, budget),
+            IndexKind::BTree => {
+                let key = |r: &Row| cols.iter().map(|&c| r.values[c].clone()).collect::<Vec<_>>();
+                spill(slots.map(|(r, i)| -> BTreeLeafEntry { (key(r), rows, i) }), scale, budget)
+            }
+        };
+    }
+    bytes as u64
+}
+
 /// Returns the pages by ascending rowid if the table has no cluster key and no two pages overlap.
-fn pages_in_rowid_order<'p>(
+pub(crate) fn pages_in_rowid_order<'p>(
     schema: &TableSchema,
     live: &[&'p PageMeta],
 ) -> Option<Vec<&'p PageMeta>> {
@@ -225,6 +381,7 @@ struct PageBuilder<'a, 'f> {
     budget: usize,
     /// A page ends early once its rows take this much memory.
     page_bytes: usize,
+    profile: CompressionProfile,
     rows: Vec<Row>,
     bytes: usize,
     /// Rows and bytes of the page that is not full yet, at the end of `rows`.
@@ -253,7 +410,7 @@ impl PageBuilder<'_, '_> {
     fn flush(&mut self) -> Result<()> {
         let chunks = page_chunks(&self.rows, self.src.page_rows, self.page_bytes);
         let encoded = self.src.pool.execute_indexed(&chunks, |_, chunk| {
-            encode_pax_page(self.schema, chunk, self.src.profile)
+            encode_pax_page(self.schema, chunk, self.profile)
         });
         for (chunk, page) in chunks.into_iter().zip(encoded) {
             let meta = self.out.write_encoded_pax_page(page?)?;
