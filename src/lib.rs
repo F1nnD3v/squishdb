@@ -1,8 +1,13 @@
 #[cfg(feature = "arrow")]
 pub mod arrow_io;
+mod backup;
 pub mod cache;
+pub mod check;
 pub mod csv_io;
 pub mod encoding;
+mod fault;
+#[cfg(test)]
+mod fault_tests;
 pub mod ffi;
 pub mod index;
 pub mod lock;
@@ -18,6 +23,7 @@ pub mod types;
 pub mod vector;
 pub mod wal;
 
+pub use check::{check_database, CheckCounts, CheckFinding, CheckOutcome, CheckReport};
 pub use csv_io::{export_csv, export_csv_file, import_csv, CsvOptions, ImportReport};
 pub use mvcc::{MvccConnection, SharedDatabase};
 pub use sqlite_import::{migrate_sqlite, MigrateOptions, MigrationReport};
@@ -32,7 +38,7 @@ use crate::index::{
     cmp_key_tuple, hash_key_tuple, hash_value, BTreeLeafEntry, BTreeScanSpec, IndexBlockCache,
     IndexEntry, IndexKind, RangeBound, INDEX_BLOCK_ENTRIES,
 };
-use crate::lock::{atomic_replace_file, OsFileLock};
+use crate::lock::OsFileLock;
 use crate::parallel::ParallelPool;
 use crate::pax::{encode_pax_page, CompressionProfile, DEFAULT_PAGE_ROWS};
 use crate::shared::{HotRows, Shared};
@@ -51,7 +57,7 @@ use crate::types::{
 use crate::vector::{
     ColumnBatch, ColumnVector, VecAggKind, VecFilter, VecGroupKey, VectorGroupTable,
 };
-use crate::wal::{WalFile, WalOp};
+use crate::wal::{WalFile, WalFrame, WalOp};
 
 #[derive(Debug, Clone)]
 pub struct DbOptions {
@@ -336,7 +342,7 @@ impl Database {
         };
         let (storage, catalog) = StorageFile::open_readonly(&path_buf)?;
         let mut wal = WalFile::open_readonly(&path_buf)?;
-        let frames = wal.read_frames(storage.superblock.generation)?;
+        let frames = wal.read_frames(&storage.superblock)?;
         let options = DbOptions::default();
         let pool = ParallelPool::new(options.parallel_workers);
 
@@ -356,7 +362,8 @@ impl Database {
             foreign_keys_enabled: true,
             active_tx: None,
             next_internal_sp: 0,
-            dirty: false,
+            // The base file lacks the replayed WAL frames, so `backup_to` must refuse.
+            dirty: !frames.is_empty(),
             stmt_now: None,
             _mvcc_snap_lock: mvcc_snap_lock,
             _lock: Some(lock),
@@ -377,7 +384,7 @@ impl Database {
         let lock = OsFileLock::try_acquire(&path_buf, true)?;
         let (storage, catalog) = StorageFile::open(&path_buf)?;
         let mut wal = WalFile::open(&path_buf)?;
-        let (frames, wal_offset) = wal.read_frames_from(storage.superblock.generation, 0)?;
+        let (frames, wal_offset) = wal.read_frames_from(&storage.superblock, 0)?;
         if frames.is_empty() && wal.file_len() > 0 {
             // All WAL frames were strictly older than current_gen (or corrupt); reset stale WAL.
             wal.truncate_to(0)?;
@@ -435,11 +442,10 @@ impl Database {
         let lock = OsFileLock::try_acquire(&path_buf, false)?;
         let (storage, catalog) = StorageFile::open(&path_buf)?;
         let mut wal = WalFile::open(&path_buf)?;
-        let (frames, mut wal_offset) = wal.read_frames_from(storage.superblock.generation, 0)?;
-        if frames.is_empty() && wal.file_len() > 0 {
-            wal.truncate_to(0)?;
-            wal_offset = 0;
-        } else if wal.file_len() > wal_offset {
+        let (frames, wal_offset) = wal.read_frames_from(&storage.superblock, 0)?;
+        // Keep frames older than the last checkpoint. Another process may hold an offset
+        // behind them, and commits that reuse those bytes would look like a torn tail to it.
+        if wal.file_len() > wal_offset {
             wal.truncate_to(wal_offset)?;
         }
         let cache_cap = options.cache_pages;
@@ -496,7 +502,9 @@ impl Database {
     ) -> Result<()> {
         let disk_gen = StorageFile::read_latest_generation(&self.path)?;
         let cur_wal_len = self.wal.file_len();
+        self.wal.cancel_rollback();
         if force_reload
+            || self.storage.stopped
             || disk_gen != self.storage.superblock.generation
             || cur_wal_len < *wal_offset
         {
@@ -508,29 +516,33 @@ impl Database {
             self.index_cache.clear();
             let (frames, new_off) = self
                 .wal
-                .read_frames_from(self.storage.superblock.generation, 0)?;
-            for frame in frames {
-                for op in frame.ops {
-                    self.apply_wal_op_in_memory(op)?;
-                }
-            }
+                .read_frames_from(&self.storage.superblock, 0)?;
+            self.replay_mvcc_frames(frames)?;
             *wal_offset = new_off;
             self.dirty = !self.hot_buffers.is_empty();
         } else if cur_wal_len > *wal_offset {
             let (frames, new_off) = self
                 .wal
-                .read_frames_from(self.storage.superblock.generation, *wal_offset)?;
-            for frame in frames {
-                for op in frame.ops {
-                    self.apply_wal_op_in_memory(op)?;
-                }
-            }
-            if allow_wal_truncate && cur_wal_len > new_off {
-                let _ = self.wal.truncate_to(new_off);
-            }
+                .read_frames_from(&self.storage.superblock, *wal_offset)?;
+            self.replay_mvcc_frames(frames)?;
             *wal_offset = new_off;
             if !self.hot_buffers.is_empty() {
                 self.dirty = true;
+            }
+        }
+        // Recovery stops at a torn frame, so a commit must never land behind one.
+        if allow_wal_truncate && self.wal.file_len() > *wal_offset {
+            self.wal.truncate_to(*wal_offset)?;
+        }
+        Ok(())
+    }
+
+    fn replay_mvcc_frames(&mut self, frames: Vec<WalFrame>) -> Result<()> {
+        for op in frames.into_iter().flat_map(|f| f.ops) {
+            if let Err(e) = self.apply_wal_op_in_memory(op) {
+                // Part of the tail is applied. Reload from disk instead of applying it twice.
+                self.storage.stopped = true;
+                return Err(e);
             }
         }
         Ok(())
@@ -548,8 +560,8 @@ impl Database {
         self.storage.superblock.generation
     }
 
-    pub(crate) fn maybe_auto_checkpoint_mvcc(&mut self) -> Result<()> {
-        self.maybe_auto_checkpoint()
+    pub(crate) fn maybe_auto_checkpoint_mvcc(&mut self) {
+        self.maybe_auto_checkpoint();
     }
 
     /// Returns the parts of a new MVCC snapshot. The catalog and buffered rows stay shared with
@@ -639,17 +651,22 @@ impl Database {
     }
 
     /// Atomically validates and applies a committing MVCC transaction's WAL ops onto the
-    /// canonical committed database, returning the final applied ops (with any remapped auto-rowids).
-    pub(crate) fn apply_mvcc_commit_ops(&mut self, ops: Vec<WalOp>) -> Result<Vec<WalOp>> {
+    /// canonical committed database. `before_wal` receives the final ops (with any remapped
+    /// auto-rowids) after validation and before the WAL append that commits them.
+    pub(crate) fn apply_mvcc_commit_ops(
+        &mut self,
+        ops: Vec<WalOp>,
+        before_wal: impl FnOnce(&[WalOp]) -> Result<()>,
+    ) -> Result<()> {
         self.require_writable()?;
         if ops.is_empty() {
-            return Ok(Vec::new());
+            return Ok(());
         }
         let saved_catalog = self.catalog.clone();
         let saved_hot = self.hot_buffers.clone();
         let saved_next_table_id = self.storage.superblock.next_table_id;
 
-        let res: Result<Vec<WalOp>> = (|| {
+        let res: Result<()> = (|| {
             let mut applied = Vec::with_capacity(ops.len());
             let mut deleted_parent_tables: Vec<(String, Vec<Row>)> = Vec::new();
             let mut rowid_remap: HashMap<String, HashMap<i64, i64>> = HashMap::new();
@@ -1020,18 +1037,18 @@ impl Database {
                 }
             }
 
+            before_wal(&applied)?;
             self.wal.append_frame(
                 self.storage.superblock.generation,
                 &applied,
                 self.options.sync_wal,
-            )?;
-            Ok(applied)
+            )
         })();
 
         match res {
-            Ok(applied) => {
+            Ok(()) => {
                 self.dirty = true;
-                Ok(applied)
+                Ok(())
             }
             Err(e) => {
                 self.catalog = saved_catalog;
@@ -1095,9 +1112,16 @@ impl Database {
         self.pool.worker_count()
     }
 
+    /// True after a storage error that left this handle out of step with the file.
+    pub(crate) fn needs_reopen(&self) -> bool {
+        self.storage.stopped
+    }
+
     fn require_writable(&self) -> Result<()> {
         if self.read_only {
             Err(Error::Sql("Database is opened read-only".into()))
+        } else if self.storage.stopped {
+            Err(self.storage.stopped_error())
         } else {
             Ok(())
         }
@@ -1355,7 +1379,7 @@ impl Database {
                 return Err(e);
             }
             self.dirty = true;
-            self.maybe_auto_checkpoint()?;
+            self.maybe_auto_checkpoint();
         }
         Ok(())
     }
@@ -1446,7 +1470,7 @@ impl Database {
     }
 
     pub fn is_dirty(&self) -> bool {
-        self.dirty
+        self.dirty && !self.read_only
     }
 
     pub fn in_transaction(&self) -> bool {
@@ -1470,23 +1494,46 @@ impl Database {
                 self.options.sync_wal,
             )?;
             self.dirty = true;
-            self.maybe_auto_checkpoint()?;
+            self.maybe_auto_checkpoint();
         }
         Ok(())
+    }
+
+    /// Copies the state that a DDL statement changes before its WAL append.
+    /// Returns `None` inside a transaction, where `commit` restores the state.
+    fn autocommit_snapshot(&self) -> Option<(Shared<Catalog>, HotBuffers)> {
+        self.active_tx
+            .is_none()
+            .then(|| (self.catalog.clone(), self.hot_buffers.clone()))
+    }
+
+    fn record_ddl(
+        &mut self,
+        op: WalOp,
+        before: Option<(Shared<Catalog>, HotBuffers)>,
+    ) -> Result<()> {
+        let res = self.record_wal_op(op);
+        if let (Err(_), Some((catalog, hot))) = (&res, before) {
+            self.catalog = catalog;
+            self.hot_buffers = hot;
+            self.cache.clear();
+        }
+        res
     }
 
     fn total_hot_rows(&self) -> usize {
         self.hot_buffers.values().map(|v| v.len()).sum()
     }
 
-    fn maybe_auto_checkpoint(&mut self) -> Result<()> {
+    /// Runs after a commit is in the WAL, so a failed checkpoint must not fail the commit.
+    /// The rows stay in the WAL and the next commit or `checkpoint` call tries again.
+    fn maybe_auto_checkpoint(&mut self) {
         if !self.mvcc_sandbox
             && self.active_tx.is_none()
             && self.total_hot_rows() >= self.options.auto_checkpoint_rows
         {
-            self.checkpoint()?;
+            let _ = self.checkpoint();
         }
-        Ok(())
     }
 
     // ========================================================================
@@ -1653,6 +1700,7 @@ impl Database {
         };
         self.validate_table_constraints_ddl(&schema)?;
 
+        let before = self.autocommit_snapshot();
         self.storage.superblock.next_table_id += 1;
         self.catalog.tables.push(TableEntry {
             schema: schema.clone(),
@@ -1663,8 +1711,7 @@ impl Database {
         } else {
             WalOp::CreateTableV5(schema)
         };
-        self.record_wal_op(wal_op)?;
-        Ok(())
+        self.record_ddl(wal_op, before)
     }
 
     pub fn add_column(&mut self, table_name: &str, column: ColumnDef) -> Result<()> {
@@ -1781,6 +1828,7 @@ impl Database {
 
         let canonical = self.catalog.tables[idx].schema.name.clone();
         let key = canonical.to_ascii_lowercase();
+        let before = self.autocommit_snapshot();
         self.catalog.tables[idx].schema = candidate_schema;
         if let Some(hot) = self.hot_buffers.get_mut(&key) {
             for r in hot.iter_mut() {
@@ -1803,8 +1851,7 @@ impl Database {
                 foreign_keys,
             }
         };
-        self.record_wal_op(wal_op)?;
-        Ok(())
+        self.record_ddl(wal_op, before)
     }
 
     fn apply_drop_column_core(
@@ -1948,13 +1995,15 @@ impl Database {
         if_exists: bool,
     ) -> Result<bool> {
         self.require_writable()?;
+        let before = self.autocommit_snapshot();
         if let Some((canonical_table, canonical_col)) =
             self.apply_drop_column_core(table_name, column_name, if_exists)?
         {
-            self.record_wal_op(WalOp::DropColumn {
+            let op = WalOp::DropColumn {
                 table_name: canonical_table,
                 column_name: canonical_col,
-            })?;
+            };
+            self.record_ddl(op, before)?;
             Ok(true)
         } else {
             Ok(false)
@@ -2060,14 +2109,15 @@ impl Database {
         new_name: &str,
     ) -> Result<()> {
         self.require_writable()?;
+        let before = self.autocommit_snapshot();
         let (canonical_table, canonical_old) =
             self.apply_rename_column_core(table_name, old_name, new_name)?;
-        self.record_wal_op(WalOp::RenameColumn {
+        let op = WalOp::RenameColumn {
             table_name: canonical_table,
             old_name: canonical_old,
             new_name: new_name.to_string(),
-        })?;
-        Ok(())
+        };
+        self.record_ddl(op, before)
     }
 
     pub fn set_cluster_by(&mut self, table_name: &str, cluster_by: Vec<String>) -> Result<()> {
@@ -2085,12 +2135,13 @@ impl Database {
             }
         }
         let canonical = schema.name.clone();
+        let before = self.autocommit_snapshot();
         self.catalog.tables[idx].schema.cluster_by = cluster_by.clone();
-        self.record_wal_op(WalOp::SetClusterBy {
+        let op = WalOp::SetClusterBy {
             table_name: canonical,
             cluster_by,
-        })?;
-        Ok(())
+        };
+        self.record_ddl(op, before)
     }
 
     fn check_drop_table_fk(&self, name: &str) -> Result<()> {
@@ -2121,6 +2172,7 @@ impl Database {
         let canonical = self.catalog.tables[idx].schema.name.clone();
         self.check_drop_table_fk(&canonical)?;
         let key = canonical.to_ascii_lowercase();
+        let before = self.autocommit_snapshot();
         for p in &self.catalog.tables[idx].pages {
             self.cache.invalidate(p.page_id);
         }
@@ -2129,8 +2181,7 @@ impl Database {
         self.catalog
             .indexes
             .retain(|ix| !ix.table_name.eq_ignore_ascii_case(&canonical));
-        self.record_wal_op(WalOp::DropTable(canonical))?;
-        Ok(())
+        self.record_ddl(WalOp::DropTable(canonical), before)
     }
 
     fn build_index_in_memory(
@@ -2350,17 +2401,18 @@ impl Database {
                 index_name
             )));
         }
+        let before = self.autocommit_snapshot();
         self.build_index_in_memory(index_name, table_name, &columns, &desc, kind, unique)?;
         let last = IndexEntry::clone(self.catalog.indexes.last().unwrap());
-        self.record_wal_op(WalOp::CreateIndexV5 {
+        let op = WalOp::CreateIndexV5 {
             name: last.name,
             table_name: last.table_name,
             columns: last.columns,
             desc: last.desc,
             kind: last.kind,
             unique: last.unique,
-        })?;
-        Ok(())
+        };
+        self.record_ddl(op, before)
     }
 
     pub fn drop_index(&mut self, index_name: &str, if_exists: bool) -> Result<()> {
@@ -2373,9 +2425,9 @@ impl Database {
         match pos {
             Some(i) => {
                 let canonical = self.catalog.indexes[i].name.clone();
+                let before = self.autocommit_snapshot();
                 self.catalog.indexes.remove(i);
-                self.record_wal_op(WalOp::DropIndex(canonical))?;
-                Ok(())
+                self.record_ddl(WalOp::DropIndex(canonical), before)
             }
             None if if_exists => Ok(()),
             None => Err(Error::Schema(format!("No such index: '{}'", index_name))),
@@ -3663,15 +3715,19 @@ impl Database {
         self.catalog.tables[idx].schema.next_rowid = next_rowid;
         let canonical = self.catalog.tables[idx].schema.name.clone();
         let key = canonical.to_ascii_lowercase();
-        self.hot_buffers
-            .entry(key)
-            .or_default()
-            .extend(rows.clone());
+        let hot = self.hot_buffers.entry(key.clone()).or_default();
+        let hot_len = hot.len();
+        hot.extend(rows.clone());
 
-        self.record_wal_op(WalOp::InsertRows {
+        let op = WalOp::InsertRows {
             table_name: canonical,
             rows,
-        })?;
+        };
+        if let Err(e) = self.record_wal_op(op) {
+            self.catalog.tables[idx].schema.next_rowid = schema.next_rowid;
+            self.hot_buffers.entry(key).or_default().truncate(hot_len);
+            return Err(e);
+        }
         Ok(rowids)
     }
 
@@ -3765,7 +3821,7 @@ impl Database {
                 .remove(&key)
                 .unwrap_or_default()
                 .into_rows();
-            let prev_hot_len = to_flush.len();
+            let prev_hot_ids: HashSet<i64> = to_flush.iter().map(|r| r.rowid).collect();
             to_flush.extend(rows);
             if !schema.cluster_by.is_empty() {
                 sort_rows_by_cluster(&schema, &mut to_flush);
@@ -3799,10 +3855,20 @@ impl Database {
 
             if let Err(e) = write_res {
                 // Restore table pages, next_rowid, and pre-existing hot rows on flush failure.
-                self.catalog.tables[idx].pages.truncate(saved_pages_len);
+                let dropped: HashSet<u64> = self.catalog.tables[idx]
+                    .pages
+                    .drain(saved_pages_len..)
+                    .map(|p| p.page_id)
+                    .collect();
+                for ix in &mut self.catalog.indexes {
+                    if ix.table_name.eq_ignore_ascii_case(&schema.name) {
+                        ix.remove_pages(&dropped);
+                    }
+                }
                 self.catalog.tables[idx].schema.next_rowid = saved_next_rowid;
                 to_flush.extend(remainder);
-                to_flush.truncate(prev_hot_len);
+                // The cluster sort mixed the old hot rows with the rejected ones.
+                to_flush.retain(|r| prev_hot_ids.contains(&r.rowid));
                 if !to_flush.is_empty() {
                     self.hot_buffers.insert(key, to_flush.into());
                 }
@@ -4389,6 +4455,41 @@ impl Database {
         table: &str,
         target_rowids: &HashSet<i64>,
     ) -> Result<usize> {
+        let mut undo = DeleteUndo::default();
+        let res = self.mark_rowids_deleted_with_undo(table, target_rowids, &mut undo);
+        if res.is_err() {
+            self.undo_mark_deleted(table, undo);
+        }
+        res
+    }
+
+    /// Restores the rows that `mark_rowids_deleted_with_undo` removed.
+    fn undo_mark_deleted(&mut self, table: &str, undo: DeleteUndo) {
+        let Some(idx) = self.find_table_idx(table) else {
+            return;
+        };
+        if !undo.hot.is_empty() {
+            let hot = self.hot_buffers.entry(table.to_ascii_lowercase()).or_default();
+            let mut rows = std::mem::take(hot).into_rows();
+            for (pos, row) in undo.hot {
+                rows.insert(pos, row);
+            }
+            *hot = rows.into();
+        }
+        for (page, slot) in undo.slots {
+            let slots = &mut self.catalog.tables[idx].pages[page].deleted_slots;
+            if let Ok(pos) = slots.binary_search(&slot) {
+                slots.remove(pos);
+            }
+        }
+    }
+
+    fn mark_rowids_deleted_with_undo(
+        &mut self,
+        table: &str,
+        target_rowids: &HashSet<i64>,
+        undo: &mut DeleteUndo,
+    ) -> Result<usize> {
         if target_rowids.is_empty() {
             return Ok(0);
         }
@@ -4401,9 +4502,16 @@ impl Database {
         let mut deleted_count = 0usize;
 
         if let Some(hot) = self.hot_buffers.get_mut(&key) {
-            let before = hot.len();
-            hot.retain(|r| !target_rowids.contains(&r.rowid));
-            deleted_count += before - hot.len();
+            let mut pos = 0;
+            hot.retain(|r| {
+                let keep = !target_rowids.contains(&r.rowid);
+                if !keep {
+                    undo.hot.push((pos, r.clone()));
+                }
+                pos += 1;
+                keep
+            });
+            deleted_count += undo.hot.len();
         }
 
         let num_pages = self.catalog.tables[idx].pages.len();
@@ -4424,6 +4532,7 @@ impl Database {
                 let pm = &mut self.catalog.tables[idx].pages[p_idx];
                 for (slot, &rid) in rowids.iter().enumerate() {
                     if target_rowids.contains(&rid) && pm.mark_deleted(slot as u32) {
+                        undo.slots.push((p_idx, slot as u32));
                         deleted_count += 1;
                     }
                 }
@@ -4480,13 +4589,20 @@ impl Database {
 
         let rowids: Vec<i64> = matched.iter().map(|r| r.rowid).collect();
         let set: HashSet<i64> = rowids.iter().copied().collect();
-        let count = self.mark_rowids_deleted_in_memory(&canonical, &set)?;
-
-        self.record_wal_op(WalOp::DeleteRowIds {
-            table_name: canonical,
-            rowids,
-        })?;
-        Ok(count)
+        let mut undo = DeleteUndo::default();
+        let res = self
+            .mark_rowids_deleted_with_undo(&canonical, &set, &mut undo)
+            .and_then(|count| {
+                self.record_wal_op(WalOp::DeleteRowIds {
+                    table_name: canonical.clone(),
+                    rowids,
+                })?;
+                Ok(count)
+            });
+        if res.is_err() {
+            self.undo_mark_deleted(&canonical, undo);
+        }
+        res
     }
 
     pub fn update_where(
@@ -4616,55 +4732,72 @@ impl Database {
         }
 
         let count = updated_rows.len();
+        let mut undo = DeleteUndo::default();
+        if let Err(e) = self.mark_rowids_deleted_with_undo(&canonical, &old_ids, &mut undo) {
+            self.undo_mark_deleted(&canonical, undo);
+            return Err(e);
+        }
         self.catalog.tables[idx].schema.next_rowid = next_rowid;
-        self.mark_rowids_deleted_in_memory(&canonical, &old_ids)?;
-        self.hot_buffers
-            .entry(key)
-            .or_default()
-            .extend(updated_rows.clone());
+        let hot = self.hot_buffers.entry(key.clone()).or_default();
+        let hot_len = hot.len();
+        hot.extend(updated_rows.clone());
 
-        if rowid_changed {
-            self.record_wal_ops(vec![
+        let ops = if rowid_changed {
+            vec![
                 WalOp::DeleteRowIds {
                     table_name: canonical.clone(),
                     rowids: old_ids_vec,
                 },
                 WalOp::InsertRows {
-                    table_name: canonical,
+                    table_name: canonical.clone(),
                     rows: updated_rows,
                 },
-            ])?;
+            ]
         } else {
-            self.record_wal_op(WalOp::UpdateRows {
-                table_name: canonical,
+            vec![WalOp::UpdateRows {
+                table_name: canonical.clone(),
                 rows: updated_rows,
-            })?;
+            }]
+        };
+        if let Err(e) = self.record_wal_ops(ops) {
+            self.catalog.tables[idx].schema.next_rowid = schema.next_rowid;
+            self.hot_buffers.entry(key).or_default().truncate(hot_len);
+            self.undo_mark_deleted(&canonical, undo);
+            return Err(e);
         }
         Ok(count)
     }
 
+    /// Writes the committed state this handle sees to `dest` as one standalone file.
+    ///
+    /// A writable handle checkpoints first. The call fails and leaves `dest` unchanged when:
+    /// - a transaction is active. Commit or roll back, then retry.
+    /// - the handle is read-only and replayed WAL rows that the base file lacks. Run
+    ///   `CHECKPOINT` on a writable handle, reopen the read-only handle, then retry.
+    /// - another process checkpointed after this read-only handle opened. Reopen and retry.
+    /// - the copy, flush, file sync, or rename fails.
+    ///
+    /// On Unix the directory sync runs after the rename. If it fails, the error says
+    /// that the new backup is already visible.
     pub fn backup_to<P: AsRef<Path>>(&mut self, dest: P) -> Result<()> {
-        if !self.read_only && !self.mvcc_sandbox && self.active_tx.is_none() && self.dirty {
+        if self.active_tx.is_some() {
+            return Err(Error::Sql(
+                "Cannot back up while a transaction is active".into(),
+            ));
+        }
+        if self.read_only {
+            if self.dirty {
+                return Err(Error::Sql(
+                    "Cannot back up from a read-only handle while committed rows are only in the WAL. \
+                     Run CHECKPOINT on a writable handle, reopen, and retry"
+                        .into(),
+                ));
+            }
+        } else if self.dirty || self.wal.file_len() > 0 {
+            // `dirty` misses deletes and DDL that MVCC replayed from another process.
             self.checkpoint()?;
         }
-        let dest_path = dest.as_ref();
-        let tmp_path = {
-            let mut os = dest_path.as_os_str().to_os_string();
-            os.push(".backup_tmp");
-            PathBuf::from(os)
-        };
-        if let Err(e) = std::fs::copy(&self.path, &tmp_path) {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(Error::Io(e));
-        }
-        if let Ok(f) = std::fs::OpenOptions::new().read(true).open(&tmp_path) {
-            let _ = f.sync_all();
-        }
-        if let Err(e) = atomic_replace_file(&tmp_path, dest_path) {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(Error::Io(e));
-        }
-        Ok(())
+        backup::copy_and_publish(&self.path, dest.as_ref(), self.storage.superblock.generation)
     }
 
     // ========================================================================
@@ -4774,7 +4907,9 @@ impl Database {
 
         self.flush_dirty_indexes()?;
         self.storage.commit_catalog(&self.catalog, profile)?;
-        self.wal.truncate()?;
+        // The checkpoint is durable. Recovery skips WAL frames from older generations, so a
+        // failed truncate only costs space until the next checkpoint.
+        let _ = self.wal.truncate();
         self.dirty = false;
         Ok(())
     }
@@ -4793,7 +4928,36 @@ impl Database {
         };
         let _ = std::fs::remove_file(&tmp_path);
 
-        let mut new_storage = StorageFile::create_temp_for_vacuum(&tmp_path)?;
+        let final_catalog = match self
+            .write_vacuum_file(&tmp_path)
+            .and_then(|_| self.storage.replace_from_temp(&tmp_path))
+        {
+            Ok(cat) => cat,
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(e);
+            }
+        };
+
+        self.catalog = final_catalog.into();
+        self.hot_buffers.clear();
+        self.cache.clear();
+        self.index_cache.clear();
+        if let Err(e) = crate::lock::try_sync_parent_dir(&self.path) {
+            // A power loss can undo the rename. Keep the WAL that belongs to the old file and
+            // refuse commits that only the new file could replay.
+            self.storage.stopped = true;
+            return Err(Error::Io(e));
+        }
+        // A failed truncate leaves frames that recovery skips, as in `checkpoint_inner`.
+        let _ = self.wal.truncate();
+        self.dirty = false;
+        Ok(())
+    }
+
+    /// Writes and syncs a compacted copy of the committed rows, indexes, and catalog.
+    fn write_vacuum_file(&mut self, tmp_path: &Path) -> Result<()> {
+        let mut new_storage = StorageFile::create_temp_for_vacuum(tmp_path)?;
         let mut new_catalog = Catalog::default();
         new_storage.superblock.next_table_id = self.storage.superblock.next_table_id;
 
@@ -4906,24 +5070,7 @@ impl Database {
         // are ignored even if power fails between atomic file replacement and WAL truncation.
         new_storage.superblock.generation = self.storage.superblock.generation;
         new_storage.commit_catalog(&new_catalog, profile)?;
-        new_storage.mirror_superblock_both_slots()?;
-        drop(new_storage);
-
-        let final_catalog = match self.storage.replace_from_temp(&tmp_path) {
-            Ok(cat) => cat,
-            Err(e) => {
-                let _ = std::fs::remove_file(&tmp_path);
-                return Err(e);
-            }
-        };
-
-        self.catalog = final_catalog.into();
-        self.hot_buffers.clear();
-        self.cache.clear();
-        self.index_cache.clear();
-        self.wal.truncate()?;
-        self.dirty = false;
-        Ok(())
+        new_storage.mirror_superblock_both_slots()
     }
 
     pub fn stats(&self) -> Result<DbStats> {
@@ -4974,6 +5121,15 @@ impl Database {
     }
 }
 
+/// Rows removed by one statement, kept until its WAL append succeeds.
+#[derive(Default)]
+struct DeleteUndo {
+    /// Position in the hot buffer before the delete, ascending.
+    hot: Vec<(usize, Row)>,
+    /// Page index and slot.
+    slots: Vec<(usize, u32)>,
+}
+
 enum IndexPlan {
     Hash(Vec<Vec<Value>>),
     BTree(Vec<BTreeScanSpec>),
@@ -4985,8 +5141,9 @@ impl Drop for Database {
             && !self.mvcc_sandbox
             && !self.mvcc_managed
             && self.active_tx.is_none()
-            && self.dirty
+            && (self.dirty || self.wal.has_failed_commit())
         {
+            // The checkpoint also retires a failed commit that is still in the WAL.
             let _ = self.checkpoint();
         }
         if !self.mvcc_sandbox && !self.mvcc_managed {

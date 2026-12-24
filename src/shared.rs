@@ -95,6 +95,15 @@ impl HotRows {
         }
     }
 
+    /// Keeps the first `len` rows.
+    pub fn truncate(&mut self, len: usize) {
+        let mut seen = 0;
+        self.retain(|_| {
+            seen += 1;
+            seen <= len
+        });
+    }
+
     /// Returns the rows as one `Vec`. Moves rows out of unshared chunks and copies the rest.
     pub fn into_rows(self) -> Vec<Row> {
         let mut rows = Vec::with_capacity(self.len);
@@ -225,5 +234,9 @@ mod tests {
         hot.retain(|r| r.rowid != 5);
         assert_eq!(shared(&hot), 9, "a delete without a match copies nothing");
         assert_eq!(old.len(), 640);
+        hot.truncate(100);
+        assert_eq!(dump(&hot), dump(&old).into_iter().filter(|r| r.0 != 5).take(100).collect::<Vec<_>>());
+        hot.truncate(200);
+        assert_eq!(hot.len(), 100);
     }
 }

@@ -2,6 +2,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
+use crate::fault::{self, Point};
 use crate::index::{
     decode_btree_block, decode_index_block, encode_btree_block, encode_index_block, BloomFilter,
     BTreeBlockMeta, BTreeLeafEntry, IndexBlockMeta, IndexEntry,
@@ -49,7 +50,6 @@ pub struct Superblock {
 enum SuperblockSlot {
     Valid(Superblock),
     Unsupported {
-        version: u32,
         generation: u64,
         err: Error,
     },
@@ -70,8 +70,7 @@ impl Superblock {
         let generation = u64::from_le_bytes(buf[12..20].try_into().unwrap());
         if version > FORMAT_VERSION {
             return SuperblockSlot::Unsupported {
-                version,
-                generation,
+                                generation,
                 err: Error::Schema(format!(
                     "Database on-disk format v{} is newer than supported format v{}; upgrade SquishDB",
                     version, FORMAT_VERSION
@@ -80,8 +79,7 @@ impl Superblock {
         }
         if version < MIN_SUPPORTED_FORMAT_VERSION {
             return SuperblockSlot::Unsupported {
-                version,
-                generation,
+                                generation,
                 err: Error::Schema(format!(
                     "Database on-disk format v{} is below minimum supported v{}",
                     version, MIN_SUPPORTED_FORMAT_VERSION
@@ -91,11 +89,7 @@ impl Superblock {
         match Self::deserialize_checked(buf) {
             Ok(Some(sb)) => SuperblockSlot::Valid(sb),
             Ok(None) => SuperblockSlot::Invalid,
-            Err(err) => SuperblockSlot::Unsupported {
-                version,
-                generation,
-                err,
-            },
+            Err(err) => SuperblockSlot::Unsupported { generation, err },
         }
     }
 
@@ -196,14 +190,14 @@ impl Superblock {
         let catalog_offset = u64::from_le_bytes(buf[20..28].try_into().unwrap());
         let catalog_stored_len = u32::from_le_bytes(buf[28..32].try_into().unwrap());
         let catalog_raw_len = u32::from_le_bytes(buf[32..36].try_into().unwrap());
-        let catalog_algo = match CompressionAlgo::from_u8(buf[36]) {
-            Ok(a) => a,
-            Err(_) => return Ok(None),
-        };
+        let catalog_algo = CompressionAlgo::from_u8(buf[36])?;
         let catalog_crc32 = u32::from_le_bytes(buf[40..44].try_into().unwrap());
         let next_table_id = u32::from_le_bytes(buf[44..48].try_into().unwrap());
         let next_page_id = u64::from_le_bytes(buf[48..56].try_into().unwrap());
-        let data_end_offset = u64::from_le_bytes(buf[56..64].try_into().unwrap());
+        // The v0.4 writer left `data_end_offset` at the start of its catalog. Appending there
+        // would destroy the only catalog before the upgraded one is active.
+        let data_end_offset = u64::from_le_bytes(buf[56..64].try_into().unwrap())
+            .max(catalog_offset.saturating_add(catalog_stored_len as u64));
 
         Ok(Some(Superblock {
             version,
@@ -787,6 +781,8 @@ pub struct StorageFile {
     active_slot: u8,
     read_only: bool,
     pub migrated_from_version: Option<u32>,
+    /// A storage error left this handle out of step with the file. Writes need a reopen.
+    pub(crate) stopped: bool,
 }
 
 /// Reads a PAX-v4 page header from any caller-owned `File` handle (used by parallel workers).
@@ -944,6 +940,9 @@ pub fn read_pax_batch_from_file(
 impl StorageFile {
     fn ensure_file_mut(&mut self) -> Result<&mut File> {
         if self.file.is_none() {
+            if self.stopped {
+                return Err(self.stopped_error());
+            }
             let f = if self.read_only {
                 OpenOptions::new().read(true).open(&self.path)?
             } else {
@@ -952,6 +951,13 @@ impl StorageFile {
             self.file = Some(f);
         }
         Ok(self.file.as_mut().unwrap())
+    }
+
+    pub(crate) fn stopped_error(&self) -> Error {
+        Error::Io(std::io::Error::other(format!(
+            "a storage error stopped this handle, reopen '{}'",
+            self.path.display()
+        )))
     }
 
     /// Closes the underlying OS file handle while idle (reopened lazily on next I/O).
@@ -971,7 +977,17 @@ impl StorageFile {
             active_slot: 0,
             read_only: true,
             migrated_from_version: None,
+            stopped: false,
         })
+    }
+
+    /// Reads raw bytes. The caller checks `len` against the file length first.
+    pub(crate) fn read_raw(&mut self, offset: u64, len: usize) -> Result<Vec<u8>> {
+        let f = self.ensure_file_mut()?;
+        f.seek(SeekFrom::Start(offset))?;
+        let mut buf = vec![0u8; len];
+        f.read_exact(&mut buf)?;
+        Ok(buf)
     }
 
     pub fn open(path: &Path) -> Result<(Self, Catalog)> {
@@ -998,6 +1014,7 @@ impl StorageFile {
             active_slot: 0,
             read_only: false,
             migrated_from_version: None,
+            stopped: false,
         })
     }
 
@@ -1010,10 +1027,8 @@ impl StorageFile {
         let sb_bytes = self.superblock.serialize();
         let f = self.ensure_file_mut()?;
         f.seek(SeekFrom::Start(0))?;
-        f.write_all(&sb_bytes)?;
-        f.seek(SeekFrom::Start(SUPERBLOCK_SIZE))?;
-        f.write_all(&sb_bytes)?;
-        f.sync_all()?;
+        fault::write_all(Point::HeaderWrite, f, &[sb_bytes, sb_bytes].concat())?;
+        fault::step(Point::HeaderSync, || f.sync_all())?;
         self.active_slot = 0;
         Ok(())
     }
@@ -1045,26 +1060,18 @@ impl StorageFile {
             (SuperblockSlot::Invalid, SuperblockSlot::Valid(b)) => Ok(b.generation),
             (
                 SuperblockSlot::Valid(a),
-                SuperblockSlot::Unsupported {
-                    version,
-                    generation,
-                    err,
-                },
+                SuperblockSlot::Unsupported { generation, err },
             ) => {
-                if version > FORMAT_VERSION && generation > a.generation {
+                if generation > a.generation {
                     return Err(err);
                 }
                 Ok(a.generation)
             }
             (
-                SuperblockSlot::Unsupported {
-                    version,
-                    generation,
-                    err,
-                },
+                SuperblockSlot::Unsupported { generation, err },
                 SuperblockSlot::Valid(b),
             ) => {
-                if version > FORMAT_VERSION && generation > b.generation {
+                if generation > b.generation {
                     return Err(err);
                 }
                 Ok(b.generation)
@@ -1090,7 +1097,17 @@ impl StorageFile {
                 .open(path)?
         };
 
-        let file_len = file.metadata()?.len();
+        let mut file_len = file.metadata()?.len();
+        if !read_only && file_len > 0 && file_len < DATA_START_OFFSET {
+            // Creation wrote part of the empty header. Nothing was committed yet.
+            let mut head = Vec::new();
+            (&file).read_to_end(&mut head)?;
+            let empty = Superblock::empty().serialize();
+            if [empty, empty].concat().starts_with(&head) {
+                file.set_len(0)?;
+                file_len = 0;
+            }
+        }
         if file_len == 0 {
             if read_only {
                 return Err(Error::Corruption(
@@ -1104,7 +1121,14 @@ impl StorageFile {
                 active_slot: 0,
                 read_only: false,
                 migrated_from_version: None,
+                stopped: false,
             };
+            // Valid empty superblocks first, so a process that dies during the first catalog
+            // commit leaves a file that opens as an empty database.
+            if let Err(e) = sf.mirror_superblock_both_slots() {
+                let _ = sf.ensure_file_mut()?.set_len(0);
+                return Err(e);
+            }
             let cat = Catalog::default();
             sf.commit_catalog(&cat, CompressionProfile::Balanced)?;
             if !existed {
@@ -1126,6 +1150,7 @@ impl StorageFile {
             active_slot: 0,
             read_only,
             migrated_from_version: None,
+            stopped: false,
         };
 
         let mut buf_a = [0u8; SUPERBLOCK_SIZE as usize];
@@ -1157,26 +1182,18 @@ impl StorageFile {
             (SuperblockSlot::Invalid, SuperblockSlot::Valid(b)) => candidates.push((b, 1u8)),
             (
                 SuperblockSlot::Valid(a),
-                SuperblockSlot::Unsupported {
-                    version,
-                    generation,
-                    err,
-                },
+                SuperblockSlot::Unsupported { generation, err },
             ) => {
-                if version > FORMAT_VERSION && generation > a.generation {
+                if generation > a.generation {
                     return Err(err);
                 }
                 candidates.push((a, 0u8));
             }
             (
-                SuperblockSlot::Unsupported {
-                    version,
-                    generation,
-                    err,
-                },
+                SuperblockSlot::Unsupported { generation, err },
                 SuperblockSlot::Valid(b),
             ) => {
-                if version > FORMAT_VERSION && generation > b.generation {
+                if generation > b.generation {
                     return Err(err);
                 }
                 candidates.push((b, 1u8));
@@ -1209,6 +1226,9 @@ impl StorageFile {
             };
             match cat_res {
                 Ok(catalog) => return Ok((sf, catalog)),
+                // The bytes match their CRC32, so this catalog is intact and holds a tag this
+                // version does not know. The older generation would hide committed rows.
+                Err(e) if sf.read_stored_catalog().is_ok() => return Err(e),
                 Err(e) => last_err = Some(e),
             }
         }
@@ -1218,7 +1238,14 @@ impl StorageFile {
         }))
     }
 
-    fn read_catalog_versioned(&mut self, format_version: u32) -> Result<Catalog> {
+    pub(crate) fn read_catalog_versioned(&mut self, format_version: u32) -> Result<Catalog> {
+        let stored = self.read_stored_catalog()?;
+        let sb = &self.superblock;
+        let raw = decompress_bytes(&stored, sb.catalog_algo, sb.catalog_raw_len as usize)?;
+        Catalog::deserialize_versioned(&raw, format_version)
+    }
+
+    fn read_stored_catalog(&mut self) -> Result<Vec<u8>> {
         let sb = self.superblock.clone();
         let f = self.ensure_file_mut()?;
         f.seek(SeekFrom::Start(sb.catalog_offset))?;
@@ -1231,8 +1258,7 @@ impl StorageFile {
                 sb.catalog_crc32, actual_crc
             )));
         }
-        let raw = decompress_bytes(&stored, sb.catalog_algo, sb.catalog_raw_len as usize)?;
-        Catalog::deserialize_versioned(&raw, format_version)
+        Ok(stored)
     }
 
     pub fn write_encoded_pax_page(&mut self, encoded: EncodedPaxPage) -> Result<PageMeta> {
@@ -1244,7 +1270,7 @@ impl StorageFile {
         let offset = self.superblock.data_end_offset.max(DATA_START_OFFSET);
         let f = self.ensure_file_mut()?;
         f.seek(SeekFrom::Start(offset))?;
-        f.write_all(&encoded.stored_bytes)?;
+        fault::write_all(Point::PageWrite, f, &encoded.stored_bytes)?;
 
         let page_id = self.superblock.next_page_id;
         self.superblock.next_page_id += 1;
@@ -1365,7 +1391,7 @@ impl StorageFile {
         let offset = self.superblock.data_end_offset.max(DATA_START_OFFSET);
         let f = self.ensure_file_mut()?;
         f.seek(SeekFrom::Start(offset))?;
-        f.write_all(&stored)?;
+        fault::write_all(Point::PageWrite, f, &stored)?;
         self.superblock.data_end_offset = offset + stored_len as u64;
 
         Ok(IndexBlockMeta {
@@ -1413,7 +1439,7 @@ impl StorageFile {
         let offset = self.superblock.data_end_offset.max(DATA_START_OFFSET);
         let f = self.ensure_file_mut()?;
         f.seek(SeekFrom::Start(offset))?;
-        f.write_all(&stored)?;
+        fault::write_all(Point::PageWrite, f, &stored)?;
         self.superblock.data_end_offset = offset + stored_len as u64;
 
         Ok(BTreeBlockMeta {
@@ -1512,32 +1538,54 @@ impl StorageFile {
         {
             let f = self.ensure_file_mut()?;
             f.seek(SeekFrom::Start(cat_offset))?;
-            f.write_all(&stored_cat)?;
+            fault::write_all(Point::CatalogWrite, f, &stored_cat)?;
             f.set_len(new_end)?;
-            f.sync_data()?;
+            fault::sync(Point::CatalogSync, f)?;
         }
 
-        self.superblock.version = FORMAT_VERSION;
-        self.superblock.generation += 1;
-        self.superblock.catalog_offset = cat_offset;
-        self.superblock.catalog_stored_len = stored_len;
-        self.superblock.catalog_raw_len = raw_len;
-        self.superblock.catalog_algo = algo;
-        self.superblock.catalog_crc32 = crc;
-        // Advance data_end_offset past this catalog so the next checkpoint never overwrites
-        // the previous valid superblock's catalog before the new superblock is durable.
-        self.superblock.data_end_offset = new_end;
+        let next = Superblock {
+            version: FORMAT_VERSION,
+            generation: self.superblock.generation + 1,
+            catalog_offset: cat_offset,
+            catalog_stored_len: stored_len,
+            catalog_raw_len: raw_len,
+            catalog_algo: algo,
+            catalog_crc32: crc,
+            // Advance data_end_offset past this catalog so the next checkpoint never overwrites
+            // the previous valid superblock's catalog before the new superblock is durable.
+            data_end_offset: new_end,
+            ..self.superblock.clone()
+        };
 
         let next_slot = if self.active_slot == 0 { 1 } else { 0 };
-        let sb_bytes = self.superblock.serialize();
-        {
-            let f = self.ensure_file_mut()?;
-            f.seek(SeekFrom::Start((next_slot as u64) * SUPERBLOCK_SIZE))?;
-            f.write_all(&sb_bytes)?;
-            f.sync_data()?;
+        let slot_offset = (next_slot as u64) * SUPERBLOCK_SIZE;
+        let sb_bytes = next.serialize();
+        let f = self.ensure_file_mut()?;
+        let mut previous = [0u8; SUPERBLOCK_SIZE as usize];
+        f.seek(SeekFrom::Start(slot_offset))?;
+        f.read_exact(&mut previous)?;
+        f.seek(SeekFrom::Start(slot_offset))?;
+        let published = fault::write_all(Point::SuperblockWrite, f, &sb_bytes)
+            .and_then(|_| fault::sync(Point::SuperblockSync, f));
+        if let Err(e) = published {
+            // The new superblock may already be readable. Commits that follow carry the old
+            // generation, and recovery would skip them, so put the old bytes back.
+            let restored = f
+                .seek(SeekFrom::Start(slot_offset))
+                .and_then(|_| fault::write_all(Point::SuperblockRestore, f, &previous))
+                .and_then(|_| fault::sync(Point::SuperblockRestore, f));
+            if restored.is_err() {
+                self.stopped = true;
+            }
+            return Err(Error::Io(e));
         }
+        self.superblock = next;
         self.active_slot = next_slot;
-        self.migrated_from_version = None;
+        if self.migrated_from_version.take().is_some() {
+            // v0.4 skips superblocks it does not know and would open the old one, so replace it.
+            // The upgrade is already durable, and the next checkpoint rewrites this slot.
+            let _ = self.mirror_superblock_both_slots();
+        }
         Ok(())
     }
 
@@ -1556,7 +1604,9 @@ impl StorageFile {
         let _ = self.file.take();
         let mut last_err: Option<std::io::Error> = None;
         for attempt in 0..8 {
-            match crate::lock::atomic_replace_file(tmp_path, &self.path) {
+            match fault::step(Point::VacuumReplace, || {
+                crate::lock::atomic_replace_file(tmp_path, &self.path)
+            }) {
                 Ok(()) => {
                     last_err = None;
                     break;
@@ -1575,12 +1625,19 @@ impl StorageFile {
                 }
             }
         }
-        if let Some(e) = last_err {
+        // A rename can report an error after it took effect, so look at the file.
+        let replaced = last_err.is_none()
+            || Self::read_latest_generation(&self.path)
+                .is_ok_and(|g| g != self.superblock.generation);
+        if let Some(e) = last_err.filter(|_| !replaced) {
             if let Ok(reopened) = OpenOptions::new().read(true).write(true).open(&self.path) {
                 self.file = Some(reopened);
             }
             return Err(Error::Io(e));
         }
+        // This handle still describes the old file until the reopen succeeds.
+        self.stopped = true;
+        fault::step(Point::VacuumReopen, || Ok(()))?;
         let (reopened, catalog) = Self::open(&self.path)?;
         *self = reopened;
         Ok(catalog)

@@ -22,6 +22,8 @@ import sys
 import tempfile
 import xml.etree.ElementTree as ET
 
+from result_check import require_verified
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BENCH_DIR = os.path.join(ROOT, "benchmarks")
 CHARTS_DIR = os.path.join(ROOT, "docs", "charts")
@@ -227,9 +229,9 @@ def build_social_preview_html(v2: dict, industry: dict, tp: dict) -> str:
 
     datasets = [
         {
-            "name": "IoT 150k",
+            "name": "IoT 150k clustered",
             "sqlite_mb": mb(iot["sqlite_bytes"]),
-            "parquet_mb": mb(iot["parquet_zstd9_bytes"]),
+            "parquet_mb": mb(iot["parquet_clustered_bytes"]),
             "squish_mb": mb(iot["squish_clustered_bytes"]),
             "ratio": iot["sqlite_bytes"] / iot["squish_clustered_bytes"],
         },
@@ -809,6 +811,7 @@ def main():
 
     with open(os.path.join(bench_dir, "v2_results.json"), "r", encoding="utf-8") as f:
         v2 = json.load(f)
+    require_verified(v2)
     with open(os.path.join(bench_dir, "industry_results.json"), "r", encoding="utf-8") as f:
         industry = json.load(f)
     with open(os.path.join(bench_dir, "throughput_results.json"), "r", encoding="utf-8") as f:
