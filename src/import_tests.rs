@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::fault::{self, Phase, Point};
 use crate::storage::StorageFile;
 use crate::types::{ColumnDef, ColumnType, Error, Result, Value};
 use crate::wal::WalFile;
@@ -186,4 +187,110 @@ fn failed_import_reuses_its_space() {
     db.import_atomically(|db| load(db, "t", 110..900)).unwrap();
     drop(db);
     assert_eq!(ids(&mut open(&path), "t"), (0..900).collect::<Vec<i64>>());
+}
+
+/// Loads a new clustered table and more rows for `t`. The full pages of `t` are staged in the file.
+fn compacted(db: &mut Database) -> Result<((), Option<Error>)> {
+    db.import_atomically_compacted(|db| {
+        create(db, "fresh")?;
+        db.set_cluster_by("fresh", vec!["v".into()])?;
+        load(db, "fresh", 0..500)?;
+        load(db, "t", 110..900)
+    })
+}
+
+#[test]
+fn compacted_import_is_published_by_the_vacuum_rename() {
+    let dir = TempDir::new("compacted");
+    let path = dir.0.join("a.sqdb");
+    let copy = dir.0.join("copy.sqdb");
+    let mut db = seed(&path);
+    let generation = db.storage.superblock.generation;
+
+    // The files as a process that dies just before and just after the rename leaves them.
+    for (phase, imported) in [(Phase::Before, false), (Phase::After, true)] {
+        let mut victim = seed(&dir.0.join("victim.sqdb"));
+        let (from, to) = (victim.path.clone(), copy.clone());
+        let handler = move |p, at| {
+            if (p, at) == (Point::VacuumReplace, phase) {
+                std::fs::copy(&from, &to)?;
+                std::fs::copy(WalFile::wal_path_for(&from), WalFile::wal_path_for(&to))?;
+            }
+            Ok(())
+        };
+        fault::with(std::rc::Rc::new(handler), || compacted(&mut victim)).unwrap();
+        let mut crashed = open(&copy);
+        let end = if imported { 900 } else { 110 };
+        assert_eq!(ids(&mut crashed, "t"), (0..end).collect::<Vec<i64>>());
+        assert_eq!(crashed.table_schema("fresh").is_some(), imported);
+        let victim_path = victim.path.clone();
+        drop((crashed, victim));
+        for file in [&victim_path, &copy] {
+            std::fs::remove_file(file).unwrap();
+            let _ = std::fs::remove_file(WalFile::wal_path_for(file));
+        }
+    }
+
+    assert!(compacted(&mut db).unwrap().1.is_none());
+    assert_eq!(db.storage.superblock.generation, generation + 1);
+    drop(db);
+    let mut db = open(&path);
+    assert_eq!(ids(&mut db, "t"), (0..900).collect::<Vec<i64>>());
+    assert_eq!(ids(&mut db, "fresh"), (0..500).collect::<Vec<i64>>());
+}
+
+#[test]
+fn compacted_import_survives_a_failed_vacuum() {
+    let dir = TempDir::new("fallback");
+    let path = dir.0.join("a.sqdb");
+    let fail_at = |point| -> fault::Handler {
+        std::rc::Rc::new(move |p, phase| {
+            if (p, phase) == (point, Phase::Before) {
+                return Err(std::io::Error::other("injected"));
+            }
+            Ok(())
+        })
+    };
+    let mut db = seed(&path);
+    // A checkpoint of an existing file does not cross these two points.
+    for (i, point) in [Point::HeaderWrite, Point::VacuumReplace].into_iter().enumerate() {
+        let table = format!("n{}", i);
+        let res = fault::with(fail_at(point), || {
+            db.import_atomically_compacted(|db| {
+                create(db, &table)?;
+                load(db, &table, 0..500)
+            })
+        });
+        assert!(res.unwrap().1.is_some(), "{:?}", point);
+        assert!(!dir.0.join("a.sqdb.vacuum").exists());
+        // The fallback checkpoint is durable without the WAL.
+        let copy = dir.0.join(format!("copy{}.sqdb", i));
+        std::fs::copy(&path, &copy).unwrap();
+        assert_eq!(ids(&mut open(&copy), &table), (0..500).collect::<Vec<i64>>());
+        assert_eq!(ids(&mut open(&copy), "t"), (0..110).collect::<Vec<i64>>());
+    }
+
+    // A rename that may not be durable is an error, and the handle takes no more writes.
+    let err = fault::with(fail_at(Point::DirSync), || compacted(&mut db)).unwrap_err();
+    assert!(matches!(err, Error::Io(_)), "{:?}", err);
+    assert!(db.execute("INSERT INTO t VALUES (5000, 1);").is_err());
+    drop(db);
+    assert_eq!(ids(&mut open(&path), "t"), (0..900).collect::<Vec<i64>>());
+}
+
+#[test]
+fn failed_load_of_a_compacted_import_restores_the_old_state() {
+    let dir = TempDir::new("badload");
+    let path = dir.0.join("a.sqdb");
+    let mut db = seed(&path);
+    let res = db.import_atomically_compacted(|db| {
+        create(db, "fresh")?;
+        load(db, "t", 110..900)?;
+        load(db, "t", 0..1)
+    });
+    assert!(res.is_err());
+    drop(db);
+    let mut db = open(&path);
+    assert!(db.table_schema("fresh").is_none());
+    assert_eq!(ids(&mut db, "t"), (0..110).collect::<Vec<i64>>());
 }

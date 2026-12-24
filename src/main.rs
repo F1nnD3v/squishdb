@@ -192,10 +192,8 @@ fn check_format_support(fmt: FileFormat) -> Result<()> {
 }
 
 /// The import is already committed, so a failed `VACUUM` must not look like a failed import.
-fn compact_after_import(db: &mut Database) {
-    if let Err(e) = db.vacuum() {
-        eprintln!("Warning: the import is committed, but VACUUM failed: {}", e);
-    }
+fn warn_vacuum_failed(e: Error) {
+    eprintln!("Warning: the import is committed, but VACUUM failed: {}", e);
 }
 
 fn run_import(db_path: &Path, src: &Path, args: &[String]) -> Result<()> {
@@ -229,7 +227,9 @@ fn run_import(db_path: &Path, src: &Path, args: &[String]) -> Result<()> {
         FileFormat::Parquet => return Err(feature_missing("Parquet")),
     };
     if !o.csv.cluster_by.is_empty() && report.created_table {
-        compact_after_import(&mut db);
+        if let Err(e) = db.vacuum() {
+            warn_vacuum_failed(e);
+        }
     }
     let src_bytes = std::fs::metadata(src)?.len();
     let db_bytes = db.stats()?.db_file_bytes;
@@ -683,7 +683,7 @@ fn run_import_bin(
     }
 
     let do_cluster = !cluster_by.is_empty();
-    db.import_atomically(|db| {
+    let load = |db: &mut Database| {
         if db.table_schema(&table_name).is_none() {
             db.create_table_clustered(&table_name, cols, cluster_by)?;
         }
@@ -739,9 +739,13 @@ fn run_import_bin(
             db.bulk_insert(&table_name, batch)?;
         }
         Ok(())
-    })?;
+    };
     if do_cluster {
-        compact_after_import(&mut db);
+        if let ((), Some(e)) = db.import_atomically_compacted(load)? {
+            warn_vacuum_failed(e);
+        }
+    } else {
+        db.import_atomically(load)?;
     }
     Ok(())
 }
