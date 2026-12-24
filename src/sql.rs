@@ -4301,8 +4301,8 @@ fn cast_value(v: Value, target_type: ColumnType) -> Value {
 }
 
 fn sql_like(text: &str, pattern: &str) -> bool {
-    let t: Vec<char> = text.to_lowercase().chars().collect();
-    let p: Vec<char> = pattern.to_lowercase().chars().collect();
+    let t: Vec<char> = text.to_ascii_lowercase().chars().collect();
+    let p: Vec<char> = pattern.to_ascii_lowercase().chars().collect();
     let (mut ti, mut pi) = (0usize, 0usize);
     let mut star_idx: Option<usize> = None;
     let mut match_idx = 0usize;
