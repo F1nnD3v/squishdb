@@ -2,6 +2,7 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
 use crate::index::{hash_value, BloomFilter, IndexKind, RangeBound};
+use crate::join_stats::distinct_keys;
 use crate::pax::ColumnZoneMap;
 use crate::memory::{parse_limit, value_rows_bytes, values_bytes, HeldRows, HASH_ENTRY_BYTES};
 use crate::types::{
@@ -5658,6 +5659,7 @@ fn plan_inner_join_order(
     rels: &[RelMeta],
     filtered_cards: &[usize],
     equi_edges: &[(usize, usize, usize, usize)], // (rel_a, col_a, rel_b, col_b)
+    edge_keys: &[f64], // distinct keys on the side of each edge that has more of them
 ) -> Vec<usize> {
     let n = rels.len();
     if n <= 1 {
@@ -5669,10 +5671,12 @@ fn plan_inner_join_order(
         let mut has_equi = false;
         let mut hits_right_unique = false;
         let mut hits_left_unique_rel: Option<usize> = None;
+        let mut keys = 1.0f64;
 
-        for &(ra, ca, rb, cb) in equi_edges {
+        for (&(ra, ca, rb, cb), &distinct) in equi_edges.iter().zip(edge_keys) {
             if ra == next && ((left_mask & (1u64 << rb)) != 0) {
                 has_equi = true;
+                keys *= distinct;
                 if rels[ra].unique_cols.contains(&ca) {
                     hits_right_unique = true;
                 }
@@ -5681,6 +5685,7 @@ fn plan_inner_join_order(
                 }
             } else if rb == next && ((left_mask & (1u64 << ra)) != 0) {
                 has_equi = true;
+                keys *= distinct;
                 if rels[rb].unique_cols.contains(&cb) {
                     hits_right_unique = true;
                 }
@@ -5701,7 +5706,9 @@ fn plan_inner_join_order(
                 let sel = (left_rows / (rels[lrel].base_row_count.max(1) as f64)).min(1.0);
                 (r * sel).max(1.0)
             } else {
-                ((left_rows * r) / left_rows.max(r).max(10.0)).max(1.0)
+                // The columns of a composite key often depend on each other, so their product counts
+                // at most as many keys as the larger side has rows.
+                ((left_rows * r) / keys.min(left_rows.max(r).max(10.0)).max(1.0)).max(1.0)
             };
             if left_rows == 0.0 || r == 0.0 {
                 out_rows = 0.0;
@@ -6255,8 +6262,18 @@ fn execute_select_with_ctes(
             }
         }
 
-        let join_order =
-            plan_inner_join_order(&all_metas[..inner_count], &filtered_cards, &equi_edges);
+        let edge_keys: Vec<f64> = equi_edges
+            .iter()
+            .map(|&(ra, ca, rb, cb)| {
+                distinct_keys(&rel_rows[ra], ca).max(distinct_keys(&rel_rows[rb], cb))
+            })
+            .collect();
+        let join_order = plan_inner_join_order(
+            &all_metas[..inner_count],
+            &filtered_cards,
+            &equi_edges,
+            &edge_keys,
+        );
         let order_desc: Vec<String> = join_order
             .iter()
             .map(|&ri| format!("{}({})", all_metas[ri].alias, filtered_cards[ri]))
