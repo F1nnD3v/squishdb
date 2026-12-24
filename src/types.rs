@@ -11,6 +11,8 @@ pub enum Error {
     Schema(String),
     InvalidData(String),
     Busy(String),
+    /// A statement needed more working memory than `DbOptions.memory_limit`. It changed nothing.
+    MemoryLimit(String),
 }
 
 impl fmt::Display for Error {
@@ -22,6 +24,7 @@ impl fmt::Display for Error {
             Error::Schema(m) => write!(f, "Schema error: {}", m),
             Error::InvalidData(m) => write!(f, "Invalid data: {}", m),
             Error::Busy(m) => write!(f, "Database busy: {}", m),
+            Error::MemoryLimit(m) => write!(f, "Memory limit exceeded: {}", m),
         }
     }
 }

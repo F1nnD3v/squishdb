@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher};
 
 use crate::index::{hash_blob, hash_f64, hash_i64, hash_str, hash_value, splitmix64};
+use crate::memory::{value_heap_bytes, ALLOC_BYTES};
 use crate::types::{ColumnType, Error, Result, Value};
 
 // ============================================================================
@@ -210,6 +211,21 @@ pub enum ColumnVector {
 }
 
 impl ColumnVector {
+    pub(crate) fn mem_bytes(&self) -> usize {
+        let text = |t: &TextBuffer| t.byte_len() + t.len() * std::mem::size_of::<usize>();
+        let (bytes, valid) = match self {
+            ColumnVector::Int64 { data, valid } => (data.len() * 8, valid),
+            ColumnVector::Float64 { data, valid } => (data.len() * 8, valid),
+            ColumnVector::DictText { dict, codes, valid } => (text(dict) + codes.len() * 4, valid),
+            ColumnVector::Text { data, valid } => (text(data), valid),
+            ColumnVector::Blob { data, valid } => {
+                let heap: usize = data.iter().map(|b| b.len() + ALLOC_BYTES).sum();
+                (heap + std::mem::size_of_val(data.as_slice()), valid)
+            }
+        };
+        bytes + valid.as_ref().map_or(0, |v| v.len())
+    }
+
     pub fn from_values(col_type: ColumnType, values: Vec<Value>) -> Self {
         let n = values.len();
         let has_invalid = match col_type {
@@ -635,6 +651,16 @@ pub enum VecAggAcc {
 }
 
 impl VecAggAcc {
+    fn heap_bytes(&self) -> usize {
+        match self {
+            VecAggAcc::Min(Some(v)) | VecAggAcc::Max(Some(v)) => value_heap_bytes(v),
+            VecAggAcc::First(Some((a, b))) | VecAggAcc::Last(Some((a, b))) => {
+                value_heap_bytes(a) + value_heap_bytes(b)
+            }
+            _ => 0,
+        }
+    }
+
     #[inline]
     pub fn new(kind: VecAggKind) -> Self {
         match kind {
@@ -3114,6 +3140,41 @@ impl VectorGroupTable {
             scratch_row_gids: Vec::new(),
             scratch_sel: Vec::new(),
         }
+    }
+
+    /// Estimated size of the groups as the rows that `into_groups` returns, which take more than
+    /// the hash tables here.
+    ///
+    /// shortcut: visits every group for composite keys and for MIN, MAX, FIRST and LAST. Track the
+    /// heap bytes on insert if a limited GROUP BY with millions of groups is too slow.
+    pub(crate) fn mem_bytes(&self) -> usize {
+        let accs_heap = |accs: &[VecAggAcc]| -> usize { accs.iter().map(VecAggAcc::heap_bytes).sum() };
+        let row = 2 * (std::mem::size_of::<Vec<Value>>() + ALLOC_BYTES)
+            + self.group_keys.len() * std::mem::size_of::<Value>()
+            + self.agg_kinds.len() * std::mem::size_of::<VecAggAcc>();
+        let mut groups = self.str_keys.len() + self.int_keys.len() + self.int_groups.len();
+        let mut heap = self.str_keys.key_bytes.len();
+        for (key, accs) in self.multi_groups.values().flatten() {
+            groups += 1;
+            heap += key.iter().map(value_heap_bytes).sum::<usize>() + accs_heap(accs);
+        }
+        let numeric = |k: &VecAggKind| {
+            matches!(k, VecAggKind::CountStar | VecAggKind::Count(_) | VecAggKind::Sum(_) | VecAggKind::Avg(_))
+        };
+        if !self.agg_kinds.iter().all(numeric) {
+            let single = self.null_group.iter().chain(&self.global_group);
+            heap += self.int_groups.values().chain(single).map(|a| accs_heap(a)).sum::<usize>();
+            for col in self.str_aggs.iter().chain(&self.int_aggs) {
+                heap += match col {
+                    VecAggCol::Min(MinMaxCol::General(v)) | VecAggCol::Max(MinMaxCol::General(v)) => {
+                        v.iter().flatten().map(value_heap_bytes).sum()
+                    }
+                    VecAggCol::Timed(_, accs) => accs_heap(accs),
+                    _ => 0,
+                };
+            }
+        }
+        groups * row + heap
     }
 
     fn merge_multi_entry(&mut self, key: Vec<Value>, accs: Vec<VecAggAcc>) {

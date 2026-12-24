@@ -3,19 +3,28 @@
 use std::fs::File;
 
 use crate::storage::{read_pax_page_from_file, PageMeta};
-use crate::types::{Error, Result, Row, Value};
+use crate::types::{ColumnType, Error, Result, Row, TableSchema, Value};
 use crate::Database;
 
 /// Limit on the estimated decoded size of the pages read ahead by one scan.
 const READ_AHEAD_BYTES: usize = 32 << 20;
 
-/// Decoded size of a page in memory, estimated from its metadata.
+/// Decoded size of a page in memory, estimated from its metadata. With `needed`, only those
+/// columns are decoded.
 ///
 /// shortcut: counts a repeated TEXT value once, because pages store it once. Upgrade when page
 /// metadata records the decoded size.
-fn decoded_bytes(meta: &PageMeta, columns: usize) -> usize {
-    let row = std::mem::size_of::<Row>() + columns * std::mem::size_of::<Value>();
-    meta.raw_pax_len as usize + meta.row_count as usize * row
+pub(crate) fn decoded_bytes(
+    meta: &PageMeta,
+    schema: &TableSchema,
+    needed: Option<&[bool]>,
+) -> usize {
+    let row = std::mem::size_of::<Row>() + schema.columns.len() * std::mem::size_of::<Value>();
+    let raw = needed.map_or(true, |needed| {
+        let wide = |t| matches!(t, ColumnType::Text | ColumnType::Blob);
+        schema.columns.iter().zip(needed).any(|(c, &n)| n && wide(c.col_type))
+    });
+    meta.row_count as usize * row + if raw { meta.raw_pax_len as usize } else { 0 }
 }
 
 impl Database {
@@ -24,10 +33,11 @@ impl Database {
     ///
     /// The slice is valid only during the call, and batches are never empty. Workers decode up
     /// to `parallel_workers` pages ahead while their estimated size stays within
-    /// `READ_AHEAD_BYTES`. A page above that limit is decoded alone. An error from `visit` or
-    /// from a page read ends the scan, and no page past the current read-ahead is read.
-    pub(crate) fn scan_batches(
-        &mut self,
+    /// 32 MiB, or an eighth of `DbOptions.memory_limit` if that is less. A page above that is
+    /// decoded alone, and one above the memory limit is an error. An error from `visit` or from a
+    /// page read ends the scan, and no page past the current read-ahead is read.
+    pub fn scan_batches(
+        &self,
         table: &str,
         mut visit: impl FnMut(&[Row]) -> Result<()>,
     ) -> Result<()> {
@@ -44,6 +54,9 @@ impl Database {
             .filter(|m| m.live_rows() > 0)
             .collect();
 
+        let read_ahead = self.memory.share(READ_AHEAD_BYTES);
+        let mut held = self.memory.hold();
+
         let mut rest = &pages[..];
         while !rest.is_empty() {
             let mut bytes = 0;
@@ -51,12 +64,15 @@ impl Database {
                 .iter()
                 .take(self.pool.worker_count())
                 .take_while(|m| {
-                    bytes += decoded_bytes(m, schema.columns.len());
-                    bytes <= READ_AHEAD_BYTES
+                    bytes += decoded_bytes(m, schema, None);
+                    bytes <= read_ahead
                 })
                 .count();
             let (window, tail) = rest.split_at(fits.max(1));
             rest = tail;
+            held.set(&format!("Reading a page of '{}'", schema.name), || {
+                window.iter().map(|m| decoded_bytes(m, schema, None)).sum()
+            })?;
             let decoded = self.pool.execute_indexed(window, |_, meta| -> Result<Vec<Row>> {
                 let mut rows = read_pax_page_from_file(&mut File::open(path)?, schema, meta, None)?;
                 let mut slot = 0;

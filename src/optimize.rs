@@ -15,6 +15,7 @@ use crate::advise::{
     LayoutKind, DEFAULT_SAMPLE_PAGES, MIN_SAVING,
 };
 use crate::index::IndexEntry;
+use crate::memory::{row_bytes, PAGE_BYTES};
 use crate::pax::{encode_pax_page, CompressionProfile};
 use crate::rpc::Json;
 use crate::sql::{extract_column_predicates, parse_sql, SelectStmt, Statement};
@@ -378,14 +379,22 @@ impl Database {
         let same_key = schema.cluster_by.len() == layout.key.len()
             && schema.cluster_by.iter().zip(&layout.key).all(|(a, b)| a.eq_ignore_ascii_case(b));
         let buffered = self.hot_buffers.get(&schema.name.to_ascii_lowercase());
-        let full = table.pages.iter().rev().skip(1).all(|p| p.row_count as usize == self.options.page_rows);
         if !same_key
-            || !full
             || buffered.is_some_and(|rows| !rows.is_empty())
             || table.pages.iter().any(|p| !p.deleted_slots.is_empty())
             || !self.uses_profile(t, layout.profile)?
         {
             return Ok(false);
+        }
+        // Every page but the last has `page_rows` rows, or it ended early at the byte limit.
+        let page_bytes = self.memory.share(PAGE_BYTES);
+        for page in table.pages.iter().rev().skip(1) {
+            if page.row_count as usize != self.options.page_rows {
+                let rows = self.storage.read_pax_page(schema, page, None)?;
+                if rows.iter().map(row_bytes).sum::<usize>() < page_bytes {
+                    return Ok(false);
+                }
+            }
         }
         // Only the key columns and the rowids decide the order.
         let columns: Vec<bool> =
@@ -660,7 +669,7 @@ impl Database {
             })
             .collect();
         let sort_bytes =
-            vacuum::sort_file_bytes(&rows, plan.live_rows, sorts, &indexes, self.catalog.indexes.len());
+            vacuum::sort_file_bytes(&self.memory, &rows, plan.live_rows, sorts, &indexes, self.catalog.indexes.len());
         plan.proposed = Some(pick.layout);
         Ok((plan, sort_bytes))
     }

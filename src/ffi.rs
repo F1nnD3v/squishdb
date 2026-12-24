@@ -32,6 +32,7 @@ pub const SQUISHDB_ERR_INVALID: c_int = 5;
 pub const SQUISHDB_ERR_BUSY: c_int = 6;
 pub const SQUISHDB_ERR_PANIC: c_int = 7;
 pub const SQUISHDB_ERR_NULL: c_int = 8;
+pub const SQUISHDB_ERR_MEMORY: c_int = 9;
 
 // ============================================================================
 // Compression Profile Constants
@@ -99,6 +100,7 @@ fn error_to_code(err: &Error) -> c_int {
         Error::Schema(_) => SQUISHDB_ERR_SCHEMA,
         Error::InvalidData(_) => SQUISHDB_ERR_INVALID,
         Error::Busy(_) => SQUISHDB_ERR_BUSY,
+        Error::MemoryLimit(_) => SQUISHDB_ERR_MEMORY,
     };
     set_last_error_code(code, &err.to_string());
     code

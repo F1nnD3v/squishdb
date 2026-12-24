@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::index::{hash_value, BloomFilter, IndexKind, RangeBound};
 use crate::pax::ColumnZoneMap;
+use crate::memory::{parse_limit, value_rows_bytes, values_bytes, HeldRows, HASH_ENTRY_BYTES};
 use crate::types::{
     CheckConstraint, ColumnDef, ColumnType, Error, FkAction, ForeignKeyDef, Result, Row,
     TableSchema, Value,
@@ -4887,6 +4888,11 @@ fn try_vectorized_group_by(
         &needed,
     )?;
 
+    let mut held = db.memory().hold();
+    held.add("The GROUP BY result", || {
+        groups.iter().map(|(k, a)| 2 * (values_bytes(k) + values_bytes(a))).sum()
+    })?;
+
     // Detect if every item_plan source is unique so values can be moved without cloning.
     let mut g_uses = vec![0usize; group_keys.len()];
     let mut a_uses = vec![0usize; agg_kinds.len()];
@@ -5116,6 +5122,9 @@ fn resolve_subqueries_in_expr(
                     sub_cols.len()
                 )));
             }
+            db.memory().hold_for_statement("The IN (SELECT ...) list", || {
+                value_rows_bytes(&sub_rows) + sub_rows.len() * std::mem::size_of::<Expr>()
+            })?;
             let list = sub_rows
                 .into_iter()
                 .map(|r| Expr::Literal(r.into_iter().next().unwrap_or(Value::Null)))
@@ -5813,6 +5822,10 @@ fn execute_select_with_ctes(
     sel: &SelectStmt,
     outer_ctes: &VirtualTables,
 ) -> Result<(Vec<String>, Vec<Vec<Value>>, String)> {
+    // Rows of CTEs and subqueries, which stay until this SELECT returns.
+    let mut held = db.memory().hold();
+    held.add("The WITH clause", || outer_ctes.values().map(|(_, r)| value_rows_bytes(r)).sum())?;
+
     // 1. Materialize any CTEs (`WITH ...`) in order (reject duplicate CTE names)
     let mut ctes = outer_ctes.clone();
     let mut local_cte_names: HashSet<String> = HashSet::new();
@@ -5824,6 +5837,7 @@ fn execute_select_with_ctes(
         }
         let (cols, rows, _) = execute_select_with_ctes(db, &cte.query, &ctes)?;
         plan_notes.push(format!("CTE '{}' ({} rows)", cte.name, rows.len()));
+        held.add(&format!("CTE '{}'", cte.name), || value_rows_bytes(&rows))?;
         ctes.insert(lower, (cols, rows));
     }
 
@@ -6023,6 +6037,7 @@ fn execute_select_with_ctes(
     let mut remaining_where_override: Option<Option<Expr>> = None;
     let mut syntactic_alias_order: Vec<String> = Vec::new();
     let (mut eval_schema, mut rows): (EvalSchema, Vec<(Option<i64>, Vec<Value>)>);
+    let mut rows_held = db.memory().hold();
 
     let mut cached_trailing_virtual: HashMap<usize, (Vec<String>, Vec<Vec<Value>>)> = HashMap::new();
     if inner_prefix_len >= 1 {
@@ -6090,6 +6105,9 @@ fn execute_select_with_ctes(
                     }
                 }
             };
+            if let Some(vrows) = &vrows {
+                held.add(&format!("Subquery '{}'", meta.alias), || value_rows_bytes(vrows))?;
+            }
             let alias_l = meta.alias.to_ascii_lowercase();
             if !seen_aliases.insert(alias_l) {
                 return Err(Error::Sql(format!(
@@ -6152,6 +6170,7 @@ fn execute_select_with_ctes(
 
         // Load each relation in 0..inner_count with its pushed single-table filters!
         let mut rel_rows: Vec<Vec<Vec<Value>>> = Vec::with_capacity(inner_count);
+        let mut rel_held = db.memory().hold();
         for ri in 0..inner_count {
             let pushed = combine_and_exprs(std::mem::take(&mut single_filters[ri]));
             let loaded: Vec<Vec<Value>> = if let Some(ref tbl_name) = all_metas[ri].physical_table {
@@ -6172,7 +6191,11 @@ fn execute_select_with_ctes(
                     m.pages_scanned,
                     sc.len()
                 ));
-                sc.into_iter().map(|r| r.values).collect()
+                let loaded: Vec<Vec<Value>> = sc.into_iter().map(|r| r.values).collect();
+                rel_held.add(&format!("JOIN input '{}'", all_metas[ri].alias), || {
+                    value_rows_bytes(&loaded)
+                })?;
+                loaded
             } else {
                 let mut vrows = cached_virtual[ri].take().unwrap_or_default();
                 if let Some(ref pf) = pushed {
@@ -6313,8 +6336,12 @@ fn execute_select_with_ctes(
                 }
             }
 
-            let mut joined: Vec<(Option<i64>, Vec<Value>)> = Vec::new();
+            let mut joined = HeldRows::new(db.memory());
+            let mut hash_held = db.memory().hold();
             if !equi_pairs.is_empty() {
+                hash_held.add("The JOIN hash table", || {
+                    right_rows.len().min(rows.len()) * HASH_ENTRY_BYTES
+                })?;
                 let l_idxs: Vec<usize> = equi_pairs.iter().map(|&(l, _)| l).collect();
                 let r_idxs: Vec<usize> = equi_pairs.iter().map(|&(_, r)| r).collect();
                 let build_right = right_rows.len() <= rows.len();
@@ -6361,7 +6388,7 @@ fn execute_select_with_ctes(
                                             }
                                         }
                                         if ok {
-                                            joined.push((None, combined));
+                                            joined.push(combined)?;
                                         }
                                     }
                                 }
@@ -6403,7 +6430,7 @@ fn execute_select_with_ctes(
                                             }
                                         }
                                         if ok {
-                                            joined.push((None, combined));
+                                            joined.push(combined)?;
                                         }
                                     }
                                 }
@@ -6438,12 +6465,13 @@ fn execute_select_with_ctes(
                             }
                         }
                         if ok {
-                            joined.push((None, combined));
+                            joined.push(combined)?;
                         }
                     }
                 }
             }
-            rows = joined;
+            rows = joined.rows;
+            rows_held = joined.held;
         }
     } else {
         // Single-table query or starts immediately with LEFT JOIN
@@ -6636,6 +6664,7 @@ fn execute_select_with_ctes(
         };
         eval_schema = es;
         rows = base_rows;
+        rows_held.add("The input rows", || rows.iter().map(|(_, v)| 40 + values_bytes(v)).sum())?;
     }
 
     // 4. Execute any remaining JOINs starting at the first LEFT JOIN (preserves LEFT JOIN semantics)
@@ -6674,6 +6703,10 @@ fn execute_select_with_ctes(
                 }
             };
 
+        let mut right_held = db.memory().hold();
+        right_held.add(&format!("JOIN input '{}'", right_alias), || {
+            value_rows_bytes(&right_rows) + right_rows.len() * HASH_ENTRY_BYTES
+        })?;
         let right_width = right_col_names.len();
         let left_width = eval_schema.cols.len();
         if eval_schema.has_alias(&right_alias) {
@@ -6731,7 +6764,7 @@ fn execute_select_with_ctes(
             }
         }
 
-        let mut joined: Vec<(Option<i64>, Vec<Value>)> = Vec::new();
+        let mut joined = HeldRows::new(db.memory());
         if !equi_pairs.is_empty() {
             plan_notes.push(format!(
                 "HASH {:?} JOIN '{}' ({} right rows, {} key(s))",
@@ -6787,7 +6820,7 @@ fn execute_select_with_ctes(
                                     }
                                 }
                                 if ok {
-                                    joined.push((None, combined));
+                                    joined.push(combined)?;
                                     matched_any = true;
                                 }
                             }
@@ -6798,7 +6831,7 @@ fn execute_select_with_ctes(
                     let mut combined = Vec::with_capacity(left_width + right_width);
                     combined.extend_from_slice(&lvals);
                     combined.resize(left_width + right_width, Value::Null);
-                    joined.push((None, combined));
+                    joined.push(combined)?;
                 }
             }
         } else {
@@ -6822,7 +6855,7 @@ fn execute_select_with_ctes(
                         None,
                     )?)? == Some(true)
                     {
-                        joined.push((None, combined));
+                        joined.push(combined)?;
                         matched_any = true;
                     }
                 }
@@ -6830,11 +6863,12 @@ fn execute_select_with_ctes(
                     let mut combined = Vec::with_capacity(left_width + right_width);
                     combined.extend_from_slice(&lvals);
                     combined.resize(left_width + right_width, Value::Null);
-                    joined.push((None, combined));
+                    joined.push(combined)?;
                 }
             }
         }
-        rows = joined;
+        rows = joined.rows;
+        rows_held = joined.held;
     }
 
     // 5. Apply any remaining WHERE conjuncts not already pushed into single-table/join scans
@@ -6949,11 +6983,20 @@ fn execute_select_with_ctes(
     }
 
     let mut out_rows: Vec<(Vec<Value>, Vec<Value>)> = Vec::new();
+    let mut out_held = db.memory().hold();
+    // DISTINCT keeps a second copy of each row in a hash table.
+    let out_bytes = |proj: &[Value], keys: &[Value]| {
+        let row = values_bytes(proj);
+        let distinct = if sel_eff.distinct { row + HASH_ENTRY_BYTES } else { 0 };
+        std::mem::size_of::<(Vec<Value>, Vec<Value>)>() + row + values_bytes(keys) + distinct
+    };
 
     if has_agg {
         plan_notes.push(format!("HASH AGGREGATE (group_by={})", sel_eff.group_by.len()));
         let mut group_order: Vec<GroupKey> = Vec::new();
         let mut groups: HashMap<GroupKey, Vec<Vec<Value>>> = HashMap::new();
+        // Row handles, which grow by doubling.
+        rows_held.add("GROUP BY", || rows.len() * 2 * std::mem::size_of::<Vec<Value>>())?;
 
         if sel_eff.group_by.is_empty() {
             let k = GroupKey(Vec::new());
@@ -6967,11 +7010,16 @@ fn execute_select_with_ctes(
                 }
                 let k = GroupKey(gvals);
                 if !groups.contains_key(&k) {
+                    rows_held.add("GROUP BY", || 2 * values_bytes(&k.0) + HASH_ENTRY_BYTES)?;
                     group_order.push(k.clone());
                 }
                 groups.entry(k).or_default().push(vals);
             }
         }
+        // A DISTINCT aggregate collects the values of one group at a time.
+        rows_held.add("GROUP BY", || {
+            groups.values().map(Vec::len).max().unwrap_or(0) * HASH_ENTRY_BYTES
+        })?;
 
         let having_resolved = sel_eff
             .having
@@ -7085,6 +7133,7 @@ fn execute_select_with_ctes(
                     Some(g_rows),
                 )?);
             }
+            out_held.add("The query result", || out_bytes(&proj, &skeys))?;
             out_rows.push((proj, skeys));
         }
     } else {
@@ -7128,6 +7177,10 @@ fn execute_select_with_ctes(
                 ..
             } = item
             {
+                // Partition keys, sort keys and results. The keys are usually columns of the row.
+                rows_held.add("The window function", || {
+                    rows.iter().map(|(_, v)| values_bytes(v) + HASH_ENTRY_BYTES).sum()
+                })?;
                 let col_vals = eval_window_column(func, over, &eval_schema, &rows)?;
                 win_cols.insert(item_idx, col_vals);
             }
@@ -7177,6 +7230,7 @@ fn execute_select_with_ctes(
                 }
                 skeys.push(eval_expr_ctx(sub_oexpr, &eval_schema, Some(vals), *rid, None)?);
             }
+            out_held.add("The query result", || out_bytes(&proj, &skeys))?;
             out_rows.push((proj, skeys));
         }
     }
@@ -7217,7 +7271,9 @@ fn execute_select_with_ctes(
 
 pub fn execute_statement(db: &mut Database, stmt: Statement) -> Result<QueryResult> {
     let prev_now = db.set_stmt_now(Some(std::time::SystemTime::now()));
+    let outer_bytes = db.memory().begin_statement();
     let res = execute_statement_inner(db, stmt);
+    db.memory().end_statement(outer_bytes);
     db.set_stmt_now(prev_now);
     res
 }
@@ -7415,6 +7471,8 @@ fn execute_statement_inner(db: &mut Database, stmt: Statement) -> Result<QueryRe
                     sel_cols.len()
                 )));
             }
+            let mut held = db.memory().hold();
+            held.add("INSERT ... SELECT", || 2 * value_rows_bytes(&sel_rows))?;
             let defaults: Vec<Value> = schema
                 .columns
                 .iter()
@@ -7575,6 +7633,13 @@ fn execute_statement_inner(db: &mut Database, stmt: Statement) -> Result<QueryRe
                         db.parallel_workers()
                     )))
                 }
+                "memory_limit" => {
+                    db.set_memory_limit(parse_limit(&value)?);
+                    Ok(QueryResult::Message(format!(
+                        "memory_limit = {}",
+                        db.memory_limit().unwrap_or(0)
+                    )))
+                }
                 _ => Err(Error::Sql(format!("Unknown PRAGMA/SET option '{}'", key))),
             }
         }
@@ -7595,6 +7660,10 @@ fn execute_statement_inner(db: &mut Database, stmt: Statement) -> Result<QueryRe
                         rows: vec![vec![Value::Integer(db.parallel_workers() as i64)]],
                     })
                 }
+                "memory_limit" => Ok(QueryResult::Rows {
+                    columns: vec!["memory_limit".into()],
+                    rows: vec![vec![Value::Integer(db.memory_limit().unwrap_or(0) as i64)]],
+                }),
                 "format_version" => Ok(QueryResult::Rows {
                     columns: vec!["format_version".into()],
                     rows: vec![vec![Value::Integer(db.format_version() as i64)]],
