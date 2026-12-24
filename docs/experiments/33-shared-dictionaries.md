@@ -1,6 +1,6 @@
 # Shared text dictionaries across pages
 
-Issue #33. Measured on 2026-12-22 with format version 5, the Balanced profile and 16,384 rows per page unless noted.
+Issue #33. Measured with format version 5, the Balanced profile and 16,384 rows per page unless noted. The first run was on 2026-12-22. A second run on 2026-12-24, on the `main` of that day, gave the same byte and read counts everywhere. Only the timings changed, so the timing tables show both runs.
 
 ## Decision
 
@@ -90,21 +90,21 @@ For flights in groups of 16, Chosen saves 81,835 bytes. It writes 10 dictionarie
 
 Both sides open the file, read the catalog and decode one text column with the same prototype reader. Each run first asks Windows to drop the file from its cache. The I/O columns exclude the catalog. A lookup hits a random page, so its byte count is one example. The scan reads the column on every page and keeps the decoded dictionaries.
 
-In a cell with two numbers, the first is local and the second is shared.
+In a cell with a slash, the first number is local and the second is shared. The time ratios are from the first and the second run.
 
 | Column | Lookup reads | Lookup bytes | Lookup time ratio | Scan reads | Scan bytes | Scan time ratio |
 |---|---:|---:|---:|---:|---:|---:|
-| 8 stable categories | 3 / 4 | 6,951 / 6,925 | 0.93 | 48 / 49 | 110,837 / 109,056 | 0.92 |
-| 5,000 names, skewed | 3 / 4 | 36,371 / 45,409 | 1.35 | 48 / 49 | 580,971 / 413,534 | 0.90 |
-| 5,000 names, uniform | 3 / 4 | 46,343 / 46,999 | 1.19 | 48 / 49 | 744,430 / 440,500 | 0.64 |
-| Slow drift | 3 / 4 | 31,582 / 38,841 | 1.34 | 48 / 49 | 505,887 / 389,324 | 0.87 |
-| Disjoint pages | 3 / 4 | 31,610 / 31,601 | 1.04 | 48 / 49 | 506,446 / 506,226 | 1.01 |
-| Rare new names | 3 / 4 | 20,408 / 20,241 | 1.12 | 48 / 49 | 326,607 / 306,583 | 0.95 |
-| Near-unique | 3 / 4 | 94,934 / 88,053 | 0.99 | 48 / 49 | 1,517,562 / 1,328,626 | 0.63 |
-| Flights `tailnum` | 3 / 4 | 28,533 / 29,171 | 1.20 | 63 / 65 | 586,661 / 517,949 | 0.87 |
-| Flights `dest` | 3 / 4 | 14,533 / 14,386 | 1.03 | 63 / 65 | 297,794 / 292,686 | 1.03 |
+| 8 stable categories | 3 / 4 | 6,951 / 6,925 | 0.93, 1.03 | 48 / 49 | 110,837 / 109,056 | 0.92, 0.94 |
+| 5,000 names, skewed | 3 / 4 | 36,371 / 45,409 | 1.35, 1.25 | 48 / 49 | 580,971 / 413,534 | 0.90, 0.84 |
+| 5,000 names, uniform | 3 / 4 | 46,343 / 46,999 | 1.19, 1.15 | 48 / 49 | 744,430 / 440,500 | 0.64, 0.61 |
+| Slow drift | 3 / 4 | 31,582 / 38,841 | 1.34, 1.34 | 48 / 49 | 505,887 / 389,324 | 0.87, 0.98 |
+| Disjoint pages | 3 / 4 | 31,610 / 31,601 | 1.04, 0.96 | 48 / 49 | 506,446 / 506,226 | 1.01, 0.97 |
+| Rare new names | 3 / 4 | 20,408 / 20,241 | 1.12, 1.14 | 48 / 49 | 326,607 / 306,583 | 0.95, 0.95 |
+| Near-unique | 3 / 4 | 94,934 / 88,053 | 0.99, 1.15 | 48 / 49 | 1,517,562 / 1,328,626 | 0.63, 0.84 |
+| Flights `tailnum` | 3 / 4 | 28,533 / 29,171 | 1.20, 0.96 | 63 / 65 | 586,661 / 517,949 | 0.87, 0.73 |
+| Flights `dest` | 3 / 4 | 14,533 / 14,386 | 1.03, 1.09 | 63 / 65 | 297,794 / 292,686 | 1.03, 0.86 |
 
-A time ratio is shared divided by local, and below 1 means sharing is faster. It compares the fastest of 81 lookups or 21 scans per side. Other builds kept the CPU and the drive busy, so single pairs ranged from 0.03 to 44 and the medians are noisy. Treat differences under about 10% as unknown. In a case with little sharing, some pages keep local chunks and read no dictionary.
+A time ratio is shared divided by local, and below 1 means sharing is faster. It compares the fastest of 81 lookups or 21 scans per side. Other builds kept the CPU and the drive busy, so single pairs ranged from 0.03 to 52 and the medians are noisy. The same ratio moved by up to 0.24 between the runs. Only the slower lookups of skewed and drifting names and the faster scan of uniform names stayed more than 20% away from 1 both times. In a case with little sharing, some pages keep local chunks and read no dictionary.
 
 ## Memory
 
@@ -116,10 +116,14 @@ A release would not get this saving by changing the file alone. `ColumnVector::D
 
 The writer has to encode the local chunk and the shared candidates to choose between them. The prototype measured whole pages with `encode_pax_page`, then the extra candidates, on one thread and without file writes. It compresses both code layouts, so this is an upper bound for the cost.
 
-| Table | Local rows per second | With shared candidates |
-|---|---:|---:|
-| Flights | 174,997 | 0.85 of local, 0.77 to 0.86 in 5 runs |
-| Synthetic tables with one text column | 701,108 to 2,240,287 | 0.35 to 0.60 of local, 0.25 to 0.72 over all runs |
+| Table | Run | Local rows per second | With shared candidates |
+|---|---|---:|---:|
+| Flights | First | 174,997 | 0.85 of local, 0.77 to 0.86 in 5 runs |
+| Flights | Second | 388,362 | 0.75 of local |
+| Synthetic tables with one text column | First | 701,108 to 2,240,287 | 0.35 to 0.60 of local, 0.25 to 0.72 over all runs |
+| Synthetic tables with one text column | Second | 1,532,917 to 3,790,920 | 0.35 to 0.51 of local |
+
+The rows per second are up to about twice as high in the second run, so compare the ratios instead.
 
 ## Correctness checks
 
@@ -145,11 +149,11 @@ This section is a plan. None of it is implemented outside the test file.
 
 **Snapshots and reclamation.** A checkpoint never overwrites a block, so a reader with an older catalog keeps its dictionaries. A checkpoint drops a directory entry when no page of the new catalog uses it. That needs the set of referenced ids per page in the page entry, or a full scan of page chunks. The bytes stay in the file until `VACUUM`. `VACUUM` already refuses to run while a snapshot is open in any process, and it writes a new file, so it can rebuild all groups and drop unused dictionaries there.
 
-**Backup and repair.** A damaged dictionary makes one column unreadable in up to a whole group of pages. Today a damaged chunk loses one page. An integrity check has to read every dictionary and check every reference.
+**Backup and repair.** A damaged dictionary makes one column unreadable in up to a whole group of pages. Today a damaged chunk loses one page. `squishdb check --full` would have to read every dictionary and check every reference.
 
 ## Format change it would need
 
-1. A new format version with its own `SQSHDBnn` magic, as `docs/FILE_FORMAT.md` requires. A released reader finds an unknown page tag only at query time.
+1. A new format version with its own `SQSHDBnn` magic, as the policy proposed in `docs/FILE_FORMAT.md` requires. A released reader finds an unknown page tag only at query time.
 2. The next unused text codec tag for a chunk with a dictionary id, a mode byte, exceptions, an optional list of used entries and codes.
 3. The dictionary directory in the catalog, a next dictionary id, and the ids each page uses.
 4. A migration step that adds an empty directory. Old pages stay valid. The new tag appears only after the newest superblock has the new version.
@@ -161,4 +165,4 @@ This section is a plan. None of it is implemented outside the test file.
 cargo test --release --test experiment_33_shared_dictionaries -- --ignored --nocapture --test-threads=1
 ```
 
-Set `SQUISHDB_EXP33_FLIGHTS` to a folder with `flights.csv`, `airlines.csv`, `airports.csv` and `planes.csv` from the nycflights13 0.0.3 package on PyPI. Without it, only the synthetic cases run. Both parts take about three minutes.
+Set `SQUISHDB_EXP33_FLIGHTS` to a folder with `flights.csv`, `airlines.csv`, `airports.csv` and `planes.csv` from the nycflights13 0.0.3 package on PyPI. Without it, only the synthetic cases run. Both parts took 97 seconds in the second run.

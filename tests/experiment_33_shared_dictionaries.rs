@@ -21,6 +21,7 @@ use squishdb::pax::{
     compress_bytes, decompress_bytes, encode_pax_page, CompressionAlgo, CompressionProfile,
     PaxHeader,
 };
+use squishdb::shared::Shared;
 use squishdb::storage::{read_pax_header_from_file, Catalog, PageMeta, StorageFile};
 use squishdb::types::{
     read_exact, read_slice, read_u8, read_uvarint, write_uvarint, ColumnType, Error, Result, Value,
@@ -276,7 +277,7 @@ impl Source {
                 let v = decode_column_vector(ColumnType::Text, &raw, &mut 0, header.row_count);
                 text.insert(c, (raw, v.unwrap()));
             }
-            pages.push(SourcePage { meta: meta.clone(), header, chunks, text });
+            pages.push(SourcePage { meta: (**meta).clone(), header, chunks, text });
         }
         Source { len: std::fs::metadata(path).unwrap().len(), catalog, pages, text_cols }
     }
@@ -485,7 +486,7 @@ fn build(src: &Source, variant: Variant, group_pages: usize, path: &Path) -> Bui
 /// Reads a prototype file and counts its I/O.
 struct Reader {
     file: File,
-    pages: Vec<PageMeta>,
+    pages: Vec<Shared<PageMeta>>,
     dicts: HashMap<u64, DictEntry>,
     cache: HashMap<u64, Rc<TextBuffer>>,
     reads: usize,
