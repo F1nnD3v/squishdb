@@ -62,7 +62,7 @@ fn encode_validity(values: &[Value], out: &mut Vec<u8>) -> (usize, bool) {
     (null_count, false)
 }
 
-fn decode_validity(buf: &[u8], pos: &mut usize, row_count: usize) -> Result<(Vec<bool>, usize)> {
+pub(crate) fn decode_validity(buf: &[u8], pos: &mut usize, row_count: usize) -> Result<(Vec<bool>, usize)> {
     let mode = read_u8(buf, pos)?;
     match mode {
         0 => Ok((vec![true; row_count], row_count)),

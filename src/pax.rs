@@ -10,6 +10,7 @@ use crate::encoding::{
     decode_column, decode_column_vector, decode_i64_stream, encode_column_refs, encode_i64_stream,
 };
 use crate::index::BloomFilter;
+use crate::stored_size::compress_column;
 use crate::types::{
     read_exact, read_u8, read_uvarint, write_uvarint, ColumnType, Error, Result, Row, TableSchema,
     Value,
@@ -467,10 +468,10 @@ pub fn encode_pax_page(
 
         let mut raw_col = Vec::new();
         encode_column_refs(col_def.col_type, &col_refs, &mut raw_col)?;
+        let (c_algo, stored_col) = compress_column(col_def.col_type, &mut raw_col, row_count, profile)?;
         let raw_col_len = u32::try_from(raw_col.len())
             .map_err(|_| Error::InvalidData("PAX column raw chunk exceeds 4 GiB".into()))?;
         raw_pax_total = raw_pax_total.saturating_add(raw_col_len);
-        let (c_algo, stored_col) = compress_bytes(&raw_col, profile)?;
         let stored_col_len = u32::try_from(stored_col.len())
             .map_err(|_| Error::InvalidData("PAX column stored chunk exceeds 4 GiB".into()))?;
 
