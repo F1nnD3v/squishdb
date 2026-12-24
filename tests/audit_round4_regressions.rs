@@ -442,3 +442,58 @@ fn ffi_cstring_open_and_close_roundtrip_under_mutex() {
         squishdb_close(db);
     }
 }
+
+#[test]
+fn a_user_column_named_rowid_survives_a_checkpoint() {
+    let path = tmp_path("user_rowid");
+    let mut db = Database::open(&path).unwrap();
+    db.execute(
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, rowid INTEGER, v TEXT);
+         CREATE INDEX by_v ON t (v);
+         INSERT INTO t VALUES (1, 100, 'a'), (2, 200, 'b'), (3, 300, 'c');
+         CREATE TABLE u (v TEXT);
+         INSERT INTO u VALUES ('a'), ('b');
+         CHECKPOINT;",
+    )
+    .unwrap();
+    let mut check = |sql: &str, expected: &[i64]| match db.execute(sql).unwrap().pop().unwrap() {
+        QueryResult::Rows { rows, .. } => {
+            let got: Vec<String> = rows.iter().map(|r| r[0].to_string()).collect();
+            let want: Vec<String> = expected.iter().map(|i| i.to_string()).collect();
+            assert_eq!(got, want, "{}", sql);
+        }
+        other => assert!(expected.is_empty(), "{}: {:?}", sql, other),
+    };
+    check("SELECT rowid FROM t ORDER BY id", &[100, 200, 300]);
+    check("SELECT rowid FROM t WHERE v = 'b'", &[200]);
+    check("SELECT rowid FROM t WHERE id = 2", &[200]);
+    check("SELECT id FROM t WHERE rowid = 200", &[2]);
+    check("SELECT id FROM t WHERE rowid BETWEEN 150 AND 250", &[2]);
+    check("SELECT SUM(rowid) FROM t", &[600]);
+    check("DELETE FROM t WHERE rowid < 150", &[]);
+    check("UPDATE t SET v = 'x' WHERE id = 2", &[]);
+    check("VACUUM", &[]);
+    check("SELECT rowid FROM t ORDER BY id", &[200, 300]);
+    // Without such a column, the name still reads the internal row id.
+    check("SELECT COUNT(*) FROM u WHERE rowid <= 1", &[1]);
+}
+
+#[test]
+fn zero_page_rows_means_the_default() {
+    let path = tmp_path("zero_page_rows");
+    let opts = squishdb::DbOptions {
+        page_rows: 0,
+        ..Default::default()
+    };
+    let rows = || vec![vec![Value::Integer(7)]; 40_000];
+    let mut db = Database::open_with_options(&path, opts.clone()).unwrap();
+    db.execute("CREATE TABLE t (n INTEGER);").unwrap();
+    db.bulk_insert("t", rows()).unwrap();
+    db.execute("CHECKPOINT; VACUUM;").unwrap();
+    assert_eq!(db.stats().unwrap().tables[0].page_count, 3);
+    drop(db);
+
+    let shared = SharedDatabase::open_with_options(&path, opts).unwrap();
+    shared.connect().execute("INSERT INTO t VALUES (8)").unwrap();
+    shared.checkpoint().unwrap();
+}
