@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use squishdb::types::{ColumnType, Error, Value};
-use squishdb::{export_csv, export_csv_file, import_csv, CsvOptions, Database, QueryResult};
+use squishdb::{export_csv, export_csv_file, import_csv, CsvOptions, Database, DbOptions, QueryResult};
 
 fn temp_path(name: &str, ext: &str) -> PathBuf {
     let mut p = std::env::temp_dir();
@@ -705,6 +705,287 @@ fn cli_import_and_export_csv() {
     let _ = std::fs::remove_file(&dst);
 }
 
+/// Opens with small pages, so an import of a few thousand rows flushes many of them.
+fn open_small_pages(path: &Path) -> Database {
+    let opts = DbOptions {
+        page_rows: 512,
+        parallel_workers: 2,
+        ..DbOptions::default()
+    };
+    Database::open_with_options(path, opts).unwrap()
+}
+
+/// `dst` with every constraint kind. 1,000 rows sit in pages and 10 more only in the WAL.
+fn constrained_db(path: &Path) -> Database {
+    let mut db = open_small_pages(path);
+    db.execute(
+        "CREATE TABLE parent (id INTEGER PRIMARY KEY);
+         INSERT INTO parent VALUES (1), (2);
+         CREATE TABLE dst (id INTEGER PRIMARY KEY, code INTEGER UNIQUE, k INTEGER,
+             qty INTEGER CHECK (qty >= 0), name TEXT NOT NULL,
+             pid INTEGER REFERENCES parent (id));
+         CREATE UNIQUE INDEX ux_k ON dst (k);
+         CREATE INDEX ix_name ON dst (name);",
+    )
+    .unwrap();
+    let rows = (1..=1000i64).map(|i| {
+        vec![
+            Value::Integer(i),
+            Value::Integer(-i),
+            Value::Integer(-i),
+            Value::Integer(0),
+            Value::Text(format!("old{}", i % 10)),
+            Value::Integer(1),
+        ]
+    });
+    db.bulk_insert("dst", rows.collect()).unwrap();
+    db.checkpoint().unwrap();
+    for i in 1001..=1010 {
+        db.execute(&format!("INSERT INTO dst VALUES ({i}, -{i}, -{i}, 0, 'hot', 2);"))
+            .unwrap();
+    }
+    db
+}
+
+/// Rows, indexed lookups, and the next generated key of `dst`.
+fn dst_state(db: &mut Database) -> (Vec<String>, i64) {
+    let rows = query(db, "SELECT * FROM dst ORDER BY id;");
+    let mut names: Vec<String> = rows.iter().map(|r| format!("{:?}", r[4])).collect();
+    names.sort();
+    names.dedup();
+    for name in names.iter().map(|n| n.split('"').nth(1).unwrap()) {
+        let indexed = query(db, &format!("SELECT id FROM dst WHERE name = '{}' ORDER BY id;", name));
+        let scanned = rows
+            .iter()
+            .filter(|r| matches!(&r[4], Value::Text(t) if t == name))
+            .map(|r| vec![r[0].clone()])
+            .collect::<Vec<_>>();
+        assert_rows_eq(&indexed, &scanned);
+    }
+    // No trace of the rejected rows in an index.
+    for sql in ["name = 'new'", "k = 1", "code = 1"] {
+        assert!(query(db, &format!("SELECT id FROM dst WHERE {};", sql)).is_empty());
+    }
+    (
+        rows.iter().map(|r| format!("{:?}", r)).collect(),
+        db.table_schema("dst").unwrap().next_rowid,
+    )
+}
+
+/// 4,096 valid records, which fill the first import batch, then `last`.
+fn late_record(sep: char, last: &str) -> String {
+    let mut body = String::from("id,code,k,qty,name,pid\n");
+    for i in 1..=4096 {
+        body.push_str(&format!("{},{i},{i},1,new,2\n", 5000 + i));
+    }
+    body.push_str(last);
+    body.push('\n');
+    body.replace(',', &sep.to_string())
+}
+
+const LATE_ERRORS: [(&str, &str); 7] = [
+    ("9999,1,9999,1,new,2", "UNIQUE"),
+    ("9999,-5,9999,1,new,2", "UNIQUE"),
+    ("5001,9999,9999,1,new,2", "UNIQUE"),
+    ("9999,9999,1,1,new,2", "UNIQUE index"),
+    ("9999,9999,9999,-1,new,2", "CHECK"),
+    ("9999,9999,9999,1,,2", "NOT NULL"),
+    ("9999,9999,9999,1,new,77", "FOREIGN KEY"),
+];
+
+#[test]
+fn late_constraint_error_leaves_existing_table_unchanged() {
+    for (sep, ext) in [(',', "csv"), ('\t', "tsv")] {
+        let db_path = temp_path("late", "sqdb");
+        let src = temp_path("late", ext);
+        let opts = CsvOptions {
+            delimiter: sep as u8,
+            ..CsvOptions::default()
+        };
+        let mut db = constrained_db(&db_path);
+        let before = dst_state(&mut db);
+        for (last, want) in LATE_ERRORS {
+            write(&src, &late_record(sep, last));
+            let err = import_csv(&mut db, &src, "dst", &opts).unwrap_err();
+            assert!(err.to_string().contains(want), "{} for {}", err, last);
+            assert!(!db.in_transaction());
+            assert_eq!(dst_state(&mut db), before, "{} {}", ext, last);
+            drop(db);
+            db = open_small_pages(&db_path);
+            assert_eq!(dst_state(&mut db), before, "{} {} after reopen", ext, last);
+        }
+
+        // The corrected file loads once, and generated keys continue after it.
+        write(&src, &late_record(sep, "9999,9999,9999,1,new,2"));
+        assert_eq!(import_csv(&mut db, &src, "dst", &opts).unwrap().rows, 4097);
+        drop(db);
+        let mut db = open_small_pages(&db_path);
+        assert_eq!(db.count_rows("dst").unwrap(), 1010 + 4097);
+        assert_eq!(query(&mut db, "SELECT id FROM dst WHERE name = 'new';").len(), 4097);
+        db.execute("INSERT INTO dst (name) VALUES ('gen');").unwrap();
+        let id = query(&mut db, "SELECT id FROM dst WHERE name = 'gen';");
+        assert!(id[0][0].exact_eq(&Value::Integer(10_000)));
+        drop(db);
+        cleanup(&db_path);
+        let _ = std::fs::remove_file(&src);
+    }
+}
+
+#[test]
+fn failed_import_inside_transaction_keeps_earlier_writes() {
+    let db_path = temp_path("late_tx", "sqdb");
+    let csv = temp_path("late_tx", "csv");
+    let opts = CsvOptions::default();
+    let mut db = constrained_db(&db_path);
+    let base = dst_state(&mut db);
+    let bad = late_record(',', LATE_ERRORS[0].0);
+    let good = late_record(',', "9999,9999,9999,1,new,2");
+
+    for begin in ["BEGIN;", "SAVEPOINT user_sp;"] {
+        db.execute(begin).unwrap();
+        db.execute("INSERT INTO dst VALUES (2000, -2000, -2000, 0, 'mine', 1);")
+            .unwrap();
+        let mine = dst_state(&mut db);
+        write(&csv, &bad);
+        import_csv(&mut db, &csv, "dst", &opts).unwrap_err();
+        assert!(db.in_transaction());
+        assert_eq!(dst_state(&mut db), mine);
+        write(&csv, &good);
+        import_csv(&mut db, &csv, "dst", &opts).unwrap();
+        assert_eq!(db.count_rows("dst").unwrap(), 1011 + 4097);
+        db.execute("ROLLBACK;").unwrap();
+        assert_eq!(dst_state(&mut db), base);
+    }
+
+    // Commit after a failed import keeps only the caller's row, also in the WAL.
+    db.execute("BEGIN; INSERT INTO dst VALUES (2000, -2000, -2000, 0, 'mine', 1);")
+        .unwrap();
+    write(&csv, &bad);
+    import_csv(&mut db, &csv, "dst", &opts).unwrap_err();
+    db.execute("COMMIT;").unwrap();
+    let committed = dst_state(&mut db);
+    assert_eq!(committed.0.len(), 1011);
+    drop(db);
+    let mut db = open_small_pages(&db_path);
+    assert_eq!(dst_state(&mut db), committed);
+    drop(db);
+    cleanup(&db_path);
+    let _ = std::fs::remove_file(&csv);
+}
+
+#[test]
+fn cli_import_bin_error_leaves_existing_table_unchanged() {
+    use std::io::Write;
+    let db_path = temp_path("bin_late", "sqdb");
+    let mut db = Database::open(&db_path).unwrap();
+    db.execute("CREATE TABLE b (id INTEGER PRIMARY KEY); INSERT INTO b VALUES (-1);")
+        .unwrap();
+    drop(db);
+
+    // Stream one full chunk (65,536 rows) and then a duplicate key.
+    for table in ["b", "fresh"] {
+        let mut stream = Vec::new();
+        stream.extend((table.len() as u32).to_le_bytes());
+        stream.extend(table.as_bytes());
+        stream.extend(1u32.to_le_bytes());
+        stream.extend(2u32.to_le_bytes());
+        stream.extend(b"id");
+        stream.extend([ColumnType::Integer as u8, 1]);
+        stream.extend(65_537u64.to_le_bytes());
+        for i in (0..65_536i64).chain([0]) {
+            stream.push(1);
+            stream.extend(i.to_le_bytes());
+        }
+        let mut child = Command::new(env!("CARGO_BIN_EXE_squishdb"))
+            .arg("import-bin")
+            .arg(&db_path)
+            .stdin(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(&stream).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("UNIQUE"));
+    }
+    let mut db = Database::open(&db_path).unwrap();
+    assert_rows_eq(&query(&mut db, "SELECT id FROM b;"), &[vec![Value::Integer(-1)]]);
+    assert!(db.table_schema("fresh").is_none());
+    drop(db);
+    cleanup(&db_path);
+}
+
+const KILL_ROWS: i64 = 20_000;
+
+/// Not a real test: `killed_import_recovers_old_or_new_state` runs this in a child process.
+/// Each step k adds `KILL_ROWS` rows with batch = k to `log` and creates table `n{k}`.
+#[test]
+fn import_kill_child_entry() {
+    let Ok(db_path) = std::env::var("SQUISHDB_IMPORT_CHILD") else {
+        return;
+    };
+    let csv = PathBuf::from(std::env::var("SQUISHDB_IMPORT_CSV").unwrap());
+    let mut db = open_small_pages(Path::new(&db_path));
+    for k in db.count_rows("log").unwrap() as i64 / KILL_ROWS.. {
+        let mut body = String::from("batch,v\n");
+        for i in 0..KILL_ROWS {
+            body.push_str(&format!("{},{}\n", k, i));
+        }
+        write(&csv, &body);
+        if db.table_schema(&format!("n{}", k)).is_none() {
+            import_csv(&mut db, &csv, &format!("n{}", k), &CsvOptions::default()).unwrap();
+        }
+        import_csv(&mut db, &csv, "log", &CsvOptions::default()).unwrap();
+    }
+}
+
+#[test]
+fn killed_import_recovers_old_or_new_state() {
+    if std::env::var("SQUISHDB_IMPORT_CHILD").is_ok() {
+        return;
+    }
+    let db_path = temp_path("kill", "sqdb");
+    let csv = temp_path("kill", "csv");
+    let mut db = open_small_pages(&db_path);
+    db.execute("CREATE TABLE log (batch INTEGER, v INTEGER); CREATE INDEX ix_b ON log (batch);")
+        .unwrap();
+    drop(db);
+
+    for round in 0..15u64 {
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "import_kill_child_entry", "--test-threads=1"])
+            .env("SQUISHDB_IMPORT_CHILD", &db_path)
+            .env("SQUISHDB_IMPORT_CSV", &csv)
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(40 + round * 53 % 400));
+        assert!(child.try_wait().unwrap().is_none(), "child stopped on its own");
+        child.kill().unwrap();
+        child.wait().unwrap();
+
+        let mut db = open_small_pages(&db_path);
+        let n = db.count_rows("log").unwrap() as i64;
+        assert_eq!(n % KILL_ROWS, 0, "round {}: partial import", round);
+        let want: Vec<Vec<Value>> = (0..n / KILL_ROWS)
+            .map(|k| {
+                let sum = KILL_ROWS * (KILL_ROWS - 1) / 2;
+                vec![Value::Integer(k), Value::Integer(KILL_ROWS), Value::Integer(sum)]
+            })
+            .collect();
+        let got = query(
+            &mut db,
+            "SELECT batch, COUNT(*), SUM(v) FROM log GROUP BY batch ORDER BY batch;",
+        );
+        assert_rows_eq(&got, &want);
+        for t in db.table_names().iter().filter(|t| *t != "log") {
+            assert_eq!(db.count_rows(t).unwrap() as i64, KILL_ROWS, "round {}: {}", round, t);
+        }
+    }
+    cleanup(&db_path);
+    let _ = std::fs::remove_file(&csv);
+}
+
 #[cfg(feature = "arrow")]
 mod arrow_formats {
     use super::*;
@@ -1023,6 +1304,97 @@ mod arrow_formats {
         let _ = std::fs::remove_file(&file);
     }
 
+    /// Batches for `dst` with 1,000 rows each. The last row of the last batch has `last_code`.
+    fn dst_batches(n: i64, last_code: i64) -> Vec<RecordBatch> {
+        (0..n)
+            .map(|b| {
+                let ids: Vec<i64> = (0..1000).map(|i| 5000 + b * 1000 + i).collect();
+                let mut codes = ids.clone();
+                if b == n - 1 {
+                    codes[999] = last_code;
+                }
+                RecordBatch::try_new(
+                    Arc::new(Schema::new(vec![
+                        Field::new("id", DataType::Int64, true),
+                        Field::new("code", DataType::Int64, true),
+                        Field::new("name", DataType::Utf8, true),
+                    ])),
+                    vec![
+                        Arc::new(Int64Array::from(ids)),
+                        Arc::new(Int64Array::from(codes)),
+                        Arc::new(StringArray::from(vec!["new"; 1000])),
+                    ],
+                )
+                .unwrap()
+            })
+            .collect()
+    }
+
+    /// Each import must fail, in and out of a transaction, and change nothing.
+    fn check_rejected(tag: &str, import: impl Fn(&mut Database, &str) -> Result<(), Error>) {
+        let db_path = temp_path(tag, "sqdb");
+        let mut db = constrained_db(&db_path);
+        let before = dst_state(&mut db);
+        import(&mut db, "dst").unwrap_err();
+        assert_eq!(dst_state(&mut db), before);
+
+        db.execute("BEGIN; INSERT INTO parent VALUES (3);").unwrap();
+        import(&mut db, "dst").unwrap_err();
+        assert_eq!(dst_state(&mut db), before);
+        db.execute("COMMIT;").unwrap();
+        drop(db);
+        let mut db = open_small_pages(&db_path);
+        assert_eq!(dst_state(&mut db), before);
+        assert_eq!(db.count_rows("parent").unwrap(), 3);
+        drop(db);
+        cleanup(&db_path);
+    }
+
+    /// Damaged files must not create a table either.
+    fn check_damaged(tag: &str, import: impl Fn(&mut Database, &str) -> Result<(), Error>) {
+        check_rejected(tag, &import);
+        let db_path = temp_path(tag, "sqdb");
+        let mut db = open_small_pages(&db_path);
+        import(&mut db, "fresh").unwrap_err();
+        assert!(db.table_schema("fresh").is_none());
+        db.execute("BEGIN; CREATE TABLE mine (x INTEGER);").unwrap();
+        import(&mut db, "fresh").unwrap_err();
+        db.execute("COMMIT;").unwrap();
+        drop(db);
+        let db = open_small_pages(&db_path);
+        assert_eq!(db.table_names(), vec!["mine".to_string()]);
+        drop(db);
+        cleanup(&db_path);
+    }
+
+    #[test]
+    fn failed_arrow_import_changes_nothing() {
+        let file = temp_path("ipc_late", "arrow");
+        let import = |db: &mut Database, t: &str| import_arrow(db, &file, t, &[]).map(|_| ());
+
+        // The last of five batches repeats a key from the first.
+        let write_stream = |batches: &[RecordBatch]| {
+            let f = std::fs::File::create(&file).unwrap();
+            let mut w =
+                arrow_ipc::writer::StreamWriter::try_new(f, &batches[0].schema()).unwrap();
+            for b in batches {
+                w.write(b).unwrap();
+            }
+            w.finish().unwrap();
+        };
+        write_stream(&dst_batches(5, 5000));
+        check_rejected("ipc_late_dup", import);
+
+        // The stream ends inside its last batch.
+        write_stream(&dst_batches(5, 99_999));
+        let len = std::fs::metadata(&file).unwrap().len();
+        let f = std::fs::OpenOptions::new().write(true).open(&file).unwrap();
+        f.set_len(len - 5000).unwrap();
+        drop(f);
+        check_damaged("ipc_late_cut", import);
+        let _ = std::fs::remove_file(&file);
+    }
+
     #[cfg(feature = "parquet")]
     mod parquet_format {
         use super::*;
@@ -1117,6 +1489,37 @@ mod arrow_formats {
 
             drop(db);
             cleanup(&db_path);
+            let _ = std::fs::remove_file(&file);
+        }
+
+        #[test]
+        fn failed_parquet_import_changes_nothing() {
+            let file = temp_path("pq_late", "parquet");
+            let import = |db: &mut Database, t: &str| import_parquet(db, &file, t, &[]).map(|_| ());
+            let write_groups = |batches: &[RecordBatch]| {
+                let f = std::fs::File::create(&file).unwrap();
+                let mut w = ArrowWriter::try_new(f, batches[0].schema(), None).unwrap();
+                for b in batches {
+                    w.write(b).unwrap();
+                    w.flush().unwrap(); // one row group per batch
+                }
+                w.close().unwrap()
+            };
+            // More than one 8,192-row read batch, with the duplicate in the last one.
+            write_groups(&dst_batches(17, 5000));
+            check_rejected("pq_late_dup", import);
+
+            // A damaged page in the last row group fails after the first batches loaded.
+            let meta = write_groups(&dst_batches(17, 99_999));
+            let bytes = std::fs::read(&file).unwrap();
+            let (start, len) = meta.row_group(16).column(0).byte_range();
+            let mut damaged = bytes.clone();
+            damaged[start as usize..(start + len) as usize].fill(0xFF);
+            std::fs::write(&file, &damaged).unwrap();
+            check_damaged("pq_late_page", import);
+
+            std::fs::write(&file, &bytes[..bytes.len() / 2]).unwrap();
+            check_damaged("pq_late_cut", import);
             let _ = std::fs::remove_file(&file);
         }
 

@@ -1,1 +1,2 @@
+tests/fixtures/format/** -text
 *.sh text eol=lf

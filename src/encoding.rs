@@ -1086,6 +1086,51 @@ pub fn decode_column(
     Ok(result)
 }
 
+/// Name of an integer stream codec tag, as `decode_i64_stream` reads it.
+pub(crate) fn int_codec_name(tag: u8) -> Result<&'static str> {
+    const NAMES: [&str; 7] = [
+        "constant",
+        "for_bitpack",
+        "delta_bitpack",
+        "delta_varint",
+        "rle",
+        "dictionary",
+        "raw",
+    ];
+    codec_name(&NAMES, tag)
+}
+
+fn codec_name(names: &[&'static str], tag: u8) -> Result<&'static str> {
+    names
+        .get(tag as usize)
+        .copied()
+        .ok_or_else(|| Error::Corruption(format!("Unknown codec tag: {}", tag)))
+}
+
+/// Codec tag and name of a decompressed column chunk. A chunk with only NULLs has no codec tag.
+pub(crate) fn column_codec(
+    col_type: ColumnType,
+    raw: &[u8],
+    row_count: usize,
+) -> Result<(Option<u8>, &'static str)> {
+    let mut pos = 0usize;
+    let (_, non_null) = decode_validity(raw, &mut pos, row_count)?;
+    if non_null == 0 {
+        return Ok((None, "all_null"));
+    }
+    let tag = read_u8(raw, &mut pos)?;
+    let name = match col_type {
+        ColumnType::Integer => int_codec_name(tag)?,
+        ColumnType::Real => {
+            codec_name(&["constant", "scaled_decimal", "byte_shuffle", "raw"], tag)?
+        }
+        ColumnType::Text | ColumnType::Blob => {
+            codec_name(&["constant", "dictionary_front_coded", "raw_split"], tag)?
+        }
+    };
+    Ok((Some(tag), name))
+}
+
 /// Fast zero-boxing typed columnar decoder directly into `ColumnVector`!
 /// - Preserves dictionary encoding (`ColumnVector::DictText`) with ZERO per-row String cloning!
 /// - Decodes `Int64` and `Float64` directly into tight contiguous Vecs without `Value` boxing!
