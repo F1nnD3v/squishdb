@@ -22,6 +22,13 @@ All notable changes to SquishDB are listed here. The format follows Keep a Chang
 
 - File locks on targets without `flock` or `LockFileEx` use a path-keyed table inside the process, so the library compiles for wasm.
 
+### Fixed
+
+- CSV, TSV, Arrow, and Parquet imports and `squishdb import-bin` keep all of their rows or none. A late UNIQUE, CHECK, NOT NULL, or FOREIGN KEY error, or a damaged later batch, used to leave earlier batches in an existing table.
+- A process that dies during an import into a new table no longer leaves an empty table.
+- An import that fails inside a transaction rolls back only its own rows.
+- A checkpoint that reached the main file no longer returns an error when the WAL truncate after it fails.
+
 ## [0.5.0-alpha.3] - 2026-12-17
 
 ### Added

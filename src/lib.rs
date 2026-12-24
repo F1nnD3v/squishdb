@@ -4,6 +4,8 @@ pub mod cache;
 pub mod csv_io;
 pub mod encoding;
 pub mod ffi;
+#[cfg(test)]
+mod import_tests;
 pub mod index;
 pub mod lock;
 pub mod mvcc;
@@ -257,6 +259,8 @@ struct TxState {
     pending_wal_ops: Vec<WalOp>,
     savepoints: Vec<SavepointState>,
     implicit_savepoint_tx: bool,
+    /// `bulk_insert` writes pages that only the closing checkpoint publishes.
+    staged_import: bool,
 }
 
 pub struct Database {
@@ -1328,6 +1332,7 @@ impl Database {
             pending_wal_ops: Vec::new(),
             savepoints: Vec::new(),
             implicit_savepoint_tx: false,
+            staged_import: false,
         });
         Ok(())
     }
@@ -1374,6 +1379,7 @@ impl Database {
                 pending_wal_ops: Vec::new(),
                 savepoints: Vec::new(),
                 implicit_savepoint_tx: true,
+                staged_import: false,
             });
         }
         let cat_snap = self.catalog.clone();
@@ -1430,6 +1436,59 @@ impl Database {
         self.hot_buffers = hot_snap;
         self.cache.clear();
         Ok(())
+    }
+
+    /// Runs a multi-batch import that keeps all of its changes or none.
+    ///
+    /// Without an active transaction, `bulk_insert` calls inside `load` write pages that no
+    /// catalog on disk references, and one checkpoint publishes them. Inside a transaction,
+    /// `load` runs under a private savepoint and the outer transaction decides the commit.
+    ///
+    /// shortcut: inside a transaction the rows stay in memory until commit, upgrade to staged
+    /// pages once a WAL frame can reference them.
+    #[doc(hidden)]
+    pub fn import_atomically<T>(
+        &mut self,
+        load: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        if self.active_tx.is_some() {
+            let sp = self.alloc_internal_savepoint("import");
+            self.savepoint(&sp)?;
+            let res = load(self);
+            if res.is_err() {
+                self.rollback_to_savepoint(&sp)?;
+            }
+            self.release_savepoint(&sp)?;
+            return res;
+        }
+
+        let was_dirty = self.dirty;
+        let saved_sb = self.storage.superblock.clone();
+        self.begin()?;
+        if let Some(tx) = self.active_tx.as_mut() {
+            tx.staged_import = true;
+        }
+        let out = match load(self) {
+            Ok(out) => out,
+            Err(e) => {
+                self.rollback()?;
+                // Nothing references the staged pages, so the next write can reuse their space.
+                self.storage.superblock = saved_sb;
+                self.dirty = was_dirty;
+                return Err(e);
+            }
+        };
+        let tx = self.active_tx.take();
+        if let Err(e) = self.checkpoint() {
+            // Keep the staged pages allocated. A failed superblock sync may still reach the disk.
+            if let Some(tx) = tx {
+                self.catalog = tx.snapshot_catalog;
+                self.hot_buffers = tx.snapshot_hot;
+            }
+            self.dirty = was_dirty;
+            return Err(e);
+        }
+        Ok(out)
     }
 
     pub fn has_savepoints(&self) -> bool {
@@ -3674,7 +3733,7 @@ impl Database {
         if batch.is_empty() {
             return Ok(0);
         }
-        if self.active_tx.is_some() {
+        if self.active_tx.as_ref().is_some_and(|tx| !tx.staged_import) {
             return self.insert_batch(table, batch);
         }
         let idx = self
@@ -4760,7 +4819,9 @@ impl Database {
 
         self.flush_dirty_indexes()?;
         self.storage.commit_catalog(&self.catalog, profile)?;
-        self.wal.truncate()?;
+        // The checkpoint is durable. Recovery skips WAL frames from older generations, so a
+        // failed truncate only costs space until the next checkpoint.
+        let _ = self.wal.truncate();
         self.dirty = false;
         Ok(())
     }

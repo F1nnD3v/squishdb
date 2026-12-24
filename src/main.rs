@@ -179,6 +179,13 @@ fn check_format_support(fmt: FileFormat) -> Result<()> {
     }
 }
 
+/// The import is already committed, so a failed `VACUUM` must not look like a failed import.
+fn compact_after_import(db: &mut Database) {
+    if let Err(e) = db.vacuum() {
+        eprintln!("Warning: the import is committed, but VACUUM failed: {}", e);
+    }
+}
+
 fn run_import(db_path: &Path, src: &Path, args: &[String]) -> Result<()> {
     let mut o = parse_file_opts(args, true)?;
     let table = o
@@ -210,7 +217,7 @@ fn run_import(db_path: &Path, src: &Path, args: &[String]) -> Result<()> {
         FileFormat::Parquet => return Err(feature_missing("Parquet")),
     };
     if !o.csv.cluster_by.is_empty() && report.created_table {
-        db.vacuum()?;
+        compact_after_import(&mut db);
     }
     let src_bytes = std::fs::metadata(src)?.len();
     let db_bytes = db.stats()?.db_file_bytes;
@@ -508,65 +515,65 @@ fn run_import_bin(
     }
 
     let do_cluster = !cluster_by.is_empty();
-    if db.table_schema(&table_name).is_none() {
-        db.create_table_clustered(&table_name, cols, cluster_by)?;
-    }
-
-    let num_rows = read_u64_le(&mut reader)?;
-    let chunk_size = squishdb::pax::DEFAULT_PAGE_ROWS * 4;
-    let mut batch: Vec<Vec<Value>> = Vec::with_capacity(chunk_size);
-
-    for _ in 0..num_rows {
-        let mut row = Vec::with_capacity(num_cols);
-        for _ in 0..num_cols {
-            let tag = read_u8_one(&mut reader)?;
-            let val = match tag {
-                0 => Value::Null,
-                1 => Value::Integer(read_u64_le(&mut reader)? as i64),
-                2 => Value::Real(f64::from_bits(read_u64_le(&mut reader)?)),
-                3 => {
-                    let len = read_u32_le(&mut reader)? as usize;
-                    if len > MAX_STREAM_ITEM_BYTES {
-                        return Err(Error::InvalidData(format!(
-                            "Stream text length {} exceeds safety cap",
-                            len
-                        )));
-                    }
-                    let mut buf = vec![0u8; len];
-                    reader.read_exact(&mut buf)?;
-                    let s = String::from_utf8(buf)
-                        .map_err(|e| Error::InvalidData(format!("Invalid UTF-8: {}", e)))?;
-                    Value::Text(s)
-                }
-                4 => {
-                    let len = read_u32_le(&mut reader)? as usize;
-                    if len > MAX_STREAM_ITEM_BYTES {
-                        return Err(Error::InvalidData(format!(
-                            "Stream blob length {} exceeds safety cap",
-                            len
-                        )));
-                    }
-                    let mut buf = vec![0u8; len];
-                    reader.read_exact(&mut buf)?;
-                    Value::Blob(buf)
-                }
-                _ => return Err(Error::InvalidData(format!("Unknown stream tag: {}", tag))),
-            };
-            row.push(val);
+    db.import_atomically(|db| {
+        if db.table_schema(&table_name).is_none() {
+            db.create_table_clustered(&table_name, cols, cluster_by)?;
         }
-        batch.push(row);
-        if batch.len() >= chunk_size {
-            db.bulk_insert(&table_name, std::mem::take(&mut batch))?;
-        }
-    }
-    if !batch.is_empty() {
-        db.bulk_insert(&table_name, batch)?;
-    }
 
+        let num_rows = read_u64_le(&mut reader)?;
+        let chunk_size = squishdb::pax::DEFAULT_PAGE_ROWS * 4;
+        let mut batch: Vec<Vec<Value>> = Vec::with_capacity(chunk_size);
+
+        for _ in 0..num_rows {
+            let mut row = Vec::with_capacity(num_cols);
+            for _ in 0..num_cols {
+                let tag = read_u8_one(&mut reader)?;
+                let val = match tag {
+                    0 => Value::Null,
+                    1 => Value::Integer(read_u64_le(&mut reader)? as i64),
+                    2 => Value::Real(f64::from_bits(read_u64_le(&mut reader)?)),
+                    3 => {
+                        let len = read_u32_le(&mut reader)? as usize;
+                        if len > MAX_STREAM_ITEM_BYTES {
+                            return Err(Error::InvalidData(format!(
+                                "Stream text length {} exceeds safety cap",
+                                len
+                            )));
+                        }
+                        let mut buf = vec![0u8; len];
+                        reader.read_exact(&mut buf)?;
+                        let s = String::from_utf8(buf)
+                            .map_err(|e| Error::InvalidData(format!("Invalid UTF-8: {}", e)))?;
+                        Value::Text(s)
+                    }
+                    4 => {
+                        let len = read_u32_le(&mut reader)? as usize;
+                        if len > MAX_STREAM_ITEM_BYTES {
+                            return Err(Error::InvalidData(format!(
+                                "Stream blob length {} exceeds safety cap",
+                                len
+                            )));
+                        }
+                        let mut buf = vec![0u8; len];
+                        reader.read_exact(&mut buf)?;
+                        Value::Blob(buf)
+                    }
+                    _ => return Err(Error::InvalidData(format!("Unknown stream tag: {}", tag))),
+                };
+                row.push(val);
+            }
+            batch.push(row);
+            if batch.len() >= chunk_size {
+                db.bulk_insert(&table_name, std::mem::take(&mut batch))?;
+            }
+        }
+        if !batch.is_empty() {
+            db.bulk_insert(&table_name, batch)?;
+        }
+        Ok(())
+    })?;
     if do_cluster {
-        db.vacuum()?;
-    } else {
-        db.checkpoint()?;
+        compact_after_import(&mut db);
     }
     Ok(())
 }

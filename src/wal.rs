@@ -476,6 +476,15 @@ pub struct WalFile {
     scratch: Vec<u8>,
 }
 
+#[cfg(test)]
+impl WalFile {
+    /// Makes every later write, truncate, and sync of this handle fail.
+    pub(crate) fn make_file_unwritable_for_test(&mut self) -> Result<()> {
+        self.file = Some(File::open(&self.path)?);
+        Ok(())
+    }
+}
+
 impl WalFile {
     pub fn wal_path_for(db_path: &Path) -> PathBuf {
         let mut os = db_path.as_os_str().to_os_string();

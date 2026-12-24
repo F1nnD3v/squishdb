@@ -123,6 +123,12 @@ SquishDB picks the format from the file extension (`.csv`, `.tsv`, `.parquet`, `
 
 When importing into a new table from CSV or TSV, SquishDB infers `INTEGER`, `REAL`, or `TEXT` per column and keeps zero-padded strings (`01234`) and leading-plus strings (`+14155550199`) as `TEXT`. Create the table first to enforce your own schema. Empty unquoted fields import as `NULL`, quoted empty strings (`""`) import as empty `TEXT`, and `BLOB` values use the `\x` hex form.
 
+An import is one unit. If it returns an error, the table keeps its previous rows, indexes, and next generated key, and an import that would have created a table leaves none. Run the corrected file again without cleaning up first. A process that dies during an import leaves the complete old or the complete new state.
+
+Outside a transaction, SquishDB writes the imported pages to the main file and publishes them with one checkpoint at the end, so only page metadata and new index entries stay in memory. If you call `import_csv`, `import_arrow`, or `import_parquet` between `db.begin()` and `db.commit()`, a failed import rolls back only its own rows, and the outer transaction decides whether a successful one stays. The rows then stay in memory until the commit. In our test, 1,000,000 four-column CSV rows peaked at 650 MB inside a transaction and 21 MB outside one.
+
+With `--cluster`, `squishdb import` runs `VACUUM` after the import commits. If only that step fails, the command prints a warning and exits with 0. Do not import the file again.
+
 CSV and TSV work in the default build with no extra crates. Parquet and Arrow IPC require optional Cargo features:
 
 ```bash
