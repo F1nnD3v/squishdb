@@ -28,6 +28,7 @@ use arrow_array::{Array, ArrayRef, RecordBatch};
 use arrow_schema::{ArrowError, DataType, Field as ArrowField, Schema, SchemaRef};
 
 use crate::csv_io::ImportReport;
+use crate::export_file::export_to_file;
 use crate::types::{ColumnDef, ColumnType, Error, Result, TableSchema, Value};
 use crate::Database;
 
@@ -518,6 +519,9 @@ fn export_source(
 }
 
 /// Writes `table` as an Arrow IPC file. Returns the number of rows written.
+///
+/// An error can leave partial output in `out`. The caller owns `out` and must discard it.
+/// [`export_arrow_file`] does this for file paths.
 pub fn export_arrow<W: Write>(db: &mut Database, table: &str, out: W) -> Result<u64> {
     let (schema, arrow_schema, rows) = export_source(db, table)?;
     let mut writer =
@@ -530,7 +534,17 @@ pub fn export_arrow<W: Write>(db: &mut Database, table: &str, out: W) -> Result<
     Ok(rows.len() as u64)
 }
 
+/// Writes `table` as an Arrow IPC file at `path`, with the same rules as
+/// [`export_csv_file`](crate::export_csv_file).
+pub fn export_arrow_file<P: AsRef<Path>>(db: &mut Database, table: &str, path: P) -> Result<u64> {
+    require_table(db, table)?;
+    export_to_file(db, path.as_ref(), |db, file| export_arrow(db, table, file))
+}
+
 /// Writes `table` as a Snappy-compressed Parquet file. Returns the number of rows written.
+///
+/// An error can leave partial output in `out`. The caller owns `out` and must discard it.
+/// [`export_parquet_file`] does this for file paths.
 #[cfg(feature = "parquet")]
 pub fn export_parquet<W: Write + Send>(db: &mut Database, table: &str, out: W) -> Result<u64> {
     use parquet::arrow::ArrowWriter;
@@ -548,6 +562,21 @@ pub fn export_parquet<W: Write + Send>(db: &mut Database, table: &str, out: W) -
     }
     writer.close().map_err(parquet_err)?;
     Ok(rows.len() as u64)
+}
+
+/// Writes `table` as a Parquet file at `path`, with the same rules as
+/// [`export_csv_file`](crate::export_csv_file).
+#[cfg(feature = "parquet")]
+pub fn export_parquet_file<P: AsRef<Path>>(db: &mut Database, table: &str, path: P) -> Result<u64> {
+    require_table(db, table)?;
+    export_to_file(db, path.as_ref(), |db, file| export_parquet(db, table, file))
+}
+
+fn require_table(db: &Database, table: &str) -> Result<()> {
+    match db.table_schema(table) {
+        Some(_) => Ok(()),
+        None => Err(Error::Schema(format!("No such table: '{}'", table))),
+    }
 }
 
 #[cfg(test)]

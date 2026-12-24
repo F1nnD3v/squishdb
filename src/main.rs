@@ -22,6 +22,7 @@ fn print_usage() {
     eprintln!("  squishdb <file.sqdb>                                  Interactive SQL REPL");
     eprintln!("  squishdb <file.sqdb> -c \"<SQL>\"                       Execute SQL statement(s)");
     eprintln!("  squishdb stats <file.sqdb>                            Show storage, index & cache stats");
+    eprintln!("  squishdb check <file.sqdb> [--full] [--json]          Verify a database or backup without changing it");
     eprintln!("  squishdb migrate <src.sqlite> <dst.sqdb> [--profile P] [--cluster tbl:c1,c2] [--threads N]");
     eprintln!("                                                        Migrate SQLite 3 file directly to .sqdb");
     eprintln!("  squishdb import <file.sqdb> <src> --table T [--format F] [--delimiter C] [--no-header]");
@@ -255,13 +256,13 @@ fn run_export(db_path: &Path, table: &str, dst: &Path, args: &[String]) -> Resul
         FileFormat::Csv | FileFormat::Tsv => squishdb::export_csv_file(&mut db, table, dst, &o.csv)?,
         #[cfg(feature = "arrow")]
         FileFormat::Arrow => {
-            squishdb::arrow_io::export_arrow(&mut db, table, std::fs::File::create(dst)?)?
+            squishdb::arrow_io::export_arrow_file(&mut db, table, dst)?
         }
         #[cfg(not(feature = "arrow"))]
         FileFormat::Arrow => return Err(feature_missing("Arrow")),
         #[cfg(feature = "parquet")]
         FileFormat::Parquet => {
-            squishdb::arrow_io::export_parquet(&mut db, table, std::fs::File::create(dst)?)?
+            squishdb::arrow_io::export_parquet_file(&mut db, table, dst)?
         }
         #[cfg(not(feature = "parquet"))]
         FileFormat::Parquet => return Err(feature_missing("Parquet")),
@@ -275,6 +276,28 @@ fn run_export(db_path: &Path, table: &str, dst: &Path, args: &[String]) -> Resul
         std::fs::metadata(dst)?.len()
     );
     Ok(())
+}
+
+/// Exits with 2 on corruption and 3 on an incomplete check. An `Err` becomes exit code 1.
+fn run_check(path: &Path, args: &[String]) -> Result<()> {
+    let (mut full, mut json) = (false, false);
+    for a in args {
+        match a.as_str() {
+            "--full" => full = true,
+            "--json" => json = true,
+            _ => return Err(Error::InvalidData(format!("Unknown check option: '{}'", a))),
+        }
+    }
+    let report = squishdb::check_database(path, full)?;
+    if json {
+        println!("{}", report.to_json());
+    } else {
+        println!("{}", report);
+    }
+    match report.outcome().exit_code() {
+        0 => Ok(()),
+        code => std::process::exit(code),
+    }
 }
 
 /// Returns true if `sql` has a top-level terminating `;` outside quotes and `--` / `/* ... */` comments.
@@ -677,6 +700,13 @@ fn main() {
                 println!("{}", db.stats()?.format_report());
                 Ok(())
             })
+        }
+        "check" => {
+            if args.len() < 3 {
+                print_usage();
+                std::process::exit(1);
+            }
+            run_check(Path::new(&args[2]), &args[3..])
         }
         "migrate" | "import-sqlite" => {
             if args.len() < 4 {
