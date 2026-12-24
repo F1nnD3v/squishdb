@@ -4,6 +4,8 @@ Decision: keep the bitmap. A position list makes files smaller, but the three re
 
 Prototype, tests and measurements are in [`tests/experiment_34_sparse_validity.rs`](../../tests/experiment_34_sparse_validity.rs). No database file contains the new layouts.
 
+The numbers were first measured on 2026-12-22. A second run on 2026-12-24, on `main` at `da41718`, gave the same byte counts in every table.
+
 ## What was compared
 
 A mixed page stores one of these after its mode byte. All-valid and all-NULL pages keep their one-byte modes.
@@ -80,7 +82,7 @@ The 2,048 raw bytes are not what a file stores. This table has the Balanced prof
 | 99.9% | random | 112 | 79 | 32 | -42.1% |
 | 99.9% | one run at the end | 52 | 20 | 17 | -5.5% |
 
-The raw size rule is not safe in every case. In 9 of 120 combinations of NULL rate, positions, values and compressed profile it made the chunk larger, by at most 78 bytes. Most of those pages have runs, which Brotli already compresses to a few dozen bytes.
+The raw size rule is not safe in every case. In 11 of 120 combinations of NULL rate, positions, values and compressed profile it made the chunk larger, by at most 78 bytes. Most of those pages have runs, which Brotli already compresses to a few dozen bytes.
 
 ## Break-even
 
@@ -128,6 +130,8 @@ Two gains need no format change:
 
 Writing with the raw size rule had medians between 0.71 and 1.42 of the shipped encode time, with one exception. At 1% NULL in Max it took 6.48 times as long (5.54 to 7.71). I did not look for the cause, and a version that ships must. Compressing all three forms took 1.16 to 3.39 times as long, and 12.86 times in that same case.
 
+The tables and medians above are from the first run. The second run, on a machine that was again running other builds, supports the same conclusions. At 99% NULL in Balanced, the list took 0.04 of the shipped time fed directly and 0.62 expanded. The bitmap read by words had medians between 0.73 and 0.95 with a full vector, and 0.20 at 99% NULL in Balanced with values only. Writing with the raw size rule had medians between 0.68 and 1.63, and 5.68 at 1% NULL in Max.
+
 ## What the tests check
 
 - Every form round-trips through the row path and the vector path at 0%, 1%, 50%, 90%, 99%, 99.9% and 100% NULL, with random positions, runs and one tail run, for all four column types and pages of 1, 7, 8, 9, 63, 65, 1,003 and 16,381 rows.
@@ -138,7 +142,7 @@ Writing with the raw size rule had medians between 0.71 and 1.42 of the shipped 
 
 ## Format change if this ships later
 
-Released readers fail on an unknown validity mode at query time, after the open succeeded. So the new modes need a new format version, as [the policy](../FILE_FORMAT.md#adding-a-codec-or-tag) says. They can share it with other codecs.
+Released readers fail on an unknown validity mode at query time, after the open succeeded. So the new modes need a new format version, as [the policy](../FILE_FORMAT.md#unknown-versions-and-tags) says. They can share it with other codecs.
 
 - Validity mode 3 lists the rows with a value. Validity mode 4 lists the NULL rows.
 - The payload is a `uvarint` count and that many `uvarint` numbers. The first is a position and each later one is the distance to the previous position.
