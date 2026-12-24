@@ -1,3 +1,4 @@
+pub mod analyze;
 #[cfg(feature = "arrow")]
 pub mod arrow_io;
 pub mod cache;
@@ -17,6 +18,10 @@ pub mod types;
 pub mod vector;
 pub mod wal;
 
+pub use analyze::{
+    analyze_database, AnalyzeProblem, AnalyzeReport, CodecUse, ColumnCost, IndexCost, LogicalBytes,
+    TableCost,
+};
 pub use csv_io::{export_csv, export_csv_file, import_csv, CsvOptions, ImportReport};
 pub use mvcc::{MvccConnection, SharedDatabase};
 pub use sqlite_import::{migrate_sqlite, MigrateOptions, MigrationReport};
@@ -315,7 +320,12 @@ impl Database {
     /// Opens a read-only snapshot connection holding an OS-level **shared** lock.
     /// Multiple processes/handles can open read-only concurrently without blocking each other.
     pub fn open_readonly<P: AsRef<Path>>(path: P) -> Result<Self> {
-        let path_buf = path.as_ref().to_path_buf();
+        Ok(Self::open_readonly_with_wal_end(path.as_ref())?.0)
+    }
+
+    /// `open_readonly`, plus the WAL offset after the last frame that it read.
+    fn open_readonly_with_wal_end(path: &Path) -> Result<(Self, u64)> {
+        let path_buf = path.to_path_buf();
         let lock = OsFileLock::try_acquire(&path_buf, false)?;
         // Hold a shared snapshot lock on `<db>-mvcc.snap.lock` when accessible so a concurrent
         // `SharedDatabase::vacuum()` cannot replace `.sqdb` while this read-only handle is open.
@@ -331,7 +341,7 @@ impl Database {
         };
         let (storage, catalog) = StorageFile::open_readonly(&path_buf)?;
         let mut wal = WalFile::open_readonly(&path_buf)?;
-        let frames = wal.read_frames(storage.superblock.generation)?;
+        let (frames, wal_end) = wal.read_frames_from(storage.superblock.generation, 0)?;
         let options = DbOptions::default();
         let pool = ParallelPool::new(options.parallel_workers);
 
@@ -364,7 +374,7 @@ impl Database {
                 }
             }
         }
-        Ok(db)
+        Ok((db, wal_end))
     }
 
     pub fn open_with_options<P: AsRef<Path>>(path: P, options: DbOptions) -> Result<Self> {

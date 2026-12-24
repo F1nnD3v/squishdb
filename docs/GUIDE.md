@@ -39,6 +39,8 @@ squishdb = { git = "https://github.com/F1nnD3v/squishdb" }
 squishdb <file.sqdb>                                  Interactive SQL REPL
 squishdb <file.sqdb> -c "<SQL>"                       Execute SQL statement(s)
 squishdb stats <file.sqdb>                            Show storage, index & cache stats
+squishdb analyze <file.sqdb> [--table T] [--sample N] [--json]
+                                                      Report storage bytes per column without changing the file
 squishdb migrate <src.sqlite> <dst.sqdb> [--profile P] [--cluster tbl:c1,c2] [--threads N]
                                                       Migrate SQLite 3 database directly to .sqdb
 squishdb import <file.sqdb> <src> --table T [--format F] [--delimiter C] [--no-header]
@@ -101,6 +103,91 @@ Inspect file size, WAL size, per-table compression ratio, index size, and cache 
 ```bash
 squishdb stats demo.sqdb
 ```
+
+### Storage per column
+
+`squishdb analyze` shows which columns, indexes, and overhead take the space:
+
+```bash
+squishdb analyze market.sqdb                              # page headers only
+squishdb analyze market.sqdb --table ticks --sample 4     # decode 4 pages for codecs and text sizes
+squishdb analyze market.sqdb --table ticks --json
+```
+
+This is the output of the second command on a synthetic file with 1,000,000 ticks, clustered by `symbol, ts`:
+
+```text
+Result: complete
+Format: v5, generation 4
+File: 14428008 bytes
+  superblocks                     1024
+  catalog                       352247
+  table pages                  9345864
+  index blocks                 4381681
+  free until VACUUM             347192
+  after last checkpoint              0
+  unattributed                       0
+Catalog before compression: 358643 bytes
+WAL: 0 bytes in a separate file, 0 bytes unread
+
+Table 'ticks': 1000000 live rows (0 buffered), 0 deleted slots, 62 pages
+  Sample: 4 of 62 pages decoded, ~ marks an estimate
+  bytes per column             logical       encoded        stored
+  rowid INTEGER                8000000        881380        591665  brotli 62, codec 2=delta_bitpack 3, codec 3=delta_varint 1
+  ts INTEGER                   8000000       1869257       1726167  brotli 62, codec 2=delta_bitpack 3, codec 3=delta_varint 1
+  symbol TEXT                 ~6000000           612           612  none 62, codec 0=constant 3, codec 1=dictionary_front_coded 1
+  bid REAL                     8000000        643853        422289  brotli 62, codec 1=scaled_decimal 4
+  volume INTEGER               8000000       1125248       1125248  none 62, codec 1=for_bitpack 4
+  note TEXT                  ~14886596      15219168       5475544  brotli 62, codec 2=raw_split 4
+  page headers                                                4339
+  unreadable pages                                               0
+  unattributed                                                   0
+  total page bytes                                         9345864
+  Index 'ticks_ts' (btree): 5991452 encoded bytes, 4381681 stored bytes, 245 blocks, 1000000 entries, 0 buffered entries
+```
+
+The `note` column and the index on `ts` take 9.86 MB of this 14.43 MB file.
+
+The report has three sizes per column:
+
+- `logical` is the size of the stored values. INTEGER and REAL count 8 bytes, TEXT and BLOB their byte length, and NULL 0 bytes.
+- `encoded` is the size after the column codec.
+- `stored` is the size in the file, after Brotli or Deflate. The words after it count chunks per secondary compression and, with `--sample`, sampled chunks per inner codec with its on-disk ID.
+
+All three include deleted slots, because their values stay in the page until it is rewritten.
+
+These rules separate a measured zero from a missing figure:
+
+- Encoded and stored sizes, page headers, and all file totals are exact. The parts of the file add up to the measured file size, and any difference is under `unattributed`.
+- Page headers do not record TEXT and BLOB lengths. Without a sample their logical size is `unknown` (JSON `null`). With a sample it is an estimate, marked `~` in text and `"logical_basis":"estimated"` in JSON. It is exact if the sample decodes every page.
+- Codec counts cover the sampled chunks only. Without a sample, JSON has `"sampled_codecs":null`.
+- An `INTEGER PRIMARY KEY` column shows `in_rowids`, because the `rowid` chunks hold its values.
+- Pages written before `ALTER TABLE ... ADD COLUMN` have no chunk for the new column. The report counts them as `absent from N older pages`.
+- An unreadable page appears under `Problem` and in `unreadable pages`. Its table is marked `PARTIAL` (`"column_figures":"partial"`). If no page is readable, the column sizes are `unknown`.
+
+`free until VACUUM` holds superseded pages, index blocks, and catalogs. Rows that are only in the WAL count as `buffered` and have no page bytes yet. `unread` WAL bytes come after the last valid frame, and no figure includes their rows. The `-mvcc.log` and lock sidecars are not part of the report. With `--table`, the file totals still cover the whole database.
+
+The JSON object starts with `"analyze_version":1`. The number goes up when a field changes meaning or goes away.
+
+| Exit code | JSON `result` | Meaning |
+|---|---|---|
+| 0 | `complete` | No damage found in the data that the report read |
+| 1 | none, the error goes to stderr | No report: wrong arguments, missing file or table, a damaged newest catalog, or a writer holds the lock |
+| 2 | `corrupt` | The report is printed, and `problems` names each damaged page, column, or overlap |
+
+`analyze` opens the file read-only. It never checkpoints, never upgrades an older format, and creates the same lock sidecars as `stats`. A `SharedDatabase` can keep committing while it runs.
+
+The default mode reads one header per page, so its runtime grows with the page count and not with the row count. `--sample N` also decodes up to N evenly spaced pages per table. Memory holds the catalog, the replayed WAL, and one column chunk at a time. On the file above, with a warm file cache in a 4-core Linux container:
+
+| Command | Time | Peak memory |
+|---|---:|---:|
+| `analyze` | 5 ms | 5.7 MB |
+| `analyze --sample 4` | 13 ms | 6.7 MB |
+| `analyze --sample 1000` (all 62 pages) | 110 ms | 6.5 MB |
+
+A large WAL needs more of both, because the report replays it in memory as every open does.
+
+### Query latency
 
 Benchmark newline-delimited queries in a single process without startup overhead:
 
@@ -235,6 +322,10 @@ db.bulk_insert("metrics", bulk)?;
 ```rust
 let stats = db.stats()?;
 println!("{}", stats.format_report());
+
+let sample = std::num::NonZeroUsize::new(4); // decode up to 4 pages per table, or None
+let report = squishdb::analyze_database("metrics.sqdb", Some("metrics"), sample)?;
+println!("{}", report); // or report.to_json()
 
 db.backup_to("metrics-backup.sqdb")?;
 ```

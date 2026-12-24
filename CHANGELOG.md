@@ -16,6 +16,7 @@ All notable changes to SquishDB are listed here. The format follows Keep a Chang
 - `GROUP BY` resolves `SELECT` aliases when no real column has that name.
 - WebAssembly build for `wasm32-wasip1` and a browser demo in `demo/wasm/` that loads a CSV into a `.sqdb` file and compares its size with the CSV, the gzipped CSV, and SQLite.
 - `squishdb_wasm_alloc` and `squishdb_wasm_free` in the C ABI on wasm targets.
+- `squishdb analyze <file.sqdb> [--table T] [--sample N] [--json]` and `analyze_database` in the library report storage bytes per column, page headers, indexes, catalog, free space, and WAL without writing to the database or its WAL. `--sample` decodes up to N pages per table to find inner codecs and TEXT and BLOB sizes. Exit codes are 0 for a complete report, 1 if no report exists, and 2 if the report found damage.
 - CI job that builds the wasm module, checks `wasm32-unknown-unknown`, and runs the Node smoke test.
 
 ### Changed

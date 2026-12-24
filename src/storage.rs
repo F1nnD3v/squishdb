@@ -8,7 +8,7 @@ use crate::index::{
 };
 use crate::pax::{
     compress_bytes, decode_column_chunk_vector, decode_pax_page, decode_rowids_chunk,
-    decompress_bytes, encode_pax_page, ColumnZoneMap, CompressionAlgo, CompressionProfile,
+    decompress_bytes, encode_pax_page, ColumnChunkMeta, ColumnZoneMap, CompressionAlgo, CompressionProfile,
     EncodedPaxPage, PaxHeader,
 };
 use crate::types::{
@@ -970,6 +970,21 @@ impl StorageFile {
             read_only: true,
             migrated_from_version: None,
         })
+    }
+
+    /// Reads one stored chunk of a page. `data_base` comes from `read_pax_header`.
+    pub(crate) fn read_chunk(
+        &mut self,
+        meta: &PageMeta,
+        data_base: u64,
+        cm: &ColumnChunkMeta,
+    ) -> Result<Vec<u8>> {
+        let off = validate_chunk_in_page(meta, data_base, cm.rel_offset, cm.stored_len)?;
+        let f = self.ensure_file_mut()?;
+        f.seek(SeekFrom::Start(off))?;
+        let mut buf = vec![0u8; cm.stored_len as usize];
+        f.read_exact(&mut buf)?;
+        Ok(buf)
     }
 
     pub fn open(path: &Path) -> Result<(Self, Catalog)> {

@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::env;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
+use std::num::NonZeroUsize;
 use std::path::Path;
 use std::time::Instant;
 
@@ -22,6 +23,8 @@ fn print_usage() {
     eprintln!("  squishdb <file.sqdb>                                  Interactive SQL REPL");
     eprintln!("  squishdb <file.sqdb> -c \"<SQL>\"                       Execute SQL statement(s)");
     eprintln!("  squishdb stats <file.sqdb>                            Show storage, index & cache stats");
+    eprintln!("  squishdb analyze <file.sqdb> [--table T] [--sample N] [--json]");
+    eprintln!("                                                        Report storage bytes per column without changing the file");
     eprintln!("  squishdb migrate <src.sqlite> <dst.sqdb> [--profile P] [--cluster tbl:c1,c2] [--threads N]");
     eprintln!("                                                        Migrate SQLite 3 file directly to .sqdb");
     eprintln!("  squishdb import <file.sqdb> <src> --table T [--format F] [--delimiter C] [--no-header]");
@@ -267,6 +270,42 @@ fn run_export(db_path: &Path, table: &str, dst: &Path, args: &[String]) -> Resul
         t0.elapsed().as_secs_f64(),
         std::fs::metadata(dst)?.len()
     );
+    Ok(())
+}
+
+/// Exits with 2 if a page, chunk, or extent is damaged. An `Err` becomes exit code 1.
+fn run_analyze(path: &Path, args: &[String]) -> Result<()> {
+    let (mut table, mut sample, mut json) = (None, None, false);
+    let mut args = args.iter();
+    while let Some(flag) = args.next() {
+        let mut value = || {
+            args.next()
+                .ok_or_else(|| Error::InvalidData(format!("Missing value for {}", flag)))
+        };
+        match flag.as_str() {
+            "--table" => table = Some(value()?.as_str()),
+            "--sample" => {
+                let v = value()?;
+                sample = Some(v.parse::<NonZeroUsize>().map_err(|_| {
+                    Error::InvalidData(format!(
+                        "Invalid --sample value: '{}' (expected a page count of 1 or more)",
+                        v
+                    ))
+                })?);
+            }
+            "--json" => json = true,
+            _ => return Err(Error::InvalidData(format!("Unknown analyze option: '{}'", flag))),
+        }
+    }
+    let report = squishdb::analyze_database(path, table, sample)?;
+    if json {
+        println!("{}", report.to_json());
+    } else {
+        println!("{}", report);
+    }
+    if !report.problems.is_empty() {
+        std::process::exit(2);
+    }
     Ok(())
 }
 
@@ -670,6 +709,13 @@ fn main() {
                 println!("{}", db.stats()?.format_report());
                 Ok(())
             })
+        }
+        "analyze" => {
+            if args.len() < 3 {
+                print_usage();
+                std::process::exit(1);
+            }
+            run_analyze(Path::new(&args[2]), &args[3..])
         }
         "migrate" | "import-sqlite" => {
             if args.len() < 4 {

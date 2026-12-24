@@ -207,8 +207,11 @@ def generate_speed_svg(v2, tp):
     x_t2 = round(205.0 + t2 * px_per_ms, 1)
     x_t3 = round(205.0 + t3 * px_per_ms, 1)
 
-    gb_ratio = f"{gb_sq/gb_sh:.2f}x faster" if gb_sh > 0 else "n/a"
-    pt_ratio = f"{pt_sq/pt_sh:.2f}x faster" if pt_sh > 0 else "n/a"
+    def ratio(sq: float, sh: float) -> str:
+        return f"{sq/sh:.2f}x faster" if sh <= sq else f"{sh/sq:.2f}x slower"
+
+    gb_ratio = ratio(gb_sq, gb_sh)
+    pt_ratio = ratio(pt_sq, pt_sh)
 
     svg = f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 355" width="760" height="355" role="img" aria-label="Query latency and insert throughput comparison for SquishDB and SQLite">
   <defs>
