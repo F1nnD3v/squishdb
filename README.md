@@ -100,6 +100,35 @@ cargo install squishdb --features parquet-zstd  # adds Zstd Parquet pages, needs
 
 Import into a new table infers INTEGER, REAL, or TEXT for each CSV column and keeps zero-padded codes such as `01234` as TEXT. Create the table first to fix the types yourself. An empty unquoted CSV field is NULL and `""` is an empty string. BLOB values use the `\x` hex form. Parquet and Arrow columns map by type, and timestamps and dates load as their raw stored integer. [src/arrow_io.rs](src/arrow_io.rs) lists the full type mapping. Nested Arrow types (lists, structs, maps) are not supported.
 
+### Verify a SQLite migration
+
+`squishdb migrate --verify` writes to a temporary file, reopens it, compares every row and index entry with the SQLite source, and only then replaces the destination. This example creates a source file with 100,000 rows:
+
+```bash
+python3 - <<'EOF'
+import sqlite3
+c = sqlite3.connect("legacy.sqlite")
+c.execute("CREATE TABLE readings (id INTEGER PRIMARY KEY, device_id INTEGER, ts INTEGER, temp REAL)")
+c.execute("CREATE INDEX by_device ON readings (device_id, ts)")
+c.executemany("INSERT INTO readings VALUES (?, ?, ?, ?)",
+              ((i, i % 50, 1700000000 + i, 20 + i % 90 / 10) for i in range(100000)))
+c.commit()
+EOF
+squishdb migrate legacy.sqlite archive.sqdb --verify
+squishdb archive.sqdb -c "SELECT COUNT(*) FROM readings WHERE device_id = 7"
+```
+
+The migration prints the size change and the row counts it verified:
+
+```text
+Migrated 1 tables, 1 indexes, 100000 rows in 0.19s: 4009984 bytes -> 152451 bytes (26.30x smaller)
+  readings: verified, 100000 source rows, 100000 destination rows
+Source 4009984 bytes, source WAL 0 bytes, destination 152451 bytes, verification 0.07s
+Verified: every row and index entry matches
+```
+
+The query on the reopened file returns 2000. A mismatch exits with 2 and keeps any previous `archive.sqdb`. Exit code 3 means that all rows match but SquishDB does not support some source objects, such as views and triggers. [docs/GUIDE.md](docs/GUIDE.md#migrating-from-sqlite) lists the checks, type conversions, and limits.
+
 ### Rust library
 
 Add the crate to `Cargo.toml`:

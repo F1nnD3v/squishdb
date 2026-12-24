@@ -19,7 +19,10 @@ pub mod wal;
 
 pub use csv_io::{export_csv, export_csv_file, import_csv, CsvOptions, ImportReport};
 pub use mvcc::{MvccConnection, SharedDatabase};
-pub use sqlite_import::{migrate_sqlite, MigrateOptions, MigrationReport};
+pub use sqlite_import::{
+    migrate_sqlite, migrate_sqlite_verified, MigrateOptions, MigrationReport, TableVerification,
+    VerifiedMigration, VerifyOutcome,
+};
 
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};

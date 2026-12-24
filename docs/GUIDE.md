@@ -40,7 +40,7 @@ squishdb <file.sqdb>                                  Interactive SQL REPL
 squishdb <file.sqdb> -c "<SQL>"                       Execute SQL statement(s)
 squishdb stats <file.sqdb>                            Show storage, index & cache stats
 squishdb migrate <src.sqlite> <dst.sqdb> [--profile P] [--cluster tbl:c1,c2] [--threads N]
-                                                      Migrate SQLite 3 database directly to .sqdb
+                 [--verify]                           Migrate SQLite 3 database directly to .sqdb
 squishdb import <file.sqdb> <src> --table T [--format F] [--delimiter C] [--no-header]
                 [--cluster c1,c2] [--profile P]       Import CSV, TSV, Parquet or Arrow IPC
 squishdb export <file.sqdb> <table> <dst> [--format F] [--delimiter C] [--no-header]
@@ -130,6 +130,53 @@ cargo build --release --features arrow         # Arrow IPC only
 cargo build --release --features parquet       # Parquet and Arrow IPC
 cargo build --release --features parquet-zstd  # adds Zstd Parquet pages (needs a C compiler)
 ```
+
+### Migrating from SQLite
+
+```bash
+squishdb migrate legacy.sqlite archive.sqdb --verify
+```
+
+Without `--verify`, `migrate` writes the destination directly and prints row and index counts. With `--verify`, it does the following:
+
+1. It hashes the SQLite file and its `-wal` file.
+2. It migrates into `archive.sqdb.verify_tmp`, closes that file, and reopens it read-only.
+3. It reads the source again and compares each table's row count, values, columns, defaults, constraints, `CLUSTER BY` columns, and indexes. Row order does not matter. Repeated rows count.
+4. It hashes the source again and stops with an error if a byte changed.
+5. It replaces `archive.sqdb`.
+
+If any step fails, the source and the previous `archive.sqdb` keep their contents. `archive.sqdb` stays locked during the run, so the command returns an error if another handle has it open.
+
+| Exit code | Meaning | Destination |
+|---|---|---|
+| 0 | Every row and index entry matches, and nothing was left out | Replaced |
+| 1 | An error stopped the run, for example because the source changed | Kept |
+| 2 | The migrated data differs from the source | Kept |
+| 3 | Every row and index entry matches, but the source has objects or properties that SquishDB does not support. The report lists them as `not migrated` | Replaced |
+
+The report names tables, columns, and indexes, and never prints row values. There is no sampling mode, because a comparison that ignores row order has to read every row.
+
+**Source snapshot.** `migrate` includes committed frames from the `-wal` file and ignores uncommitted ones. `--verify` does not lock the SQLite file. If a writer changes it during the run, or an interrupted transaction left a `-journal` file, stop the writers or migrate a copy made with `sqlite3 legacy.sqlite ".backup copy.sqlite"`.
+
+**Type conversions.** SQLite can store any type in any column, and SquishDB columns have one type. Verification accepts a conversion only if it can be reversed, and reports the number of values that changed type:
+
+| Source value | Column type in SquishDB | Accepted |
+|---|---|---|
+| INTEGER | REAL | If the REAL is exact. These are not counted, because SQLite also stores whole REAL values as integers |
+| REAL | INTEGER | If the value is whole and fits |
+| INTEGER or REAL | TEXT or BLOB | Finite values, as decimal text |
+| TEXT | INTEGER or REAL | If the number prints as the same text, so `12` but not `012` |
+| TEXT | BLOB | Yes, as UTF-8 bytes |
+| BLOB | TEXT | If the bytes are valid UTF-8 |
+| TEXT with invalid UTF-8 or UTF-16 | any | No |
+
+Anything else, such as `'abc'` in an `INTEGER` column, exits with 2. A plain `migrate` stores NULL or a rounded value there. Columns without a declared type and date columns become TEXT, and `NUMERIC` and `DECIMAL` columns become REAL.
+
+**Not migrated.** The report lists views, triggers, virtual tables, partial and expression indexes, multi-column `UNIQUE` constraints, collations other than `BINARY`, generated column expressions, `ON CONFLICT` clauses, `CHECK`, `DEFAULT`, and foreign key clauses that SquishDB cannot parse, and `AUTOINCREMENT` counters that are ahead of the largest id. It does not list `sqlite_stat` tables, `STRICT`, or `WITHOUT ROWID`. Tables without an `INTEGER PRIMARY KEY` get new rowids, and verification does not compare them.
+
+**Limits.** Verification compares sums of 128-bit hashes with random keys, so its memory use does not grow with the number of rows. It holds one destination page or index block at a time, plus the committed pages of the SQLite WAL. Migration and verification share the same SQLite file parser, so verification cannot find a mistake in that parser.
+
+In Rust, `squishdb::migrate_sqlite_verified` returns a `VerifiedMigration`. Check its `outcome()`, because a mismatch is a report and not an `Err`.
 
 ## Using SquishDB in Rust
 

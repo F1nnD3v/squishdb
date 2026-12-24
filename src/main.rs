@@ -6,7 +6,10 @@ use std::time::Instant;
 
 use squishdb::pax::CompressionProfile;
 use squishdb::types::{ColumnDef, ColumnType, Error, Result, Value};
-use squishdb::{migrate_sqlite, Database, DbOptions, MigrateOptions, QueryResult};
+use squishdb::{
+    migrate_sqlite, migrate_sqlite_verified, Database, DbOptions, MigrateOptions, MigrationReport,
+    QueryResult,
+};
 
 const MAX_STREAM_ITEM_BYTES: usize = 256 * 1024 * 1024; // 256 MiB safety cap
 const MAX_STREAM_IDENT_BYTES: usize = 65_536;
@@ -23,7 +26,7 @@ fn print_usage() {
     eprintln!("  squishdb <file.sqdb> -c \"<SQL>\"                       Execute SQL statement(s)");
     eprintln!("  squishdb stats <file.sqdb>                            Show storage, index & cache stats");
     eprintln!("  squishdb migrate <src.sqlite> <dst.sqdb> [--profile P] [--cluster tbl:c1,c2] [--threads N]");
-    eprintln!("                                                        Migrate SQLite 3 file directly to .sqdb");
+    eprintln!("                   [--verify]                           Migrate SQLite 3 file directly to .sqdb");
     eprintln!("  squishdb import <file.sqdb> <src> --table T [--format F] [--delimiter C] [--no-header]");
     eprintln!("                  [--cluster c1,c2] [--profile P]       Import CSV, TSV, Parquet or Arrow IPC");
     eprintln!("  squishdb export <file.sqdb> <table> <dst> [--format F] [--delimiter C] [--no-header]");
@@ -653,6 +656,24 @@ fn run_bench_lookup(db_path: &Path) -> Result<()> {
     Ok(())
 }
 
+fn print_migration(rep: &MigrationReport, t0: Instant) {
+    let ratio = if rep.sqdb_bytes > 0 {
+        (rep.sqlite_bytes as f64) / (rep.sqdb_bytes as f64)
+    } else {
+        1.0
+    };
+    println!(
+        "Migrated {} tables, {} indexes, {} rows in {:.2}s: {} bytes -> {} bytes ({:.2}x smaller)",
+        rep.tables_migrated,
+        rep.indexes_migrated,
+        rep.total_rows,
+        t0.elapsed().as_secs_f64(),
+        rep.sqlite_bytes,
+        rep.sqdb_bytes,
+        ratio
+    );
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
@@ -680,6 +701,7 @@ fn main() {
             let dst = Path::new(&args[3]);
             let mut mopts = MigrateOptions::default();
             let mut cluster_map: HashMap<String, Vec<String>> = HashMap::new();
+            let mut verify = false;
             let mut parse_err: Option<Error> = None;
             let mut i = 4;
             while i < args.len() {
@@ -698,6 +720,7 @@ fn main() {
                         }
                         i += 1;
                     }
+                    "--verify" => verify = true,
                     "--threads" => {
                         if i + 1 >= args.len() {
                             parse_err = Some(Error::InvalidData("Missing value for --threads".into()));
@@ -758,23 +781,18 @@ fn main() {
             } else {
                 mopts.cluster_by = cluster_map;
                 let t0 = Instant::now();
-                migrate_sqlite(src, dst, mopts).map(|rep| {
-                    let ratio = if rep.sqdb_bytes > 0 {
-                        (rep.sqlite_bytes as f64) / (rep.sqdb_bytes as f64)
-                    } else {
-                        1.0
-                    };
-                    println!(
-                        "Migrated {} tables, {} indexes, {} rows in {:.2}s: {} bytes -> {} bytes ({:.2}x smaller)",
-                        rep.tables_migrated,
-                        rep.indexes_migrated,
-                        rep.total_rows,
-                        t0.elapsed().as_secs_f64(),
-                        rep.sqlite_bytes,
-                        rep.sqdb_bytes,
-                        ratio
-                    );
-                })
+                if verify {
+                    migrate_sqlite_verified(src, dst, mopts).map(|rep| {
+                        print_migration(&rep.migration, t0);
+                        println!("{}", rep);
+                        match rep.outcome().exit_code() {
+                            0 => {}
+                            code => std::process::exit(code),
+                        }
+                    })
+                } else {
+                    migrate_sqlite(src, dst, mopts).map(|rep| print_migration(&rep, t0))
+                }
             }
         }
         "import" => {
