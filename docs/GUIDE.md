@@ -390,6 +390,21 @@ SquishDB picks the smallest lossless codec per column per 16,384-row page, so de
    - `CompressionProfile::None`: columnar encodings only (Delta, FOR, RLE, Dictionary) with no general-purpose compressor.
 4. **Run `CHECKPOINT;` after bulk writes.** Uncheckpointed rows sit uncompressed in `.sqdb-wal` until `auto_checkpoint_rows` (default 32,768) or an explicit `CHECKPOINT;`.
 
+## VACUUM memory and disk space
+
+`VACUUM` reads each table a few pages at a time and writes the new file as it goes. The row sort holds up to 64 MiB of decoded rows, and all index sorts together hold another 64 MiB. Beyond that, `VACUUM` writes sorted runs to disk and merges them. A table without `CLUSTER BY` skips the row sort if its pages do not overlap in rowid. Updates of older rows and `INTEGER PRIMARY KEY` values inserted out of order cause such overlaps.
+
+Two things can push memory above these limits. `VACUUM` decodes and compresses whole pages, so a page of large text or BLOB values must fit in memory. The page and index directory in the catalog also stays in memory, as it does for any open database.
+
+`VACUUM` needs free disk space next to the database for these files:
+
+| File | Size |
+|---|---|
+| `mydb.sqdb.vacuum` | The compacted database, which replaces `mydb.sqdb` at the end |
+| `mydb.sqdb.vacuum-sort-<n>` | Uncompressed rows of one table at a time if the row sort spills, plus the uncompressed index entries. A sort that needs an extra merge pass takes twice its size |
+
+`VACUUM` deletes both kinds of file if it fails, for example on a full disk, and the old database stays in place. A killed process can leave them behind. The next `VACUUM` removes them, or you can delete them while no process has the database open.
+
 ## Files, locking, and durability
 
 | File | Purpose |
@@ -437,6 +452,9 @@ cargo test --release --test audit_regressions
 Benchmark scripts require Python 3, plus `pyarrow` if you want the Apache Parquet comparison:
 
 ```bash
+# Peak RSS, temporary bytes, and time of VACUUM
+python3 benchmarks/vacuum_memory.py
+
 python3 benchmarks/compare_sqlite.py balanced
 python3 benchmarks/compare_industry.py
 python3 benchmarks/bench_v2.py

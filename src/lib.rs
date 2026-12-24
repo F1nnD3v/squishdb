@@ -14,6 +14,7 @@ pub mod sql;
 pub mod sqlite_import;
 pub mod storage;
 pub mod types;
+mod vacuum;
 pub mod vector;
 pub mod wal;
 
@@ -283,20 +284,17 @@ pub struct Database {
 }
 
 pub fn sort_rows_by_cluster(schema: &TableSchema, rows: &mut [Row]) {
-    if schema.cluster_by.is_empty() {
-        rows.sort_by_key(|r| r.rowid);
-        return;
-    }
+    rows.sort_by(cluster_cmp(schema));
+}
+
+/// Orders rows by the table's `CLUSTER BY` columns, then by rowid.
+pub(crate) fn cluster_cmp(schema: &TableSchema) -> impl Fn(&Row, &Row) -> Ordering {
     let idxs: Vec<usize> = schema
         .cluster_by
         .iter()
         .filter_map(|c| schema.col_index(c))
         .collect();
-    if idxs.is_empty() {
-        rows.sort_by_key(|r| r.rowid);
-        return;
-    }
-    rows.sort_by(|a, b| {
+    move |a, b| {
         for &ci in &idxs {
             let o = a.values[ci].sql_cmp(&b.values[ci]);
             if o != Ordering::Equal {
@@ -304,7 +302,7 @@ pub fn sort_rows_by_cluster(schema: &TableSchema, rows: &mut [Row]) {
             }
         }
         a.rowid.cmp(&b.rowid)
-    });
+    }
 }
 
 impl Database {
@@ -4783,110 +4781,23 @@ impl Database {
         let mut new_catalog = Catalog::default();
         new_storage.superblock.next_table_id = self.storage.superblock.next_table_id;
 
-        let page_rows = self.options.page_rows;
         let profile = self.options.compression;
-
-        let mut new_indexes: Vec<IndexEntry> = self
-            .catalog
-            .indexes
-            .iter()
-            .map(|i| {
-                IndexEntry::new_composite(
-                    i.name.clone(),
-                    i.table_name.clone(),
-                    i.columns.clone(),
-                    i.desc.clone(),
-                    i.kind,
-                    i.unique,
-                )
-            })
-            .collect();
-
-        for t_idx in 0..self.catalog.tables.len() {
-            let schema = self.catalog.tables[t_idx].schema.clone();
-            let mut live_rows = self.scan_all(&schema.name)?;
-            sort_rows_by_cluster(&schema, &mut live_rows);
-
-            let chunks: Vec<&[Row]> = live_rows.chunks(page_rows).collect();
-            let mut new_pages = Vec::with_capacity(chunks.len());
-
-            if chunks.len() >= 2 && self.pool.worker_count() > 1 {
-                let encoded: Vec<Result<_>> = self
-                    .pool
-                    .execute_indexed(&chunks, |_, chunk| {
-                        encode_pax_page(&schema, chunk, profile)
-                    });
-                for (chunk, enc_res) in chunks.into_iter().zip(encoded) {
-                    let meta = new_storage.write_encoded_pax_page(enc_res?)?;
-                    let pid = meta.page_id;
-                    for ix in &mut new_indexes {
-                        if ix.table_name.eq_ignore_ascii_case(&schema.name) {
-                            let cis: Option<Vec<usize>> =
-                                ix.columns.iter().map(|c| schema.col_index(c)).collect();
-                            if let Some(cis) = cis {
-                                let tuples: Vec<Vec<Value>> = chunk
-                                    .iter()
-                                    .map(|r| cis.iter().map(|&ci| r.values[ci].clone()).collect())
-                                    .collect();
-                                ix.index_page_tuples_unsorted(pid, tuples);
-                            }
-                        }
-                    }
-                    new_pages.push(meta);
-                }
-            } else {
-                for chunk in chunks {
-                    let meta = new_storage.write_pax_page(&schema, chunk, profile)?;
-                    let pid = meta.page_id;
-                    for ix in &mut new_indexes {
-                        if ix.table_name.eq_ignore_ascii_case(&schema.name) {
-                            let cis: Option<Vec<usize>> =
-                                ix.columns.iter().map(|c| schema.col_index(c)).collect();
-                            if let Some(cis) = cis {
-                                let tuples: Vec<Vec<Value>> = chunk
-                                    .iter()
-                                    .map(|r| cis.iter().map(|&ci| r.values[ci].clone()).collect())
-                                    .collect();
-                                ix.index_page_tuples_unsorted(pid, tuples);
-                            }
-                        }
-                    }
-                    new_pages.push(meta);
-                }
-            }
-
-            new_catalog.tables.push(TableEntry {
-                schema,
-                pages: new_pages,
-            });
+        // Nothing below reads the caches, and a successful VACUUM empties them anyway.
+        self.cache.clear();
+        self.index_cache.clear();
+        let source = vacuum::Source {
+            path: &self.path,
+            catalog: &self.catalog,
+            hot: &self.hot_buffers,
+            pool: &self.pool,
+            page_rows: self.options.page_rows,
+            profile,
+        };
+        if let Err(e) = vacuum::rebuild(&source, &mut new_storage, &mut new_catalog) {
+            drop(new_storage);
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e);
         }
-
-        // Sort each rebuilt index ONCE (O(N log N) instead of O(P^2 R log(PR))) and write blocks.
-        for ix in &mut new_indexes {
-            ix.sort_pending();
-            match ix.kind {
-                IndexKind::Hash => {
-                    let entries = std::mem::take(&mut ix.pending_entries);
-                    let mut blocks = Vec::new();
-                    for chunk in entries.chunks(INDEX_BLOCK_ENTRIES) {
-                        blocks.push(new_storage.write_index_block(chunk, profile)?);
-                    }
-                    ix.blocks = blocks;
-                }
-                IndexKind::BTree => {
-                    let entries = std::mem::take(&mut ix.pending_btree);
-                    let key_cols = ix.columns.len();
-                    let mut blocks = Vec::new();
-                    for chunk in entries.chunks(INDEX_BLOCK_ENTRIES) {
-                        blocks.push(
-                            new_storage.write_btree_index_block(chunk, key_cols, profile)?,
-                        );
-                    }
-                    ix.btree_blocks = blocks;
-                }
-            }
-        }
-        new_catalog.indexes = new_indexes;
 
         // Keep generation strictly monotonic across VACUUM so stale pre-vacuum WAL frames
         // are ignored even if power fails between atomic file replacement and WAL truncation.

@@ -20,6 +20,7 @@ All notable changes to SquishDB are listed here. The format follows Keep a Chang
 
 ### Changed
 
+- `VACUUM`, and the clustered `squishdb import` that calls it, sorts rows and index entries in at most 64 MiB each and spills the rest to `.vacuum-sort-<n>` files next to the database. It used to hold every decoded row of a table in memory. `benchmarks/vacuum_memory.py` measures peak RSS and temporary bytes.
 - File locks on targets without `flock` or `LockFileEx` use a path-keyed table inside the process, so the library compiles for wasm.
 
 ## [0.5.0-alpha.3] - 2026-12-17

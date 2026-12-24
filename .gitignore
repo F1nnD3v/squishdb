@@ -10,6 +10,7 @@
 *.sqdb.backup_tmp
 *.sqlite
 *.db
+*.sqdb.vacuum-sort-*
 
 # Benchmark outputs & Python cache
 benchmarks/*_results.json
