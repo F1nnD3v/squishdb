@@ -754,7 +754,7 @@ SquishDB picks the smallest lossless codec per column per 16,384-row page, so de
 3. **Pick the compression profile for your workload.**
    - `CompressionProfile::Balanced` (default): adaptive Brotli, Zlib, or Raw per chunk. Best default.
    - `CompressionProfile::Max`: strongest compression for archival tables, roughly 5% to 15% smaller on text and JSON at higher write CPU cost.
-   - `CompressionProfile::Fast`: Zlib fast mode for write-heavy workloads.
+   - `CompressionProfile::Fast`: Zlib fast mode for write-heavy workloads. It compares fewer codecs by stored size than the other two.
    - `CompressionProfile::None`: columnar encodings only (Delta, FOR, RLE, Dictionary) with no general-purpose compressor.
 4. **Run `CHECKPOINT;` after bulk writes.** Uncheckpointed rows sit uncompressed in `.sqdb-wal` until `auto_checkpoint_rows` (default 32,768) or an explicit `CHECKPOINT;`.
 
