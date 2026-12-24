@@ -7,7 +7,7 @@
 *.sqdb-wal
 *.sqdb.lock
 *.sqdb.vacuum
-*.sqdb.backup_tmp
+*.backup_tmp
 *.sqlite
 *.db
 
