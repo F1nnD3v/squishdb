@@ -28,6 +28,8 @@ Each column has 131,072 values in 8 pages of 16,384 rows, the default page size.
 
 `Raw allowed` keeps the smaller of `Raw` and the current choice for each page. The last two columns add one XOR variant to that and show the change against `Raw allowed`.
 
+The sizes and times come from commit `15e3cb9` of `main`, measured on 2026-12-24. A run on 2026-12-22 on an older base gave the same byte counts.
+
 ## Encoded size
 
 Bits per value of the two bit-packed variants, before secondary compression. Reusing the window is smaller than a fresh window on every column except the constant one, where both are equal.
@@ -225,85 +227,85 @@ The prototype encodes the current chunk and the XOR chunk, compresses both and k
 
 ## Time
 
-One page per step, seven steps interleaved in each of 25 rounds. A ratio is the median over the rounds, with the 10th and 90th percentile in parentheses. Other builds kept the CPU saturated, so the absolute times are too high and the spread is wide. Read them as rough factors. Encode time includes compression and decode time includes decompression, without the CRC32 check.
+One page per step, seven steps interleaved in each of 25 rounds. A ratio is the median over the rounds, with the 10th and 90th percentile in parentheses. Other builds ran at the same time, so the absolute times are too high and the spread is wide. Read them as rough factors. Encode time includes compression and decode time includes decompression, without the CRC32 check.
 
-Without secondary compression, XOR decodes 2 to 9 times slower than the current codec on every column that the current encoder stores with `ByteShuffle`. With `Balanced` it is faster on some columns, because it gives Brotli fewer bytes to read. Trying a second codec and keeping the smaller chunk costs a second compression.
+Without secondary compression, XOR decodes 2.4 to 8.1 times slower than the current codec on every column that the current encoder stores with `ByteShuffle`. With `Balanced` it is faster on some columns, because it gives Brotli fewer bytes to read. Trying a second codec and keeping the smaller chunk costs a second compression.
 
 `None`:
 
 | Data | Encode ms now | XOR / now | Now and XOR, smaller kept / now | Now and raw, smaller kept / now | Decode MB/s now | XOR MB/s | XOR time / now | Raw time / now |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| sensor, smooth f64 | 0.26 | 2.13 (1.38 to 3.63) | 3.03 (2.20 to 6.39) | 3.05 (1.53 to 25.64) | 3519 | 380 | 8.69 (4.31 to 16.43) | 0.40 (0.23 to 0.75) |
-| sensor, noisy f64 | 0.27 | 1.41 (0.73 to 3.41) | 3.25 (1.58 to 7.53) | 2.29 (1.02 to 16.92) | 2481 | 365 | 6.79 (3.07 to 11.82) | 0.34 (0.18 to 0.54) |
-| sensor, noisy f32 widened | 0.16 | 1.48 (0.94 to 2.39) | 3.82 (1.95 to 32.76) | 2.12 (1.40 to 3.40) | 2897 | 380 | 7.79 (4.56 to 12.49) | 0.33 (0.21 to 0.45) |
-| sensor, 12-bit ADC in volts | 0.12 | 1.55 (1.00 to 1.92) | 3.19 (2.14 to 5.27) | 1.89 (1.30 to 2.49) | 3456 | 588 | 6.23 (3.23 to 7.83) | 0.39 (0.16 to 0.42) |
-| sensor, held f64 | 0.14 | 0.38 (0.23 to 0.56) | 1.15 (0.45 to 2.24) | 2.23 (0.88 to 3.71) | 3232 | 1530 | 2.38 (1.54 to 2.84) | 0.38 (0.21 to 0.44) |
-| price, cents | 0.99 | 0.26 (0.18 to 0.36) | 1.25 (0.96 to 1.81) | 1.18 (0.96 to 1.62) | 978 | 455 | 1.95 (1.11 to 2.98) | 0.11 (0.07 to 0.18) |
-| price, split-adjusted | 0.19 | 1.62 (0.69 to 4.29) | 2.52 (1.33 to 4.36) | 1.11 (0.55 to 4.05) | 2959 | 290 | 7.93 (3.21 to 13.15) | 0.41 (0.10 to 0.91) |
-| price, running VWAP | 0.12 | 1.85 (0.98 to 3.14) | 2.96 (1.40 to 4.26) | 1.61 (0.76 to 2.57) | 3452 | 460 | 7.33 (4.17 to 12.99) | 0.37 (0.24 to 0.64) |
-| decimal, 3 digits | 1.44 | 0.17 (0.05 to 0.28) | 1.38 (0.24 to 4.85) | 1.19 (0.24 to 4.96) | 641 | 440 | 1.40 (1.08 to 2.17) | 0.07 (0.04 to 0.09) |
-| decimal, 7-digit GPS track | 0.10 | 1.71 (0.06 to 2.83) | 2.87 (0.07 to 4.41) | 1.42 (0.06 to 2.10) | 3486 | 461 | 6.48 (3.66 to 9.14) | 0.38 (0.11 to 0.48) |
-| constant | 0.03 | 0.97 (0.69 to 2.09) | 1.55 (0.78 to 2.07) | 2.21 (1.46 to 7.38) | 74898 | 1883 | 41.60 (4.63 to 59.68) | 7.82 (0.96 to 9.36) |
-| random, 0 to 1 | 0.10 | 1.98 (1.40 to 3.13) | 2.84 (1.52 to 4.12) | 1.54 (0.81 to 3.62) | 3424 | 501 | 7.01 (5.84 to 7.96) | 0.40 (0.30 to 0.63) |
-| random, 64-bit patterns | 0.11 | 1.96 (1.03 to 3.48) | 3.18 (1.86 to 4.18) | 1.52 (0.84 to 2.69) | 3569 | 520 | 6.63 (4.92 to 9.40) | 0.39 (0.24 to 0.67) |
+| sensor, smooth f64 | 0.22 | 2.06 (1.48 to 3.10) | 2.73 (1.92 to 5.56) | 1.95 (1.37 to 3.52) | 3481 | 446 | 8.12 (4.46 to 8.67) | 0.38 (0.22 to 0.64) |
+| sensor, noisy f64 | 0.17 | 1.41 (0.99 to 2.33) | 2.60 (1.91 to 4.54) | 2.10 (1.21 to 3.21) | 2868 | 515 | 5.72 (4.31 to 7.52) | 0.33 (0.24 to 0.39) |
+| sensor, noisy f32 widened | 0.15 | 1.72 (1.30 to 2.28) | 3.57 (2.29 to 4.52) | 2.34 (1.10 to 3.50) | 2940 | 453 | 6.85 (4.56 to 9.40) | 0.31 (0.23 to 0.51) |
+| sensor, 12-bit ADC in volts | 0.14 | 1.32 (1.10 to 2.60) | 3.39 (1.82 to 5.26) | 1.63 (1.12 to 2.91) | 3242 | 481 | 6.46 (2.46 to 8.44) | 0.36 (0.11 to 0.56) |
+| sensor, held f64 | 0.11 | 0.33 (0.19 to 0.49) | 1.40 (0.80 to 1.96) | 1.35 (1.05 to 2.16) | 3540 | 1491 | 2.44 (1.86 to 2.65) | 0.36 (0.29 to 0.49) |
+| price, cents | 0.75 | 0.25 (0.20 to 0.38) | 1.25 (1.01 to 1.83) | 1.08 (0.83 to 1.66) | 1151 | 552 | 2.08 (1.39 to 2.83) | 0.12 (0.08 to 0.14) |
+| price, split-adjusted | 0.10 | 1.57 (1.42 to 3.09) | 2.52 (2.00 to 4.60) | 1.21 (0.88 to 1.73) | 3732 | 446 | 6.86 (5.18 to 9.62) | 0.39 (0.25 to 0.48) |
+| price, running VWAP | 0.10 | 1.80 (1.22 to 3.14) | 2.71 (1.66 to 2.94) | 1.21 (0.54 to 1.62) | 3772 | 500 | 7.06 (6.16 to 9.15) | 0.38 (0.32 to 0.48) |
+| decimal, 3 digits | 0.90 | 0.26 (0.19 to 0.38) | 1.28 (0.96 to 1.68) | 1.00 (0.84 to 1.34) | 653 | 505 | 1.36 (0.98 to 1.74) | 0.07 (0.05 to 0.08) |
+| decimal, 7-digit GPS track | 0.10 | 1.68 (0.32 to 2.65) | 2.65 (0.59 to 3.16) | 1.35 (0.46 to 3.17) | 3564 | 534 | 6.72 (5.39 to 8.70) | 0.38 (0.28 to 0.42) |
+| constant | 0.03 | 0.91 (0.49 to 1.02) | 1.64 (0.89 to 2.59) | 2.13 (1.41 to 3.24) | 75984 | 1900 | 41.73 (28.57 to 48.18) | 8.11 (5.59 to 11.65) |
+| random, 0 to 1 | 0.11 | 1.81 (0.86 to 2.69) | 2.77 (1.27 to 7.40) | 1.22 (0.74 to 1.42) | 3682 | 482 | 7.37 (4.81 to 10.45) | 0.40 (0.30 to 0.78) |
+| random, 64-bit patterns | 0.11 | 1.93 (1.04 to 3.33) | 2.69 (1.35 to 3.53) | 1.25 (0.61 to 1.92) | 3729 | 439 | 7.62 (6.20 to 12.35) | 0.41 (0.35 to 1.02) |
 
 `Fast`:
 
 | Data | Encode ms now | XOR / now | Now and XOR, smaller kept / now | Now and raw, smaller kept / now | Decode MB/s now | XOR MB/s | XOR time / now | Raw time / now |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| sensor, smooth f64 | 2.73 | 1.12 (0.32 to 3.27) | 2.73 (1.11 to 5.03) | 3.19 (1.39 to 5.72) | 765 | 394 | 1.94 (0.80 to 3.15) | 2.95 (1.65 to 19.62) |
-| sensor, noisy f64 | 3.66 | 1.18 (0.33 to 3.01) | 1.93 (1.21 to 4.00) | 2.79 (1.55 to 5.00) | 733 | 517 | 1.57 (0.76 to 5.65) | 2.80 (2.19 to 7.58) |
-| sensor, noisy f32 widened | 1.63 | 0.67 (0.34 to 0.98) | 1.86 (0.97 to 2.91) | 3.41 (1.65 to 5.10) | 498 | 359 | 1.47 (1.05 to 1.90) | 1.40 (1.02 to 2.19) |
-| sensor, 12-bit ADC in volts | 4.13 | 0.43 (0.21 to 1.79) | 1.45 (0.85 to 3.46) | 1.48 (0.92 to 3.19) | 261 | 213 | 1.14 (0.16 to 1.50) | 0.54 (0.06 to 0.81) |
-| sensor, held f64 | 1.07 | 0.25 (0.05 to 0.50) | 1.27 (0.21 to 6.16) | 1.70 (0.33 to 7.87) | 557 | 875 | 0.60 (0.42 to 0.87) | 0.41 (0.28 to 1.00) |
-| price, cents | 0.97 | 2.17 (0.75 to 3.91) | 3.36 (2.10 to 5.32) | 2.88 (0.95 to 4.62) | 850 | 261 | 3.37 (1.87 to 4.60) | 1.49 (0.74 to 2.09) |
-| price, split-adjusted | 3.97 | 0.66 (0.34 to 2.64) | 1.98 (1.15 to 3.63) | 1.75 (0.83 to 2.78) | 329 | 223 | 1.46 (0.88 to 2.32) | 0.48 (0.35 to 0.71) |
-| price, running VWAP | 2.27 | 1.07 (0.22 to 3.06) | 1.99 (0.80 to 4.19) | 2.84 (1.15 to 5.34) | 1094 | 270 | 4.17 (2.29 to 5.01) | 3.03 (1.35 to 3.84) |
-| decimal, 3 digits | 2.08 | 2.07 (1.14 to 4.67) | 3.39 (1.95 to 4.96) | 3.31 (1.86 to 5.69) | 688 | 166 | 3.96 (2.59 to 12.33) | 1.76 (1.21 to 3.89) |
-| decimal, 7-digit GPS track | 2.22 | 1.19 (0.34 to 3.88) | 2.36 (1.35 to 4.60) | 2.46 (1.48 to 4.94) | 999 | 292 | 3.75 (1.52 to 5.39) | 3.44 (1.35 to 5.59) |
-| constant | 0.03 | 1.41 (1.04 to 2.30) | 1.81 (1.53 to 3.41) | 10.02 (6.45 to 64.20) | 61681 | 1606 | 38.54 (33.61 to 50.28) | 47.77 (42.74 to 64.51) |
-| random, 0 to 1 | 4.17 | 0.97 (0.58 to 1.79) | 1.93 (1.20 to 3.25) | 2.22 (1.04 to 4.49) | 569 | 494 | 1.18 (0.67 to 1.55) | 1.94 (1.24 to 3.18) |
-| random, 64-bit patterns | 5.25 | 1.14 (0.54 to 1.32) | 1.79 (1.21 to 2.65) | 1.79 (1.10 to 2.67) | 3618 | 516 | 6.47 (3.79 to 7.41) | 0.39 (0.22 to 0.48) |
+| sensor, smooth f64 | 2.27 | 1.13 (0.98 to 1.53) | 2.28 (1.74 to 2.61) | 2.71 (2.41 to 3.22) | 865 | 454 | 1.99 (1.37 to 2.60) | 2.87 (2.03 to 3.76) |
+| sensor, noisy f64 | 2.56 | 1.02 (0.78 to 1.31) | 1.98 (1.66 to 2.58) | 2.54 (1.99 to 3.15) | 831 | 512 | 1.70 (1.08 to 2.03) | 2.93 (1.92 to 3.70) |
+| sensor, noisy f32 widened | 1.70 | 0.66 (0.43 to 0.98) | 1.68 (0.92 to 2.04) | 2.58 (1.55 to 3.40) | 419 | 294 | 1.46 (0.85 to 2.06) | 1.41 (0.85 to 1.90) |
+| sensor, 12-bit ADC in volts | 2.99 | 0.66 (0.52 to 0.80) | 1.61 (1.27 to 1.87) | 1.54 (1.17 to 1.83) | 259 | 228 | 1.21 (0.53 to 1.80) | 0.48 (0.24 to 0.71) |
+| sensor, held f64 | 0.82 | 0.31 (0.22 to 0.44) | 1.23 (0.93 to 1.59) | 1.44 (1.08 to 2.04) | 843 | 1160 | 0.74 (0.58 to 0.92) | 0.55 (0.41 to 0.75) |
+| price, cents | 0.88 | 2.18 (1.83 to 2.47) | 3.11 (2.40 to 4.18) | 2.77 (2.28 to 3.55) | 941 | 268 | 3.39 (2.57 to 4.23) | 1.45 (1.28 to 1.90) |
+| price, split-adjusted | 2.45 | 0.91 (0.70 to 1.26) | 1.92 (1.51 to 2.34) | 1.51 (1.10 to 1.93) | 347 | 223 | 1.54 (1.06 to 2.48) | 0.48 (0.32 to 0.74) |
+| price, running VWAP | 1.74 | 1.13 (0.86 to 1.26) | 2.16 (1.70 to 2.30) | 2.81 (2.16 to 3.49) | 1312 | 276 | 4.70 (3.48 to 5.22) | 3.36 (2.48 to 4.16) |
+| decimal, 3 digits | 1.81 | 2.12 (1.50 to 2.52) | 3.09 (2.40 to 3.54) | 3.01 (2.05 to 3.63) | 690 | 163 | 4.09 (2.89 to 5.06) | 1.98 (1.44 to 2.71) |
+| decimal, 7-digit GPS track | 1.90 | 1.15 (0.87 to 1.62) | 2.05 (1.69 to 2.44) | 2.29 (1.84 to 3.03) | 1387 | 290 | 4.71 (2.70 to 6.33) | 3.88 (2.56 to 5.77) |
+| constant | 0.03 | 1.42 (1.13 to 1.76) | 2.11 (1.53 to 2.98) | 7.57 (5.61 to 9.07) | 65536 | 1731 | 40.09 (36.17 to 52.14) | 50.28 (44.65 to 62.75) |
+| random, 0 to 1 | 2.78 | 1.06 (0.86 to 1.26) | 2.09 (1.82 to 2.41) | 2.36 (2.14 to 2.84) | 642 | 504 | 1.20 (0.69 to 1.56) | 2.05 (1.28 to 2.40) |
+| random, 64-bit patterns | 3.33 | 1.02 (0.83 to 1.27) | 2.06 (1.60 to 2.46) | 1.96 (1.41 to 2.49) | 3716 | 556 | 6.54 (4.26 to 9.70) | 0.39 (0.24 to 0.46) |
 
 `Balanced`:
 
 | Data | Encode ms now | XOR / now | Now and XOR, smaller kept / now | Now and raw, smaller kept / now | Decode MB/s now | XOR MB/s | XOR time / now | Raw time / now |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| sensor, smooth f64 | 3.31 | 0.49 (0.14 to 2.28) | 1.32 (0.66 to 4.01) | 2.36 (1.05 to 4.06) | 325 | 415 | 0.80 (0.24 to 1.13) | 2.70 (0.66 to 8.30) |
-| sensor, noisy f64 | 1.73 | 0.60 (0.12 to 0.89) | 1.44 (0.40 to 3.86) | 1.88 (1.05 to 6.34) | 394 | 519 | 0.76 (0.33 to 0.84) | 3.06 (2.03 to 8.36) |
-| sensor, noisy f32 widened | 1.55 | 0.60 (0.10 to 2.99) | 1.64 (0.29 to 5.65) | 3.08 (1.17 to 7.81) | 349 | 305 | 1.02 (0.16 to 1.79) | 1.73 (0.20 to 3.03) |
-| sensor, 12-bit ADC in volts | 7.66 | 0.35 (0.20 to 1.12) | 1.48 (0.98 to 3.58) | 1.32 (0.86 to 4.15) | 299 | 214 | 1.64 (1.08 to 1.96) | 0.77 (0.55 to 2.76) |
-| sensor, held f64 | 1.38 | 0.29 (0.10 to 0.58) | 1.44 (0.73 to 2.20) | 1.44 (0.84 to 2.13) | 405 | 895 | 0.44 (0.28 to 0.61) | 0.53 (0.36 to 1.21) |
-| price, cents | 0.97 | 2.24 (1.14 to 7.92) | 3.37 (1.66 to 5.40) | 3.85 (1.56 to 7.25) | 868 | 226 | 4.21 (2.26 to 7.85) | 2.12 (1.24 to 5.10) |
-| price, split-adjusted | 7.72 | 0.84 (0.20 to 3.62) | 1.54 (0.82 to 4.80) | 1.40 (0.48 to 3.71) | 175 | 180 | 0.98 (0.10 to 10.44) | 0.39 (0.05 to 0.53) |
-| price, running VWAP | 1.44 | 0.85 (0.19 to 3.34) | 2.06 (0.33 to 5.85) | 4.54 (0.99 to 8.46) | 407 | 214 | 2.11 (1.00 to 6.74) | 3.26 (1.52 to 9.31) |
-| decimal, 3 digits | 1.35 | 1.76 (1.15 to 6.13) | 2.81 (1.97 to 7.42) | 4.12 (2.38 to 6.98) | 657 | 155 | 4.53 (3.39 to 24.81) | 3.04 (2.16 to 4.15) |
-| decimal, 7-digit GPS track | 1.93 | 0.30 (0.07 to 3.12) | 1.24 (0.28 to 3.72) | 3.23 (1.09 to 5.46) | 297 | 494 | 0.63 (0.39 to 2.04) | 1.13 (0.74 to 1.54) |
-| constant | 0.03 | 2.68 (1.56 to 13.15) | 2.24 (1.03 to 6.18) | 15.02 (9.98 to 140.57) | 58909 | 1355 | 39.71 (10.02 to 55.26) | 55.23 (11.80 to 80.01) |
-| random, 0 to 1 | 1.81 | 0.48 (0.12 to 2.14) | 1.34 (0.34 to 4.77) | 1.75 (1.10 to 3.15) | 309 | 469 | 0.65 (0.11 to 0.82) | 2.04 (0.18 to 8.62) |
-| random, 64-bit patterns | 0.69 | 0.96 (0.58 to 2.24) | 1.97 (1.63 to 8.19) | 1.90 (0.95 to 6.78) | 3742 | 502 | 7.26 (4.38 to 9.57) | 0.39 (0.24 to 0.54) |
+| sensor, smooth f64 | 1.31 | 0.62 (0.42 to 0.80) | 1.46 (1.28 to 1.92) | 2.05 (1.80 to 2.86) | 358 | 434 | 0.88 (0.64 to 1.23) | 2.59 (1.93 to 3.05) |
+| sensor, noisy f64 | 1.44 | 0.48 (0.36 to 0.69) | 1.30 (1.09 to 1.60) | 2.19 (1.76 to 2.52) | 410 | 526 | 0.82 (0.63 to 0.97) | 2.91 (2.27 to 3.36) |
+| sensor, noisy f32 widened | 1.53 | 0.44 (0.33 to 0.62) | 1.47 (1.12 to 1.61) | 2.77 (2.23 to 3.07) | 418 | 327 | 1.27 (0.99 to 2.06) | 1.80 (1.53 to 2.14) |
+| sensor, 12-bit ADC in volts | 1.94 | 1.06 (0.70 to 1.31) | 2.06 (1.56 to 2.44) | 1.87 (1.57 to 2.70) | 319 | 246 | 1.40 (1.04 to 1.78) | 0.67 (0.48 to 1.08) |
+| sensor, held f64 | 1.11 | 0.35 (0.22 to 0.60) | 1.39 (0.95 to 1.88) | 1.41 (0.97 to 1.79) | 443 | 949 | 0.49 (0.34 to 0.55) | 0.50 (0.38 to 0.63) |
+| price, cents | 1.05 | 1.81 (1.51 to 2.88) | 3.03 (2.21 to 3.51) | 2.73 (1.91 to 3.67) | 855 | 258 | 3.28 (2.24 to 3.96) | 1.71 (1.07 to 2.05) |
+| price, split-adjusted | 2.27 | 0.80 (0.60 to 1.14) | 1.82 (1.48 to 2.24) | 1.59 (1.24 to 2.11) | 189 | 204 | 0.91 (0.64 to 1.16) | 0.39 (0.27 to 0.60) |
+| price, running VWAP | 1.04 | 1.06 (0.78 to 1.54) | 2.08 (1.30 to 2.71) | 3.32 (2.21 to 4.33) | 430 | 231 | 2.05 (1.30 to 2.64) | 2.94 (2.20 to 3.66) |
+| decimal, 3 digits | 1.05 | 1.56 (1.25 to 1.76) | 2.34 (1.90 to 2.67) | 3.23 (2.05 to 5.82) | 707 | 174 | 3.91 (3.18 to 4.80) | 2.77 (2.13 to 4.53) |
+| decimal, 7-digit GPS track | 1.35 | 0.31 (0.25 to 0.46) | 1.24 (0.97 to 1.63) | 2.66 (2.10 to 3.05) | 357 | 547 | 0.67 (0.50 to 0.77) | 1.18 (0.97 to 1.40) |
+| constant | 0.02 | 2.38 (2.06 to 7.60) | 2.30 (1.69 to 3.24) | 12.32 (9.78 to 20.16) | 63938 | 1598 | 40.46 (36.93 to 47.50) | 59.54 (52.64 to 81.87) |
+| random, 0 to 1 | 1.06 | 0.45 (0.36 to 0.63) | 1.48 (1.19 to 1.74) | 1.88 (1.53 to 2.37) | 350 | 541 | 0.65 (0.44 to 0.71) | 1.95 (1.65 to 2.43) |
+| random, 64-bit patterns | 0.34 | 1.19 (0.67 to 1.60) | 1.97 (1.19 to 3.27) | 1.77 (0.80 to 2.49) | 3796 | 577 | 6.49 (2.86 to 6.78) | 0.37 (0.32 to 0.51) |
 
 `Max`:
 
 | Data | Encode ms now | XOR / now | Now and XOR, smaller kept / now | Now and raw, smaller kept / now | Decode MB/s now | XOR MB/s | XOR time / now | Raw time / now |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| sensor, smooth f64 | 5.51 | 0.54 (0.27 to 1.18) | 1.64 (1.04 to 2.43) | 5.09 (2.53 to 7.35) | 354 | 405 | 0.90 (0.65 to 1.30) | 1.66 (1.27 to 2.91) |
-| sensor, noisy f64 | 3.35 | 0.69 (0.32 to 2.23) | 1.86 (1.31 to 3.85) | 5.50 (3.18 to 10.30) | 344 | 485 | 0.67 (0.39 to 0.93) | 1.86 (0.87 to 3.06) |
-| sensor, noisy f32 widened | 4.21 | 5.40 (3.70 to 10.36) | 7.35 (4.40 to 13.41) | 3.95 (2.23 to 7.51) | 357 | 266 | 1.35 (1.03 to 12.64) | 1.89 (1.40 to 15.07) |
-| sensor, 12-bit ADC in volts | 10.50 | 1.06 (0.81 to 1.27) | 1.99 (1.58 to 2.78) | 2.27 (1.66 to 2.75) | 289 | 212 | 1.36 (0.16 to 4.19) | 0.72 (0.08 to 1.05) |
-| sensor, held f64 | 8.66 | 2.60 (1.81 to 8.45) | 3.93 (2.50 to 10.29) | 1.81 (1.05 to 3.38) | 311 | 871 | 0.36 (0.23 to 0.52) | 0.42 (0.26 to 0.63) |
-| price, cents | 10.96 | 0.90 (0.59 to 1.14) | 1.78 (1.31 to 2.23) | 2.01 (1.10 to 2.65) | 775 | 251 | 3.24 (2.40 to 8.00) | 1.70 (1.10 to 2.36) |
-| price, split-adjusted | 12.39 | 0.87 (0.63 to 1.05) | 2.06 (1.26 to 2.78) | 1.50 (1.14 to 3.09) | 80 | 166 | 0.47 (0.10 to 2.01) | 0.16 (0.03 to 0.39) |
-| price, running VWAP | 9.31 | 0.41 (0.22 to 0.96) | 1.59 (1.11 to 2.08) | 2.88 (2.07 to 3.49) | 131 | 213 | 0.59 (0.10 to 0.82) | 0.51 (0.08 to 5.40) |
-| decimal, 3 digits | 15.46 | 0.58 (0.44 to 0.65) | 1.54 (1.34 to 1.94) | 1.42 (0.94 to 1.99) | 735 | 159 | 5.36 (3.76 to 15.52) | 3.46 (2.40 to 13.70) |
-| decimal, 7-digit GPS track | 2.89 | 0.54 (0.44 to 0.60) | 1.53 (1.30 to 1.76) | 2.84 (2.42 to 3.12) | 271 | 542 | 0.47 (0.16 to 0.70) | 0.87 (0.69 to 1.15) |
-| constant | 0.02 | 5.67 (4.37 to 6.23) | 5.85 (4.42 to 6.31) | 15.36 (13.36 to 20.11) | 74898 | 1518 | 47.11 (41.99 to 86.59) | 65.11 (57.69 to 84.06) |
-| random, 0 to 1 | 2.56 | 0.72 (0.47 to 0.95) | 1.62 (1.10 to 2.08) | 1.94 (1.40 to 2.44) | 328 | 556 | 0.50 (0.21 to 0.67) | 1.95 (1.20 to 3.00) |
-| random, 64-bit patterns | 2.03 | 1.27 (0.60 to 4.21) | 2.38 (1.51 to 4.11) | 2.43 (1.46 to 4.33) | 3766 | 580 | 6.47 (2.66 to 8.48) | 0.38 (0.30 to 0.63) |
+| sensor, smooth f64 | 2.79 | 0.63 (0.48 to 0.75) | 1.51 (1.20 to 1.96) | 5.12 (3.83 to 6.32) | 335 | 406 | 0.85 (0.55 to 1.07) | 1.41 (1.03 to 2.15) |
+| sensor, noisy f64 | 2.44 | 0.74 (0.56 to 0.91) | 1.77 (1.41 to 2.00) | 4.96 (4.38 to 6.25) | 424 | 532 | 0.81 (0.43 to 0.91) | 1.85 (1.03 to 2.64) |
+| sensor, noisy f32 widened | 2.35 | 4.50 (3.89 to 5.15) | 5.44 (4.46 to 6.00) | 3.74 (2.86 to 4.19) | 433 | 331 | 1.30 (1.13 to 1.64) | 2.02 (1.60 to 2.53) |
+| sensor, 12-bit ADC in volts | 4.10 | 1.05 (0.94 to 1.16) | 2.06 (1.75 to 2.28) | 2.07 (1.78 to 2.29) | 339 | 244 | 1.39 (1.21 to 1.66) | 0.71 (0.57 to 0.93) |
+| sensor, held f64 | 3.10 | 2.77 (2.53 to 3.07) | 3.74 (3.28 to 4.35) | 1.59 (1.26 to 1.95) | 457 | 978 | 0.48 (0.30 to 0.70) | 0.49 (0.32 to 0.85) |
+| price, cents | 4.87 | 0.87 (0.81 to 0.99) | 1.83 (1.60 to 2.07) | 1.84 (1.57 to 2.03) | 890 | 264 | 3.19 (2.46 to 4.28) | 1.63 (1.13 to 2.81) |
+| price, split-adjusted | 6.17 | 0.87 (0.73 to 1.09) | 1.88 (1.41 to 2.22) | 1.59 (1.24 to 2.10) | 112 | 195 | 0.56 (0.36 to 0.77) | 0.18 (0.10 to 0.34) |
+| price, running VWAP | 5.11 | 0.50 (0.25 to 0.67) | 1.52 (1.05 to 2.27) | 2.82 (1.96 to 3.90) | 158 | 195 | 0.76 (0.52 to 1.27) | 0.50 (0.39 to 1.30) |
+| decimal, 3 digits | 13.59 | 0.50 (0.36 to 0.63) | 1.58 (0.91 to 1.81) | 1.43 (0.83 to 1.91) | 745 | 166 | 4.85 (1.63 to 13.18) | 3.81 (1.00 to 18.49) |
+| decimal, 7-digit GPS track | 3.59 | 0.49 (0.17 to 1.51) | 1.52 (1.01 to 2.83) | 3.10 (1.68 to 6.44) | 340 | 519 | 0.68 (0.20 to 1.79) | 1.26 (0.66 to 1.89) |
+| constant | 0.03 | 4.88 (2.84 to 9.43) | 5.55 (2.92 to 10.30) | 11.92 (7.17 to 34.72) | 68089 | 2530 | 26.91 (21.03 to 64.46) | 56.52 (51.73 to 75.62) |
+| random, 0 to 1 | 3.44 | 0.64 (0.40 to 1.34) | 1.78 (1.39 to 2.43) | 2.11 (1.67 to 2.67) | 271 | 497 | 0.61 (0.28 to 1.04) | 2.33 (1.20 to 4.00) |
+| random, 64-bit patterns | 2.01 | 1.11 (0.43 to 1.80) | 2.22 (1.40 to 4.36) | 2.16 (1.08 to 2.79) | 3758 | 544 | 6.53 (2.75 to 11.78) | 0.37 (0.24 to 0.47) |
 
 ## Compatibility
 
-Shipping any XOR variant needs format version 6. [FILE_FORMAT.md](../FILE_FORMAT.md) lists the steps. Real codec tag 4 is the next free number, and this experiment does not reserve it. Released readers decode pages only when a query needs them, so without a new version they would open the file and fail in the middle of a query. A vacuumed or checkpointed file would no longer open in 0.5.0-alpha.3 or older.
+Shipping any XOR variant needs format version 6. [FILE_FORMAT.md](../FILE_FORMAT.md#unknown-versions-and-tags) asks for a new version for every new codec ID. Real codec tag 4 is the next free number, and this experiment does not reserve it. Released readers decode pages only when a query needs them, so without a new version they would open the file and fail in the middle of a query. A vacuumed or checkpointed file would no longer open in 0.5.0-alpha.3 or older.
 
 A new tag would go into `decode_f64_stream`, which both `decode_column` and `decode_column_vector` call. The tests decode every prototype chunk to a `Raw` chunk and pass it through both functions, with and without NULLs. The decoder rejects windows wider than 64 bits, reuse before a first window, truncation, set padding bits, trailing bytes and counts that the stream cannot hold.
 
