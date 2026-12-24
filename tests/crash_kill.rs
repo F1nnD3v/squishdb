@@ -274,17 +274,19 @@ fn verify(db_path: &Path, writers: i64, acks: &[i64], round: usize) -> Vec<i64> 
     lasts
 }
 
+fn create_tables(db_path: &Path, writers: i64, sync: bool) {
+    let mut db = Database::open_with_options(db_path, opts(sync)).unwrap();
+    db.execute("CREATE TABLE meta (id INTEGER PRIMARY KEY, last INTEGER);").unwrap();
+    for w in 0..writers {
+        db.execute(&format!("CREATE TABLE t{} (id INTEGER PRIMARY KEY, p TEXT, v INTEGER);", w)).unwrap();
+        db.execute(&format!("INSERT INTO meta VALUES ({}, 0);", w)).unwrap();
+    }
+}
+
 fn run_kill_rounds(tag: &str, writers: i64, mvcc: bool, sync: bool) {
     let dir = temp_dir(tag);
     let db_path = dir.join("crash.sqdb");
-    {
-        let mut db = Database::open_with_options(&db_path, opts(sync)).unwrap();
-        db.execute("CREATE TABLE meta (id INTEGER PRIMARY KEY, last INTEGER);").unwrap();
-        for w in 0..writers {
-            db.execute(&format!("CREATE TABLE t{} (id INTEGER PRIMARY KEY, p TEXT, v INTEGER);", w)).unwrap();
-            db.execute(&format!("INSERT INTO meta VALUES ({}, 0);", w)).unwrap();
-        }
-    }
+    create_tables(&db_path, writers, sync);
     let rounds: usize = std::env::var("SQUISHDB_CRASH_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(12);
     let seed: u64 = std::env::var("SQUISHDB_CRASH_SEED").ok().and_then(|v| v.parse().ok()).unwrap_or(0xC0FFEE);
     let mut rng = Rng(seed ^ tag.len() as u64);
@@ -346,6 +348,41 @@ fn crash_child_entry() {
     let mvcc = std::env::var("SQUISHDB_CRASH_MVCC").unwrap() == "1";
     let sync = std::env::var("SQUISHDB_CRASH_SYNC").unwrap() == "1";
     child_main(Path::new(&db), Path::new(&ack), w, mvcc, sync);
+}
+
+fn storage_fault_paths() -> (PathBuf, PathBuf) {
+    let var = |n: &str| PathBuf::from(std::env::var(n).unwrap_or_else(|_| panic!("{n} is not set")));
+    (var("SQUISHDB_STORAGE_FAULT_DB"), var("SQUISHDB_STORAGE_FAULT_ACK"))
+}
+
+#[test]
+#[ignore = "run by scripts/storage_faults_linux.sh"]
+fn storage_fault_setup() {
+    create_tables(&storage_fault_paths().0, 1, true);
+}
+
+/// Checks a copy, so a full disk cannot fail the check itself.
+#[test]
+#[ignore = "run by scripts/storage_faults_linux.sh"]
+fn storage_fault_verify() {
+    let (db, ack) = storage_fault_paths();
+    let dir = temp_dir("storage_fault");
+    let copy = dir.join("copy.sqdb");
+    for suffix in ["", "-wal"] {
+        let src = PathBuf::from(format!("{}{}", db.display(), suffix));
+        if src.exists() {
+            std::fs::copy(&src, format!("{}{}", copy.display(), suffix)).unwrap();
+        }
+    }
+    let acked = last_ack(&ack);
+    let first = verify(&copy, 1, &[acked], 0)[0];
+    assert_eq!(verify(&copy, 1, &[acked], 1)[0], first, "state changed between two opens");
+    let mut db = Database::open_with_options(&copy, opts(true)).unwrap();
+    db.execute(&tx_sql(0, first + 1)).unwrap();
+    drop(db);
+    assert_eq!(verify(&copy, 1, &[first + 1], 2)[0], first + 1);
+    eprintln!("storage fault: acknowledged tx {}, recovered tx {}", acked, first);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

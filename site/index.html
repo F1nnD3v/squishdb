@@ -59,8 +59,8 @@
             <dd style="--share: 1; --bar: var(--gray)">7.82 MB</dd>
           </div>
           <div>
-            <dt>Parquet, Zstd level 9</dt>
-            <dd style="--share: 0.1923; --bar: var(--amber)">1.50 MB</dd>
+            <dt>Parquet, Zstd level 9, clustered the same way</dt>
+            <dd style="--share: 0.2003; --bar: var(--amber)">1.57 MB</dd>
           </div>
           <div>
             <dt>SquishDB, clustered by device and time</dt>
@@ -95,7 +95,7 @@
 
       <div class="charts">
         <div class="scroll" tabindex="0" role="region" aria-label="Storage chart">
-          <img src="assets/storage-comparison.svg" width="760" height="400" alt="Bar chart of disk size for SQLite, Parquet and SquishDB on five datasets. The table below lists the sizes.">
+          <img src="assets/storage-comparison.svg" width="760" height="480" alt="Bar chart of disk size for SQLite, Parquet and SquishDB on five datasets, with Parquet and SquishDB in original and clustered row order for IoT, logs and orders.">
         </div>
         <div class="scroll" tabindex="0" role="region" aria-label="Speed chart">
           <img src="assets/speed-comparison.svg" width="760" height="355" alt="Bar chart of query latency for SQLite and SquishDB, and of SquishDB insert throughput. The table below lists the timings.">
@@ -104,12 +104,12 @@
 
       <div class="scroll" tabindex="0" role="region" aria-label="File size results">
         <table class="wide">
-          <caption><span>File size with the balanced profile, where 1 MB is 1,048,576 bytes</span></caption>
+          <caption><span>File size with the balanced profile, where 1 MB is 1,048,576 bytes. Parquet and SquishDB use the same row order, which is clustered for IoT and original for the rest.</span></caption>
           <thead>
             <tr><th scope="col">Dataset</th><th scope="col" class="num">SQLite</th><th scope="col" class="num">Parquet Zstd 9</th><th scope="col" class="num">SquishDB</th><th scope="col" class="num">vs SQLite</th></tr>
           </thead>
           <tbody>
-            <tr><th scope="row">IoT sensors, clustered, 150,000 rows</th><td class="num">7.82 MB</td><td class="num">1.50 MB</td><td class="num">0.40 MB</td><td class="num win">19.4x smaller</td></tr>
+            <tr><th scope="row">IoT sensors, clustered, 150,000 rows</th><td class="num">7.82 MB</td><td class="num">1.57 MB</td><td class="num">0.40 MB</td><td class="num win">19.4x smaller</td></tr>
             <tr><th scope="row">JSON logs, 80,000 rows</th><td class="num">14.81 MB</td><td class="num">1.47 MB</td><td class="num">1.05 MB</td><td class="num win">14.1x smaller</td></tr>
             <tr><th scope="row">E-commerce orders, 100,000 rows</th><td class="num">9.21 MB</td><td class="num">1.90 MB</td><td class="num">1.29 MB</td><td class="num win">7.1x smaller</td></tr>
             <tr><th scope="row">Article text, 15,000 rows</th><td class="num">13.31 MB</td><td class="num">2.46 MB</td><td class="num">2.47 MB</td><td class="num win">5.4x smaller</td></tr>
@@ -175,13 +175,14 @@ irm https://f1nnd3v.github.io/squishdb/install.ps1 | iex</code></pre></div>
   SELECT device_id, COUNT(*), AVG(temp)
   FROM readings GROUP BY device_id;
 "</code></pre></div>
-          <p>With Rust 1.75 or newer, you can also run <code>cargo install squishdb --version 0.5.0-alpha.3</code> or <code>cargo binstall squishdb@0.5.0-alpha.3</code>.</p>
+          <p>With Rust 1.75 or newer, you can also run <code>cargo install --git https://github.com/F1nnD3v/squishdb --tag v0.5.0-alpha.3 squishdb</code>.</p>
+          <p>CSV, TSV, Parquet and Arrow import and export, and time-series SQL, are not in v0.5.0-alpha.3. The <a href="https://github.com/F1nnD3v/squishdb#try-unreleased-features-from-main">README</a> shows how to build them from source.</p>
         </div>
 
         <div id="rust" data-tab="Rust">
           <h3>Rust</h3>
-          <p>Add the crate from <a href="https://crates.io/crates/squishdb">crates.io</a>.</p>
-          <div class="code"><pre tabindex="0"><code>cargo add squishdb@0.5.0-alpha.3</code></pre></div>
+          <p>Add the released crate from its Git tag.</p>
+          <div class="code"><pre tabindex="0"><code>cargo add squishdb --git https://github.com/F1nnD3v/squishdb --tag v0.5.0-alpha.3</code></pre></div>
           <div class="code"><pre tabindex="0"><code>use squishdb::{Database, QueryResult};
 
 fn main() -&gt; squishdb::types::Result&lt;()&gt; {

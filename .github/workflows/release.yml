@@ -109,6 +109,20 @@ jobs:
           Compress-Archive -Path "dist/$stage" -DestinationPath "dist/$stage.zip" -Force
           Remove-Item -Recurse -Force "dist/$stage"
 
+      - name: Run the README quick start with the packaged CLI
+        if: ${{ !matrix.cross }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          STAGE="squishdb-${GITHUB_REF_NAME}-${{ matrix.target }}"
+          OUT="$(mktemp -d)"
+          if [ "${{ matrix.archive }}" = zip ]; then
+            unzip -q "dist/${STAGE}.zip" -d "$OUT"
+          else
+            tar -xzf "dist/${STAGE}.tar.gz" -C "$OUT"
+          fi
+          bash scripts/quickstart_smoke.sh "$OUT/$STAGE/${{ matrix.bin }}"
+
       - name: Build platform Python wheel
         shell: bash
         run: |

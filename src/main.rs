@@ -1,12 +1,16 @@
 use std::collections::HashMap;
 use std::env;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
+use std::num::NonZeroUsize;
 use std::path::Path;
 use std::time::Instant;
 
 use squishdb::pax::CompressionProfile;
 use squishdb::types::{ColumnDef, ColumnType, Error, Result, Value};
-use squishdb::{migrate_sqlite, Database, DbOptions, MigrateOptions, QueryResult};
+use squishdb::{
+    migrate_sqlite, migrate_sqlite_verified, Database, DbOptions, MigrateOptions, MigrationReport,
+    QueryResult,
+};
 
 const MAX_STREAM_ITEM_BYTES: usize = 256 * 1024 * 1024; // 256 MiB safety cap
 const MAX_STREAM_IDENT_BYTES: usize = 65_536;
@@ -22,8 +26,11 @@ fn print_usage() {
     eprintln!("  squishdb <file.sqdb>                                  Interactive SQL REPL");
     eprintln!("  squishdb <file.sqdb> -c \"<SQL>\"                       Execute SQL statement(s)");
     eprintln!("  squishdb stats <file.sqdb>                            Show storage, index & cache stats");
+    eprintln!("  squishdb check <file.sqdb> [--full] [--json]          Verify a database or backup without changing it");
+    eprintln!("  squishdb analyze <file.sqdb> [--table T] [--sample N] [--json]");
+    eprintln!("                                                        Report storage bytes per column without changing the file");
     eprintln!("  squishdb migrate <src.sqlite> <dst.sqdb> [--profile P] [--cluster tbl:c1,c2] [--threads N]");
-    eprintln!("                                                        Migrate SQLite 3 file directly to .sqdb");
+    eprintln!("                   [--verify]                           Migrate SQLite 3 file directly to .sqdb");
     eprintln!("  squishdb import <file.sqdb> <src> --table T [--format F] [--delimiter C] [--no-header]");
     eprintln!("                  [--cluster c1,c2] [--profile P]       Import CSV, TSV, Parquet or Arrow IPC");
     eprintln!("  squishdb export <file.sqdb> <table> <dst> [--format F] [--delimiter C] [--no-header]");
@@ -179,6 +186,13 @@ fn check_format_support(fmt: FileFormat) -> Result<()> {
     }
 }
 
+/// The import is already committed, so a failed `VACUUM` must not look like a failed import.
+fn compact_after_import(db: &mut Database) {
+    if let Err(e) = db.vacuum() {
+        eprintln!("Warning: the import is committed, but VACUUM failed: {}", e);
+    }
+}
+
 fn run_import(db_path: &Path, src: &Path, args: &[String]) -> Result<()> {
     let mut o = parse_file_opts(args, true)?;
     let table = o
@@ -210,7 +224,7 @@ fn run_import(db_path: &Path, src: &Path, args: &[String]) -> Result<()> {
         FileFormat::Parquet => return Err(feature_missing("Parquet")),
     };
     if !o.csv.cluster_by.is_empty() && report.created_table {
-        db.vacuum()?;
+        compact_after_import(&mut db);
     }
     let src_bytes = std::fs::metadata(src)?.len();
     let db_bytes = db.stats()?.db_file_bytes;
@@ -248,13 +262,13 @@ fn run_export(db_path: &Path, table: &str, dst: &Path, args: &[String]) -> Resul
         FileFormat::Csv | FileFormat::Tsv => squishdb::export_csv_file(&mut db, table, dst, &o.csv)?,
         #[cfg(feature = "arrow")]
         FileFormat::Arrow => {
-            squishdb::arrow_io::export_arrow(&mut db, table, std::fs::File::create(dst)?)?
+            squishdb::arrow_io::export_arrow_file(&mut db, table, dst)?
         }
         #[cfg(not(feature = "arrow"))]
         FileFormat::Arrow => return Err(feature_missing("Arrow")),
         #[cfg(feature = "parquet")]
         FileFormat::Parquet => {
-            squishdb::arrow_io::export_parquet(&mut db, table, std::fs::File::create(dst)?)?
+            squishdb::arrow_io::export_parquet_file(&mut db, table, dst)?
         }
         #[cfg(not(feature = "parquet"))]
         FileFormat::Parquet => return Err(feature_missing("Parquet")),
@@ -267,6 +281,64 @@ fn run_export(db_path: &Path, table: &str, dst: &Path, args: &[String]) -> Resul
         t0.elapsed().as_secs_f64(),
         std::fs::metadata(dst)?.len()
     );
+    Ok(())
+}
+
+/// Exits with 2 on corruption and 3 on an incomplete check. An `Err` becomes exit code 1.
+fn run_check(path: &Path, args: &[String]) -> Result<()> {
+    let (mut full, mut json) = (false, false);
+    for a in args {
+        match a.as_str() {
+            "--full" => full = true,
+            "--json" => json = true,
+            _ => return Err(Error::InvalidData(format!("Unknown check option: '{}'", a))),
+        }
+    }
+    let report = squishdb::check_database(path, full)?;
+    if json {
+        println!("{}", report.to_json());
+    } else {
+        println!("{}", report);
+    }
+    match report.outcome().exit_code() {
+        0 => Ok(()),
+        code => std::process::exit(code),
+    }
+}
+
+/// Exits with 2 if a page, chunk, or extent is damaged. An `Err` becomes exit code 1.
+fn run_analyze(path: &Path, args: &[String]) -> Result<()> {
+    let (mut table, mut sample, mut json) = (None, None, false);
+    let mut args = args.iter();
+    while let Some(flag) = args.next() {
+        let mut value = || {
+            args.next()
+                .ok_or_else(|| Error::InvalidData(format!("Missing value for {}", flag)))
+        };
+        match flag.as_str() {
+            "--table" => table = Some(value()?.as_str()),
+            "--sample" => {
+                let v = value()?;
+                sample = Some(v.parse::<NonZeroUsize>().map_err(|_| {
+                    Error::InvalidData(format!(
+                        "Invalid --sample value: '{}' (expected a page count of 1 or more)",
+                        v
+                    ))
+                })?);
+            }
+            "--json" => json = true,
+            _ => return Err(Error::InvalidData(format!("Unknown analyze option: '{}'", flag))),
+        }
+    }
+    let report = squishdb::analyze_database(path, table, sample)?;
+    if json {
+        println!("{}", report.to_json());
+    } else {
+        println!("{}", report);
+    }
+    if !report.problems.is_empty() {
+        std::process::exit(2);
+    }
     Ok(())
 }
 
@@ -508,65 +580,65 @@ fn run_import_bin(
     }
 
     let do_cluster = !cluster_by.is_empty();
-    if db.table_schema(&table_name).is_none() {
-        db.create_table_clustered(&table_name, cols, cluster_by)?;
-    }
-
-    let num_rows = read_u64_le(&mut reader)?;
-    let chunk_size = squishdb::pax::DEFAULT_PAGE_ROWS * 4;
-    let mut batch: Vec<Vec<Value>> = Vec::with_capacity(chunk_size);
-
-    for _ in 0..num_rows {
-        let mut row = Vec::with_capacity(num_cols);
-        for _ in 0..num_cols {
-            let tag = read_u8_one(&mut reader)?;
-            let val = match tag {
-                0 => Value::Null,
-                1 => Value::Integer(read_u64_le(&mut reader)? as i64),
-                2 => Value::Real(f64::from_bits(read_u64_le(&mut reader)?)),
-                3 => {
-                    let len = read_u32_le(&mut reader)? as usize;
-                    if len > MAX_STREAM_ITEM_BYTES {
-                        return Err(Error::InvalidData(format!(
-                            "Stream text length {} exceeds safety cap",
-                            len
-                        )));
-                    }
-                    let mut buf = vec![0u8; len];
-                    reader.read_exact(&mut buf)?;
-                    let s = String::from_utf8(buf)
-                        .map_err(|e| Error::InvalidData(format!("Invalid UTF-8: {}", e)))?;
-                    Value::Text(s)
-                }
-                4 => {
-                    let len = read_u32_le(&mut reader)? as usize;
-                    if len > MAX_STREAM_ITEM_BYTES {
-                        return Err(Error::InvalidData(format!(
-                            "Stream blob length {} exceeds safety cap",
-                            len
-                        )));
-                    }
-                    let mut buf = vec![0u8; len];
-                    reader.read_exact(&mut buf)?;
-                    Value::Blob(buf)
-                }
-                _ => return Err(Error::InvalidData(format!("Unknown stream tag: {}", tag))),
-            };
-            row.push(val);
+    db.import_atomically(|db| {
+        if db.table_schema(&table_name).is_none() {
+            db.create_table_clustered(&table_name, cols, cluster_by)?;
         }
-        batch.push(row);
-        if batch.len() >= chunk_size {
-            db.bulk_insert(&table_name, std::mem::take(&mut batch))?;
-        }
-    }
-    if !batch.is_empty() {
-        db.bulk_insert(&table_name, batch)?;
-    }
 
+        let num_rows = read_u64_le(&mut reader)?;
+        let chunk_size = squishdb::pax::DEFAULT_PAGE_ROWS * 4;
+        let mut batch: Vec<Vec<Value>> = Vec::with_capacity(chunk_size);
+
+        for _ in 0..num_rows {
+            let mut row = Vec::with_capacity(num_cols);
+            for _ in 0..num_cols {
+                let tag = read_u8_one(&mut reader)?;
+                let val = match tag {
+                    0 => Value::Null,
+                    1 => Value::Integer(read_u64_le(&mut reader)? as i64),
+                    2 => Value::Real(f64::from_bits(read_u64_le(&mut reader)?)),
+                    3 => {
+                        let len = read_u32_le(&mut reader)? as usize;
+                        if len > MAX_STREAM_ITEM_BYTES {
+                            return Err(Error::InvalidData(format!(
+                                "Stream text length {} exceeds safety cap",
+                                len
+                            )));
+                        }
+                        let mut buf = vec![0u8; len];
+                        reader.read_exact(&mut buf)?;
+                        let s = String::from_utf8(buf)
+                            .map_err(|e| Error::InvalidData(format!("Invalid UTF-8: {}", e)))?;
+                        Value::Text(s)
+                    }
+                    4 => {
+                        let len = read_u32_le(&mut reader)? as usize;
+                        if len > MAX_STREAM_ITEM_BYTES {
+                            return Err(Error::InvalidData(format!(
+                                "Stream blob length {} exceeds safety cap",
+                                len
+                            )));
+                        }
+                        let mut buf = vec![0u8; len];
+                        reader.read_exact(&mut buf)?;
+                        Value::Blob(buf)
+                    }
+                    _ => return Err(Error::InvalidData(format!("Unknown stream tag: {}", tag))),
+                };
+                row.push(val);
+            }
+            batch.push(row);
+            if batch.len() >= chunk_size {
+                db.bulk_insert(&table_name, std::mem::take(&mut batch))?;
+            }
+        }
+        if !batch.is_empty() {
+            db.bulk_insert(&table_name, batch)?;
+        }
+        Ok(())
+    })?;
     if do_cluster {
-        db.vacuum()?;
-    } else {
-        db.checkpoint()?;
+        compact_after_import(&mut db);
     }
     Ok(())
 }
@@ -653,6 +725,24 @@ fn run_bench_lookup(db_path: &Path) -> Result<()> {
     Ok(())
 }
 
+fn print_migration(rep: &MigrationReport, t0: Instant) {
+    let ratio = if rep.sqdb_bytes > 0 {
+        (rep.sqlite_bytes as f64) / (rep.sqdb_bytes as f64)
+    } else {
+        1.0
+    };
+    println!(
+        "Migrated {} tables, {} indexes, {} rows in {:.2}s: {} bytes -> {} bytes ({:.2}x smaller)",
+        rep.tables_migrated,
+        rep.indexes_migrated,
+        rep.total_rows,
+        t0.elapsed().as_secs_f64(),
+        rep.sqlite_bytes,
+        rep.sqdb_bytes,
+        ratio
+    );
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
@@ -671,6 +761,20 @@ fn main() {
                 Ok(())
             })
         }
+        "check" => {
+            if args.len() < 3 {
+                print_usage();
+                std::process::exit(1);
+            }
+            run_check(Path::new(&args[2]), &args[3..])
+        }
+        "analyze" => {
+            if args.len() < 3 {
+                print_usage();
+                std::process::exit(1);
+            }
+            run_analyze(Path::new(&args[2]), &args[3..])
+        }
         "migrate" | "import-sqlite" => {
             if args.len() < 4 {
                 print_usage();
@@ -680,6 +784,7 @@ fn main() {
             let dst = Path::new(&args[3]);
             let mut mopts = MigrateOptions::default();
             let mut cluster_map: HashMap<String, Vec<String>> = HashMap::new();
+            let mut verify = false;
             let mut parse_err: Option<Error> = None;
             let mut i = 4;
             while i < args.len() {
@@ -698,6 +803,7 @@ fn main() {
                         }
                         i += 1;
                     }
+                    "--verify" => verify = true,
                     "--threads" => {
                         if i + 1 >= args.len() {
                             parse_err = Some(Error::InvalidData("Missing value for --threads".into()));
@@ -758,23 +864,18 @@ fn main() {
             } else {
                 mopts.cluster_by = cluster_map;
                 let t0 = Instant::now();
-                migrate_sqlite(src, dst, mopts).map(|rep| {
-                    let ratio = if rep.sqdb_bytes > 0 {
-                        (rep.sqlite_bytes as f64) / (rep.sqdb_bytes as f64)
-                    } else {
-                        1.0
-                    };
-                    println!(
-                        "Migrated {} tables, {} indexes, {} rows in {:.2}s: {} bytes -> {} bytes ({:.2}x smaller)",
-                        rep.tables_migrated,
-                        rep.indexes_migrated,
-                        rep.total_rows,
-                        t0.elapsed().as_secs_f64(),
-                        rep.sqlite_bytes,
-                        rep.sqdb_bytes,
-                        ratio
-                    );
-                })
+                if verify {
+                    migrate_sqlite_verified(src, dst, mopts).map(|rep| {
+                        print_migration(&rep.migration, t0);
+                        println!("{}", rep);
+                        match rep.outcome().exit_code() {
+                            0 => {}
+                            code => std::process::exit(code),
+                        }
+                    })
+                } else {
+                    migrate_sqlite(src, dst, mopts).map(|rep| print_migration(&rep, t0))
+                }
             }
         }
         "import" => {
