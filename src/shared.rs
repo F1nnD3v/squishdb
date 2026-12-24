@@ -58,6 +58,11 @@ impl HotRows {
         self.chunks.iter().flat_map(|c| c.iter())
     }
 
+    /// The rows in order, one non-empty slice per chunk.
+    pub fn chunks(&self) -> impl Iterator<Item = &[Row]> {
+        self.chunks.iter().map(|c| c.as_slice())
+    }
+
     /// Maps each row in order into a `Vec` allocated once.
     pub fn map_to_vec<T>(&self, mut f: impl FnMut(&Row) -> T) -> Vec<T> {
         let mut out = Vec::with_capacity(self.len);

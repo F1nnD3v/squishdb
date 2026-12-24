@@ -613,8 +613,8 @@ fn write_text<W: Write>(out: &mut W, s: &str, delimiter: u8) -> Result<()> {
 /// table re-infers types, so a TEXT column that holds only digits comes back as INTEGER.
 /// Create the table first to keep its declared types.
 ///
-/// shortcut: loads the whole table through `scan_all`, upgrade to a page-by-page scan when
-/// exports must stay below the table size in memory.
+/// Memory use does not grow with the table. The scan holds decoded pages up to an estimated
+/// 32 MiB, or a single page if that page alone is larger, and quoting copies one TEXT value.
 ///
 /// An error can leave partial output in `out`. The caller owns `out` and must discard it.
 /// [`export_csv_file`] does this for file paths.
@@ -629,7 +629,6 @@ pub fn export_csv<W: Write>(
         .table_schema(table)
         .cloned()
         .ok_or_else(|| Error::Schema(format!("No such table: '{}'", table)))?;
-    let rows = db.scan_all(table)?;
     let mut out = BufWriter::new(out);
     let sep = [opts.delimiter];
 
@@ -642,17 +641,22 @@ pub fn export_csv<W: Write>(
         }
         out.write_all(b"\n")?;
     }
-    for row in &rows {
-        for (i, v) in row.values.iter().enumerate() {
-            if i > 0 {
-                out.write_all(&sep)?;
+    let mut count = 0u64;
+    db.scan_batches(table, |rows| {
+        for row in rows {
+            for (i, v) in row.values.iter().enumerate() {
+                if i > 0 {
+                    out.write_all(&sep)?;
+                }
+                write_field(&mut out, v, opts.delimiter)?;
             }
-            write_field(&mut out, v, opts.delimiter)?;
+            out.write_all(b"\n")?;
         }
-        out.write_all(b"\n")?;
-    }
+        count += rows.len() as u64;
+        Ok(())
+    })?;
     out.flush()?;
-    Ok(rows.len() as u64)
+    Ok(count)
 }
 
 /// Writes `table` as CSV to `path`. The export goes to a temporary file in the same directory

@@ -39,10 +39,10 @@ jobs:
         run: cargo test --all-targets
 
       - name: Run Arrow IPC tests (arrow feature only)
-        run: cargo test --features arrow --test file_formats
+        run: cargo test --features arrow --test file_formats --test streamed_exports
 
       - name: Run Parquet and Arrow IPC tests (optional features)
-        run: cargo test --features parquet --test file_formats
+        run: cargo test --features parquet --test file_formats --test streamed_exports
 
       - name: Run release test suite & throughput checks
         run: cargo test --release --all-targets

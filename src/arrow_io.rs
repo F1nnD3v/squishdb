@@ -33,6 +33,9 @@ use crate::types::{ColumnDef, ColumnType, Error, Result, TableSchema, Value};
 use crate::Database;
 
 const EXPORT_BATCH_ROWS: usize = 65_536;
+const EXPORT_BATCH_BYTES: usize = 16 << 20;
+#[cfg(feature = "parquet")]
+const PARQUET_ROW_GROUP_BYTES: usize = 64 << 20;
 
 fn arrow_err(e: ArrowError) -> Error {
     Error::InvalidData(format!("Arrow: {}", e))
@@ -439,99 +442,135 @@ fn mismatch(table: &str, col: &ColumnDef, v: &Value) -> Error {
     ))
 }
 
-fn build_batch(
+enum ColumnBuilder {
+    Integer(Int64Builder),
+    Real(Float64Builder),
+    Text(StringBuilder),
+    Blob(BinaryBuilder),
+}
+
+impl ColumnBuilder {
+    fn new(col_type: ColumnType) -> Self {
+        match col_type {
+            ColumnType::Integer => ColumnBuilder::Integer(Int64Builder::new()),
+            ColumnType::Real => ColumnBuilder::Real(Float64Builder::new()),
+            ColumnType::Text => ColumnBuilder::Text(StringBuilder::new()),
+            ColumnType::Blob => ColumnBuilder::Blob(BinaryBuilder::new()),
+        }
+    }
+
+    fn append(&mut self, table: &str, col: &ColumnDef, v: &Value) -> Result<()> {
+        // Utf8 and Binary use i32 offsets, and the Arrow builders panic past that.
+        if value_bytes(v) > i32::MAX as usize {
+            return Err(Error::InvalidData(format!(
+                "Table '{}' column '{}' holds a value above the 2 GiB Arrow limit",
+                table, col.name
+            )));
+        }
+        match (self, v) {
+            (ColumnBuilder::Integer(b), Value::Null) => b.append_null(),
+            (ColumnBuilder::Integer(b), Value::Integer(i)) => b.append_value(*i),
+            (ColumnBuilder::Real(b), Value::Null) => b.append_null(),
+            (ColumnBuilder::Real(b), Value::Real(f)) => b.append_value(*f),
+            (ColumnBuilder::Real(b), Value::Integer(i)) => b.append_value(*i as f64),
+            (ColumnBuilder::Text(b), Value::Null) => b.append_null(),
+            (ColumnBuilder::Text(b), Value::Text(s)) => b.append_value(s),
+            (ColumnBuilder::Blob(b), Value::Null) => b.append_null(),
+            (ColumnBuilder::Blob(b), Value::Blob(x)) => b.append_value(x),
+            (ColumnBuilder::Blob(b), Value::Text(s)) => b.append_value(s.as_bytes()),
+            (_, other) => return Err(mismatch(table, col, other)),
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self) -> ArrayRef {
+        match self {
+            ColumnBuilder::Integer(b) => Arc::new(b.finish()),
+            ColumnBuilder::Real(b) => Arc::new(b.finish()),
+            ColumnBuilder::Text(b) => Arc::new(b.finish()),
+            ColumnBuilder::Blob(b) => Arc::new(b.finish()),
+        }
+    }
+}
+
+fn value_bytes(v: &Value) -> usize {
+    match v {
+        Value::Text(s) => s.len(),
+        Value::Blob(b) => b.len(),
+        _ => 8,
+    }
+}
+
+/// Scans `table` page by page and passes `write` record batches of at most
+/// `EXPORT_BATCH_ROWS` rows and `EXPORT_BATCH_BYTES` bytes. A row above the byte limit gets
+/// a batch of its own. Returns the number of rows passed on.
+fn export_batches(
+    db: &mut Database,
     table: &str,
     schema: &TableSchema,
     arrow_schema: &SchemaRef,
-    rows: &[crate::types::Row],
-) -> Result<RecordBatch> {
-    let mut arrays: Vec<ArrayRef> = Vec::with_capacity(schema.columns.len());
-    for (ci, col) in schema.columns.iter().enumerate() {
-        let vals = rows.iter().map(|r| &r.values[ci]);
-        let arr: ArrayRef = match col.col_type {
-            ColumnType::Integer => {
-                let mut b = Int64Builder::with_capacity(rows.len());
-                for v in vals {
-                    match v {
-                        Value::Null => b.append_null(),
-                        Value::Integer(i) => b.append_value(*i),
-                        other => return Err(mismatch(table, col, other)),
-                    }
-                }
-                Arc::new(b.finish())
+    mut write: impl FnMut(&RecordBatch) -> Result<()>,
+) -> Result<u64> {
+    let mut builders: Vec<ColumnBuilder> = schema
+        .columns
+        .iter()
+        .map(|c| ColumnBuilder::new(c.col_type))
+        .collect();
+    let mut flush = |builders: &mut [ColumnBuilder]| {
+        let arrays = builders.iter_mut().map(|b| b.finish()).collect();
+        write(&RecordBatch::try_new(arrow_schema.clone(), arrays).map_err(arrow_err)?)
+    };
+    let (mut total, mut rows, mut bytes) = (0u64, 0usize, 0usize);
+    db.scan_batches(table, |page| {
+        for row in page {
+            let row_bytes: usize = row.values.iter().map(value_bytes).sum();
+            if rows == EXPORT_BATCH_ROWS || (rows > 0 && bytes + row_bytes > EXPORT_BATCH_BYTES) {
+                flush(&mut builders)?;
+                (rows, bytes) = (0, 0);
             }
-            ColumnType::Real => {
-                let mut b = Float64Builder::with_capacity(rows.len());
-                for v in vals {
-                    match v {
-                        Value::Null => b.append_null(),
-                        Value::Real(f) => b.append_value(*f),
-                        Value::Integer(i) => b.append_value(*i as f64),
-                        other => return Err(mismatch(table, col, other)),
-                    }
-                }
-                Arc::new(b.finish())
+            for ((b, col), v) in builders.iter_mut().zip(&schema.columns).zip(&row.values) {
+                b.append(table, col, v)?;
             }
-            ColumnType::Text => {
-                let mut b = StringBuilder::new();
-                for v in vals {
-                    match v {
-                        Value::Null => b.append_null(),
-                        Value::Text(s) => b.append_value(s),
-                        other => return Err(mismatch(table, col, other)),
-                    }
-                }
-                Arc::new(b.finish())
-            }
-            ColumnType::Blob => {
-                let mut b = BinaryBuilder::new();
-                for v in vals {
-                    match v {
-                        Value::Null => b.append_null(),
-                        Value::Blob(x) => b.append_value(x),
-                        Value::Text(s) => b.append_value(s.as_bytes()),
-                        other => return Err(mismatch(table, col, other)),
-                    }
-                }
-                Arc::new(b.finish())
-            }
-        };
-        arrays.push(arr);
+            rows += 1;
+            bytes += row_bytes;
+            total += 1;
+        }
+        Ok(())
+    })?;
+    if rows > 0 {
+        flush(&mut builders)?;
     }
-    RecordBatch::try_new(arrow_schema.clone(), arrays).map_err(arrow_err)
+    Ok(total)
 }
 
-/// Table schema, its Arrow schema, and all rows of `table`.
-///
-/// shortcut: loads the whole table through `scan_all`, upgrade to a page-by-page scan when
-/// exports must stay below the table size in memory.
-fn export_source(
-    db: &mut Database,
-    table: &str,
-) -> Result<(TableSchema, SchemaRef, Vec<crate::types::Row>)> {
+/// Table schema of `table` and its Arrow schema.
+fn export_schema(db: &Database, table: &str) -> Result<(TableSchema, SchemaRef)> {
     let schema = db
         .table_schema(table)
         .cloned()
         .ok_or_else(|| Error::Schema(format!("No such table: '{}'", table)))?;
     let arrow_schema = arrow_schema_for(&schema);
-    let rows = db.scan_all(table)?;
-    Ok((schema, arrow_schema, rows))
+    Ok((schema, arrow_schema))
 }
 
 /// Writes `table` as an Arrow IPC file. Returns the number of rows written.
 ///
+/// Memory use is bounded by the decoded pages described in [`crate::export_csv`], plus one
+/// record batch of at most 65,536 rows and 16 MiB. A larger row gets its own batch. A single
+/// value above 2 GiB fails with `InvalidData`, because Utf8 and Binary arrays use 32-bit
+/// offsets.
+///
 /// An error can leave partial output in `out`. The caller owns `out` and must discard it.
 /// [`export_arrow_file`] does this for file paths.
 pub fn export_arrow<W: Write>(db: &mut Database, table: &str, out: W) -> Result<u64> {
-    let (schema, arrow_schema, rows) = export_source(db, table)?;
+    let (schema, arrow_schema) = export_schema(db, table)?;
     let mut writer =
         arrow_ipc::writer::FileWriter::try_new(out, &arrow_schema).map_err(arrow_err)?;
-    for chunk in rows.chunks(EXPORT_BATCH_ROWS) {
-        let batch = build_batch(table, &schema, &arrow_schema, chunk)?;
-        writer.write(&batch).map_err(arrow_err)?;
-    }
+    let rows = export_batches(db, table, &schema, &arrow_schema, |batch| {
+        writer.write(batch).map_err(arrow_err)
+    })?;
     writer.finish().map_err(arrow_err)?;
-    Ok(rows.len() as u64)
+    Ok(rows)
 }
 
 /// Writes `table` as an Arrow IPC file at `path`, with the same rules as
@@ -543,6 +582,9 @@ pub fn export_arrow_file<P: AsRef<Path>>(db: &mut Database, table: &str, path: P
 
 /// Writes `table` as a Snappy-compressed Parquet file. Returns the number of rows written.
 ///
+/// Memory use is bounded as in [`export_arrow`], plus one row group. The writer keeps the
+/// encoded row group in memory and flushes it at 1,048,576 rows or about 64 MiB.
+///
 /// An error can leave partial output in `out`. The caller owns `out` and must discard it.
 /// [`export_parquet_file`] does this for file paths.
 #[cfg(feature = "parquet")]
@@ -550,18 +592,18 @@ pub fn export_parquet<W: Write + Send>(db: &mut Database, table: &str, out: W) -
     use parquet::arrow::ArrowWriter;
     use parquet::basic::Compression;
     use parquet::file::properties::WriterProperties;
-    let (schema, arrow_schema, rows) = export_source(db, table)?;
+    let (schema, arrow_schema) = export_schema(db, table)?;
     let props = WriterProperties::builder()
         .set_compression(Compression::SNAPPY)
+        .set_max_row_group_bytes(Some(PARQUET_ROW_GROUP_BYTES))
         .build();
     let mut writer =
         ArrowWriter::try_new(out, arrow_schema.clone(), Some(props)).map_err(parquet_err)?;
-    for chunk in rows.chunks(EXPORT_BATCH_ROWS) {
-        let batch = build_batch(table, &schema, &arrow_schema, chunk)?;
-        writer.write(&batch).map_err(parquet_err)?;
-    }
+    let rows = export_batches(db, table, &schema, &arrow_schema, |batch| {
+        writer.write(batch).map_err(parquet_err)
+    })?;
     writer.close().map_err(parquet_err)?;
-    Ok(rows.len() as u64)
+    Ok(rows)
 }
 
 /// Writes `table` as a Parquet file at `path`, with the same rules as
