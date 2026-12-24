@@ -1,0 +1,58 @@
+//! Distinct join keys for the cost estimate of the join planner.
+
+use std::collections::{HashMap, HashSet};
+
+use crate::index::{hash_value, splitmix64};
+use crate::types::Value;
+
+/// Rows read per join column. A table with fewer rows is counted in full.
+const SAMPLE_ROWS: usize = 4096;
+
+/// Estimates the number of distinct non-NULL values in column `col` of `rows`.
+///
+/// The positions are pseudo-random but fixed, so a query keeps its plan. A regular step would read
+/// one row of each run in a table sorted by the key and take every key for unique.
+/// shortcut: the count of skewed keys is too low, read more rows if a plan suffers from it.
+pub(crate) fn distinct_keys(rows: &[Vec<Value>], col: usize) -> f64 {
+    let positions: HashSet<usize> = if rows.len() <= SAMPLE_ROWS {
+        (0..rows.len()).collect()
+    } else {
+        (0..SAMPLE_ROWS as u64).map(|i| (splitmix64(i) % rows.len() as u64) as usize).collect()
+    };
+    let mut seen: HashMap<u64, usize> = HashMap::new();
+    for key in positions.iter().filter_map(|&i| hash_value(&rows[i][col])) {
+        *seen.entry(key).or_default() += 1;
+    }
+    let sampled = seen.values().sum::<usize>() as f64;
+    let once = seen.values().filter(|&&n| n == 1).count() as f64;
+    if sampled == 0.0 {
+        return 0.0;
+    }
+    // The first-order jackknife estimator of Haas and Stokes. It returns the count itself for a
+    // full read, the count for keys that all repeat, and the row count for keys seen once each.
+    let share = positions.len() as f64 / rows.len() as f64;
+    seen.len() as f64 * sampled / (sampled - once + once * share)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn estimate(count: i64, key: impl Fn(i64) -> Value) -> f64 {
+        distinct_keys(&(0..count).map(|i| vec![key(i)]).collect::<Vec<_>>(), 0)
+    }
+
+    #[test]
+    fn estimates_distinct_keys() {
+        assert_eq!(estimate(0, Value::Integer), 0.0);
+        assert_eq!(estimate(9000, |_| Value::Null), 0.0);
+        assert_eq!(estimate(4000, |i| Value::Integer(i / 2)), 2000.0);
+        assert_eq!(estimate(4000, |i| if i < 10 { Value::Integer(i) } else { Value::Null }), 10.0);
+        assert_eq!(estimate(100_000, |i| Value::Integer(i % 25)), 25.0);
+        let unique = estimate(100_000, Value::Integer);
+        assert!((99_999.0..100_001.0).contains(&unique), "{unique}");
+        // Sorted runs of four equal keys, as in a line item table.
+        let runs = estimate(60_000, |i| Value::Integer(i / 4));
+        assert!((12_000.0..18_000.0).contains(&runs), "{runs}");
+    }
+}
