@@ -88,11 +88,11 @@ impl Database {
         }
         let mut old_hot: Vec<(usize, Row)> = Vec::new();
         if let Some(hot) = self.hot_buffers.get_mut(&key) {
-            for (pos, row) in std::mem::take(hot).into_iter().enumerate() {
+            for (pos, row) in std::mem::take(hot).into_rows().into_iter().enumerate() {
                 if matches(&row.values[col]) {
                     old_hot.push((pos, row));
                 } else {
-                    hot.push(row);
+                    hot.extend([row]);
                 }
             }
         }
@@ -106,9 +106,11 @@ impl Database {
                 self.catalog.tables[table_idx].pages[p_idx].deleted_slots = slots;
             }
             let hot = self.hot_buffers.entry(key).or_default();
+            let mut rows = std::mem::take(hot).into_rows();
             for (pos, row) in old_hot {
-                hot.insert(pos, row);
+                rows.insert(pos, row);
             }
+            *hot = rows.into();
             return Err(e);
         }
         Ok(Some(count))
