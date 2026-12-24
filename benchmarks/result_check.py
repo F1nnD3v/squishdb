@@ -11,6 +11,21 @@ FLOAT_REL_TOL = 1e-9
 FLOAT_ABS_TOL = 1e-6
 TOLERANCE_LABEL = f"rel {FLOAT_REL_TOL:g} or abs {FLOAT_ABS_TOL:g}"
 
+# Every dataset in the "clustering" report needs these fields before publication.
+ROW_ORDER_FIELDS = (
+    "rows",
+    "cluster_by",
+    "squish_profile",
+    "parquet_options",
+    "sqlite_bytes",
+    *(
+        f"{engine}_{order}_{unit}"
+        for engine in ("parquet", "squish")
+        for order in ("original", "clustered")
+        for unit in ("bytes", "ms")
+    ),
+)
+
 
 class ResultMismatch(Exception):
     pass
@@ -68,6 +83,13 @@ def verify_descending(query, columns, column, rows):
 
 
 def require_verified(v2):
-    """Stop publication of v2_results.json written without result verification."""
+    """Stop publication of v2_results.json without result verification or matched row orders."""
     if v2.get("verified") is not True:
         raise SystemExit("v2_results.json is not from a verified run. Run benchmarks/bench_v2.py again.")
+    for name in ("IoT", "JSON Logs", "E-Commerce"):
+        case = next((c for c in v2.get("clustering", []) if name in c["label"]), {})
+        missing = [f for f in ROW_ORDER_FIELDS if f not in case]
+        if missing:
+            raise SystemExit(
+                f"v2_results.json lacks {', '.join(missing)} for {name}. Run benchmarks/bench_v2.py again."
+            )

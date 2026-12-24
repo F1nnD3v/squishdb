@@ -20,6 +20,8 @@ All notable changes to SquishDB are listed here. The format follows Keep a Chang
 
 ### Changed
 
+- `benchmarks/bench_v2.py` measures Parquet and SquishDB in both original and clustered row order, checks the rows and their order in all four files, and reports load time with and without clustering. It used to compare clustered SquishDB files with Parquet files in original order.
+- `benchmarks/update_charts.py` writes the row order tables in `README.md` and refuses a `v2_results.json` without all four measurements for each dataset.
 - File locks on targets without `flock` or `LockFileEx` use a path-keyed table inside the process, so the library compiles for wasm.
 - `benchmarks/update_charts.py` and `benchmarks/generate_social_assets.py` refuse a `v2_results.json` that `bench_v2.py` did not verify, and the speed chart prints "slower" when SquishDB loses.
 

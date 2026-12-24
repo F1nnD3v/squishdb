@@ -1,6 +1,6 @@
 """
-Regenerates docs/charts/storage-comparison.svg and docs/charts/speed-comparison.svg
-directly from measured benchmark JSON files:
+Regenerates docs/charts/storage-comparison.svg, docs/charts/speed-comparison.svg, and the
+row order tables in README.md directly from measured benchmark JSON files:
   - benchmarks/v2_results.json
   - benchmarks/industry_results.json
   - benchmarks/throughput_results.json
@@ -56,31 +56,64 @@ def measure_throughput():
     return data
 
 
+def size_ratio(other: int, squish: int) -> str:
+    return f"{other/squish:.2f}x smaller" if squish <= other else f"{squish/other:.2f}x larger"
+
+
 def generate_storage_svg(v2, industry):
-    iot = next(x for x in v2["clustering"] if "IoT" in x["label"])
-    logs = next(x for x in industry["workloads"] if "JSON Logs" in x["label"])
-    ecom = next(x for x in industry["workloads"] if "E-Commerce" in x["label"])
     blobs = next(x for x in industry["workloads"] if "Random Blobs" in x["label"])
     pt = v2["point_lookups"]
-
-    iot_sq, iot_pq, iot_sh = mb(iot["sqlite_bytes"]), mb(iot["parquet_zstd9_bytes"]), mb(iot["squish_clustered_bytes"])
-    log_sq, log_pq, log_sh = mb(logs["sqlite"]), mb(logs["parquet_zstd9"]), mb(logs["squish_balanced"])
-    eco_sq, eco_sh = mb(ecom["sqlite"]), mb(ecom["squish_balanced"])
-    uid_sq, uid_sh = mb(pt["sqlite_with_idx_bytes"]), mb(pt["squish_idx_bytes"])
-    blb_sq, blb_pq, blb_sh = mb(blobs["sqlite"]), mb(blobs["parquet_zstd9"]), mb(blobs["squish_balanced"])
-
     blob_overhead_per_row = (blobs["squish_balanced"] - 2000 * 4096) / 2000.0
 
     # Scale: x=195 (0 MB) to x=595 (15 MB) -> 400 / 15 = 26.6667 px/MB
     px_per_mb = 400.0 / 15.0
 
-    def w(val_mb: float) -> float:
-        return round(val_mb * px_per_mb, 1)
+    # (label, sub-label, [(bar class, bytes, note)])
+    groups = []
+    for case in v2["clustering"]:
+        name = case["label"].split(" (")[0]
+        bars = [("sqlite", case["sqlite_bytes"], "")]
+        for order, suffix in (("original", "-orig"), ("clustered", "")):
+            pq_b, sq_b = case[f"parquet_{order}_bytes"], case[f"squish_{order}_bytes"]
+            bars.append((f"parquet{suffix}", pq_b, ""))
+            bars.append((f"squish{suffix}", sq_b, f" ({size_ratio(pq_b, sq_b)} than Parquet)"))
+        groups.append((name, f"{case['rows'] // 1000}k rows", bars))
+    uid_sq, uid_sh = pt["sqlite_with_idx_bytes"], pt["squish_idx_bytes"]
+    groups.append(("UUID indexed table", "40k rows + B-tree", [
+        ("sqlite", uid_sq, ""),
+        ("squish-orig", uid_sh, f" ({size_ratio(uid_sq, uid_sh)} than SQLite)"),
+    ]))
+    groups.append(("Random 4 KB blobs", "Incompressible", [
+        ("sqlite", blobs["sqlite"], ""),
+        ("parquet-orig", blobs["parquet_zstd9"], ""),
+        ("squish-orig", blobs["squish_balanced"], f" (+{blob_overhead_per_row:.2f} B/row)"),
+    ]))
 
-    def x_lbl(val_mb: float) -> float:
-        return round(195.0 + val_mb * px_per_mb + 6.5, 1)
+    y = 100
+    rows_svg = ""
+    for name, sub, bars in groups:
+        rows_svg += f"""
+  <text class="label" x="24" y="{y + 15}">{name}</text>
+  <text class="sub" x="24" y="{y + 30}">{sub}</text>"""
+        for cls, size, note in bars:
+            width = round(mb(size) * px_per_mb, 1)
+            val = "val-sq" if cls.startswith("squish") else "val"
+            rows_svg += f"""
+  <rect class="bar-{cls}" x="195" y="{y}" width="{width}" height="11" rx="2" />
+  <text class="{val}" x="{round(201.5 + width, 1)}" y="{y + 9}">{mb(size):.2f} MB{note}</text>"""
+            y += 14
+        y += 16
+    grid_end = y - 8
+    height = grid_end + 28
 
-    svg = f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 400" width="760" height="400" role="img" aria-label="Disk size comparison between SQLite, Parquet, and SquishDB">
+    grid = ""
+    for tick in (0, 5, 10, 15):
+        x = round(195 + tick * px_per_mb, 1)
+        grid += f"""
+  <line class="grid" x1="{x}" y1="92" x2="{x}" y2="{grid_end}" />
+  <text class="axis" x="{x}" y="{grid_end + 16}" text-anchor="middle">{tick} MB</text>"""
+
+    svg = f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 {height}" width="760" height="{height}" role="img" aria-label="Disk size comparison between SQLite, Parquet, and SquishDB">
   <defs>
     <style>
       .bg {{ fill: #0d1117; stroke: #30363d; stroke-width: 1; }}
@@ -95,82 +128,71 @@ def generate_storage_svg(v2, industry):
       .bar-sqlite {{ fill: #6e7681; }}
       .bar-parquet {{ fill: #d29922; }}
       .bar-squish {{ fill: #2ea043; }}
+      .bar-parquet-orig {{ fill: #7d5c1b; }}
+      .bar-squish-orig {{ fill: #1f6b30; }}
     </style>
   </defs>
 
-  <rect class="bg" x="0.5" y="0.5" width="759" height="399" rx="10" />
+  <rect class="bg" x="0.5" y="0.5" width="759" height="{height - 1}" rx="10" />
 
-  <text class="title" x="24" y="34">Disk size on identical rows (MB, lower is better)</text>
+  <text class="title" x="24" y="34">Disk size on identical rows in the same row order (MB, lower is better)</text>
 
   <!-- Legend -->
   <rect class="bar-sqlite" x="24" y="48" width="10" height="10" rx="2" />
   <text class="legend" x="40" y="57">SQLite C (vacuumed)</text>
-  <rect class="bar-parquet" x="184" y="48" width="10" height="10" rx="2" />
-  <text class="legend" x="200" y="57">Parquet (Zstd L9)</text>
-  <rect class="bar-squish" x="328" y="48" width="10" height="10" rx="2" />
-  <text class="legend" x="344" y="57">SquishDB v0.5</text>
-
-  <!-- Gridlines: x=195 (0 MB) to x=595 (15 MB), 26.67 px/MB -->
-  <line class="grid" x1="195" y1="74" x2="195" y2="364" />
-  <line class="grid" x1="328.3" y1="74" x2="328.3" y2="364" />
-  <line class="grid" x1="461.7" y1="74" x2="461.7" y2="364" />
-  <line class="grid" x1="595" y1="74" x2="595" y2="364" />
-
-  <text class="axis" x="195" y="380" text-anchor="middle">0 MB</text>
-  <text class="axis" x="328.3" y="380" text-anchor="middle">5 MB</text>
-  <text class="axis" x="461.7" y="380" text-anchor="middle">10 MB</text>
-  <text class="axis" x="595" y="380" text-anchor="middle">15 MB</text>
-
-  <!-- Row 1: IoT clustered (150k rows) -->
-  <text class="label" x="24" y="97">IoT clustered</text>
-  <text class="sub" x="24" y="112">150k rows</text>
-  <rect class="bar-sqlite" x="195" y="82" width="{w(iot_sq)}" height="11" rx="2" />
-  <text class="val" x="{x_lbl(iot_sq)}" y="91">{iot_sq:.2f} MB</text>
-  <rect class="bar-parquet" x="195" y="96" width="{w(iot_pq)}" height="11" rx="2" />
-  <text class="val" x="{x_lbl(iot_pq)}" y="105">{iot_pq:.2f} MB</text>
-  <rect class="bar-squish" x="195" y="110" width="{w(iot_sh)}" height="11" rx="2" />
-  <text class="val-sq" x="{x_lbl(iot_sh)}" y="119">{iot_sh:.2f} MB ({iot_sq/iot_sh:.1f}x smaller)</text>
-
-  <!-- Row 2: JSON telemetry logs (80k rows) -->
-  <text class="label" x="24" y="157">JSON telemetry logs</text>
-  <text class="sub" x="24" y="172">80k rows</text>
-  <rect class="bar-sqlite" x="195" y="142" width="{w(log_sq)}" height="11" rx="2" />
-  <text class="val" x="{x_lbl(log_sq)}" y="151">{log_sq:.2f} MB</text>
-  <rect class="bar-parquet" x="195" y="156" width="{w(log_pq)}" height="11" rx="2" />
-  <text class="val" x="{x_lbl(log_pq)}" y="165">{log_pq:.2f} MB</text>
-  <rect class="bar-squish" x="195" y="170" width="{w(log_sh)}" height="11" rx="2" />
-  <text class="val-sq" x="{x_lbl(log_sh)}" y="179">{log_sh:.2f} MB ({log_sq/log_sh:.1f}x smaller)</text>
-
-  <!-- Row 3: Analytical dataset (100k rows) -->
-  <text class="label" x="24" y="216">Analytical table</text>
-  <text class="sub" x="24" y="231">100k rows</text>
-  <rect class="bar-sqlite" x="195" y="204" width="{w(eco_sq)}" height="12" rx="2" />
-  <text class="val" x="{x_lbl(eco_sq)}" y="214">{eco_sq:.2f} MB</text>
-  <rect class="bar-squish" x="195" y="220" width="{w(eco_sh)}" height="12" rx="2" />
-  <text class="val-sq" x="{x_lbl(eco_sh)}" y="230">{eco_sh:.2f} MB ({eco_sq/eco_sh:.1f}x smaller)</text>
-
-  <!-- Row 4: UUID B-tree indexed table (40k rows) -->
-  <text class="label" x="24" y="268">UUID indexed table</text>
-  <text class="sub" x="24" y="283">40k rows + B-tree</text>
-  <rect class="bar-sqlite" x="195" y="256" width="{w(uid_sq)}" height="12" rx="2" />
-  <text class="val" x="{x_lbl(uid_sq)}" y="266">{uid_sq:.2f} MB</text>
-  <rect class="bar-squish" x="195" y="272" width="{w(uid_sh)}" height="12" rx="2" />
-  <text class="val-sq" x="{x_lbl(uid_sh)}" y="282">{uid_sh:.2f} MB ({uid_sq/uid_sh:.1f}x smaller)</text>
-
-  <!-- Row 5: Random 4 KB blobs (entropy limit) -->
-  <text class="label" x="24" y="325">Random 4 KB blobs</text>
-  <text class="sub" x="24" y="340">Incompressible</text>
-  <rect class="bar-sqlite" x="195" y="310" width="{w(blb_sq)}" height="11" rx="2" />
-  <text class="val" x="{x_lbl(blb_sq)}" y="319">{blb_sq:.2f} MB</text>
-  <rect class="bar-parquet" x="195" y="324" width="{w(blb_pq)}" height="11" rx="2" />
-  <text class="val" x="{x_lbl(blb_pq)}" y="333">{blb_pq:.2f} MB</text>
-  <rect class="bar-squish" x="195" y="338" width="{w(blb_sh)}" height="11" rx="2" />
-  <text class="val-sq" x="{x_lbl(blb_sh)}" y="347">{blb_sh:.2f} MB (+{blob_overhead_per_row:.2f} B/row)</text>
+  <rect class="bar-parquet-orig" x="184" y="48" width="10" height="10" rx="2" />
+  <text class="legend" x="200" y="57">Parquet (Zstd L9), original order</text>
+  <rect class="bar-squish-orig" x="424" y="48" width="10" height="10" rx="2" />
+  <text class="legend" x="440" y="57">SquishDB v0.5 (balanced), original order</text>
+  <rect class="bar-parquet" x="184" y="66" width="10" height="10" rx="2" />
+  <text class="legend" x="200" y="75">Parquet (Zstd L9), clustered</text>
+  <rect class="bar-squish" x="424" y="66" width="10" height="10" rx="2" />
+  <text class="legend" x="440" y="75">SquishDB v0.5 (balanced), clustered</text>
+{grid}
+{rows_svg}
 </svg>
 """
     os.makedirs(CHARTS_DIR, exist_ok=True)
     with open(os.path.join(CHARTS_DIR, "storage-comparison.svg"), "w", encoding="utf-8", newline="\n") as f:
         f.write(svg)
+
+
+def row_order_tables(v2) -> str:
+    sizes = [
+        "| Dataset | Row order | SQLite C | Parquet (Zstd L9) | SquishDB (balanced) | SquishDB vs SQLite | SquishDB vs Parquet |",
+        "|---|---|---:|---:|---:|---:|---:|",
+    ]
+    costs = [
+        "| Dataset | Parquet write | Parquet sort and write | SquishDB load | SquishDB load with clustering |",
+        "|---|---:|---:|---:|---:|",
+    ]
+    for c in v2["clustering"]:
+        sq = c["sqlite_bytes"]
+        for order in ("original", "clustered"):
+            keys = c["cluster_by"].replace(",", ", ")
+            order_text = "original" if order == "original" else f"clustered by `{keys}`"
+            pq, sh = c[f"parquet_{order}_bytes"], c[f"squish_{order}_bytes"]
+            sizes.append(
+                f"| {c['label']} | {order_text} | {sq:,} | {pq:,} | {sh:,} "
+                f"| {size_ratio(sq, sh)} | {size_ratio(pq, sh)} |"
+            )
+        ms = [c[f"{e}_{o}_ms"] for e in ("parquet", "squish") for o in ("original", "clustered")]
+        costs.append(f"| {c['label']} | " + " | ".join(f"{m:.0f} ms" for m in ms) + " |")
+    return (
+        "File sizes in bytes:\n\n" + "\n".join(sizes)
+        + "\n\nLoad time, median of three runs:\n\n" + "\n".join(costs)
+    )
+
+
+def update_readme(v2):
+    path = os.path.join(ROOT, "README.md")
+    with open(path, "r", encoding="utf-8") as f:
+        text = f.read()
+    start, end = "<!-- row-order-tables:start -->\n", "\n<!-- row-order-tables:end -->"
+    head, rest = text.split(start)
+    _, tail = rest.split(end)
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
+        f.write(head + start + row_order_tables(v2) + end + tail)
 
 
 def generate_speed_svg(v2, tp):
@@ -334,7 +356,8 @@ def main():
 
     generate_storage_svg(v2, industry)
     generate_speed_svg(v2, tp)
-    print("Updated docs/charts/storage-comparison.svg and docs/charts/speed-comparison.svg")
+    update_readme(v2)
+    print("Updated docs/charts/storage-comparison.svg, docs/charts/speed-comparison.svg, and README.md")
 
 
 if __name__ == "__main__":

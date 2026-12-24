@@ -1,6 +1,7 @@
 """
 SquishDB v0.2 Capability & Performance Benchmark vs SQLite & Parquet:
-  1. Sort-Key Clustering compression boost (IoT, JSON Logs, E-Commerce)
+  1. File size of Parquet and SquishDB on the same rows in the same physical order, once in
+     original order and once in clustered order (IoT, JSON Logs, E-Commerce)
   2. High-Cardinality Unsorted Point Lookup Latency & Index Size Overhead
      (200 random UUID lookups on 40,000 rows: SQLite vs SquishDB Bloom vs SquishDB Indexed+Cache)
   3. Analytical SQL (GROUP BY + SUM/AVG/COUNT + HAVING) correctness & timing vs SQLite
@@ -13,11 +14,14 @@ import json
 import os
 import random
 import sqlite3
+import statistics
 import subprocess
 import tempfile
 import time
 from pathlib import Path
 
+import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 from compare_industry import rows_to_arrow_table
@@ -31,6 +35,7 @@ from compare_sqlite import (
     gen_ecommerce,
     gen_high_entropy_mixed,
     pack_stream,
+    unpack_export,
 )
 from result_check import TOLERANCE_LABEL, ResultMismatch, verify_descending, verify_rows
 from verify_real_dataset import RpcClient
@@ -108,8 +113,114 @@ def check_timed_rows(label, res, expected):
         raise ResultMismatch(f"{label}: timed run returned {res['matched_rows']} rows, expected {expected}")
 
 
+PROFILE = "balanced"
+# Both Parquet files use these options. One row group holds every row of each dataset.
+PARQUET_OPTIONS = {
+    "compression": "zstd",
+    "compression_level": 9,
+    "row_group_size": 1_048_576,
+    "use_dictionary": True,
+}
+LOAD_RUNS = 3
+
+
+def cluster_table(cols, arrow_table, cluster_cols):
+    """Sort like sort_rows_by_cluster in src/lib.rs: ascending keys, NULLs first, then rowid.
+
+    shortcut: Arrow and SquishDB place NaN differently, sort in Python before using a REAL key with NaN."""
+    rowid = next(name for name, _, pk, _ in cols if pk)
+    keys = [(name, "ascending", "at_start") for name in [*cluster_cols.split(","), rowid]]
+    return arrow_table.take(pc.sort_indices(arrow_table, sort_keys=keys))
+
+
+def arrow_rows(arrow_table):
+    return list(zip(*(column.to_pylist() for column in arrow_table.columns)))
+
+
+def verify_physical_rows(label, table, cols, expected, actual):
+    """Require the same rows, bit for bit, in the same order."""
+    if len(expected) != len(actual):
+        raise ResultMismatch(f"{label}: expected {len(expected)} rows, file has {len(actual)}")
+    if pack_stream(table, cols, expected) != pack_stream(table, cols, actual):
+        for i, (a, b) in enumerate(zip(expected, actual)):
+            if pack_stream(table, cols, [a]) != pack_stream(table, cols, [b]):
+                raise ResultMismatch(f"{label}: row {i} expected {a!r}, file has {b!r}")
+
+
+def median_ms(fn):
+    times = []
+    for _ in range(LOAD_RUNS):
+        t0 = time.perf_counter()
+        fn()
+        times.append((time.perf_counter() - t0) * 1000.0)
+    return statistics.median(times)
+
+
+def compare_row_orders(label, table, cols, rows, cluster_cols):
+    """Write both formats in original and clustered order, verify all four files, and measure them."""
+    original = rows_to_arrow_table(cols, rows)
+    expected = {"original": rows, "clustered": arrow_rows(cluster_table(cols, original, cluster_cols))}
+    stream = pack_stream(table, cols, rows)
+    result = {
+        "label": label,
+        "rows": len(rows),
+        "cluster_by": cluster_cols,
+        "squish_profile": PROFILE,
+        "parquet_options": PARQUET_OPTIONS,
+        "pyarrow_version": pa.__version__,
+    }
+    with tempfile.TemporaryDirectory(prefix="sq_cluster_") as tmp:
+        sq_path = os.path.join(tmp, "db.sqlite")
+        col_defs = ", ".join(
+            f"{c} {TYPE_SQL[t]}" + (" PRIMARY KEY" if pk else "")
+            for c, t, pk, _ in cols
+        )
+        conn = sqlite3.connect(sq_path)
+        conn.execute(f"CREATE TABLE {table} ({col_defs})")
+        conn.executemany(
+            f"INSERT INTO {table} VALUES ({','.join(['?']*len(cols))})", rows
+        )
+        conn.commit()
+        conn.execute("VACUUM")
+        conn.close()
+        result["sqlite_bytes"] = os.path.getsize(sq_path)
+
+        for order, order_rows in expected.items():
+            clustered = order == "clustered"
+            pq_path = os.path.join(tmp, f"{order}.parquet")
+            squish_path = os.path.join(tmp, f"{order}.sqdb")
+
+            def write_parquet():
+                data = cluster_table(cols, original, cluster_cols) if clustered else original
+                pq.write_table(data, pq_path, **PARQUET_OPTIONS)
+
+            def load_squish():
+                if os.path.exists(squish_path):
+                    os.remove(squish_path)
+                subprocess.run(
+                    [SQUISH_BIN, "import-bin", squish_path, PROFILE] + ([cluster_cols] if clustered else []),
+                    input=stream,
+                    check=True,
+                )
+
+            result[f"parquet_{order}_ms"] = median_ms(write_parquet)
+            result[f"squish_{order}_ms"] = median_ms(load_squish)
+            result[f"parquet_{order}_bytes"] = os.path.getsize(pq_path)
+            result[f"squish_{order}_bytes"] = os.path.getsize(squish_path)
+
+            export = subprocess.run(
+                [SQUISH_BIN, "export-bin", squish_path, table], capture_output=True, check=True
+            ).stdout
+            pq_rows = arrow_rows(pq.read_table(pq_path))
+            verify_physical_rows(f"{label} {order} Parquet", table, cols, order_rows, pq_rows)
+            verify_physical_rows(
+                f"{label} {order} SquishDB", table, cols, order_rows, unpack_export(export, len(cols))
+            )
+    return result
+
+
 def run_clustering_bench():
-    print("=== 1. Sort-Key Clustering Compression Boost (Measured) ===")
+    print("=== 1. Parquet and SquishDB File Size in the Same Row Order (Measured) ===")
     cases = [
         ("Multi-Device IoT (150k)", "sensors", gen_multidevice_iot, "device_id,ts_sec"),
         ("JSON Logs (80k)", "logs", gen_app_logs, "service,endpoint,level,ts_ms"),
@@ -118,63 +229,16 @@ def run_clustering_bench():
     results = []
     for label, table, gen_fn, cluster_cols in cases:
         cols, rows = gen_fn()
-        with tempfile.TemporaryDirectory(prefix="sq_cluster_") as tmp:
-            sq_path = os.path.join(tmp, "db.sqlite")
-            col_defs = ", ".join(
-                f"{c} {TYPE_SQL[t]}" + (" PRIMARY KEY" if pk else "")
-                for c, t, pk, _ in cols
-            )
-            conn = sqlite3.connect(sq_path)
-            conn.execute(f"CREATE TABLE {table} ({col_defs})")
-            conn.executemany(
-                f"INSERT INTO {table} VALUES ({','.join(['?']*len(cols))})", rows
-            )
-            conn.commit()
-            conn.execute("VACUUM")
-            conn.close()
-            sqlite_sz = os.path.getsize(sq_path)
-
-            pq_path = os.path.join(tmp, "zstd9.parquet")
-            pq.write_table(
-                rows_to_arrow_table(cols, rows),
-                pq_path,
-                compression="zstd",
-                compression_level=9,
-            )
-            pq_sz = os.path.getsize(pq_path)
-
-            stream = pack_stream(table, cols, rows)
-            uncl_path = os.path.join(tmp, "uncl.sqdb")
-            cl_path = os.path.join(tmp, "cl.sqdb")
-            subprocess.run(
-                [SQUISH_BIN, "import-bin", uncl_path, "balanced"],
-                input=stream,
-                check=True,
-            )
-            subprocess.run(
-                [SQUISH_BIN, "import-bin", cl_path, "balanced", cluster_cols],
-                input=stream,
-                check=True,
-            )
-            uncl_sz = os.path.getsize(uncl_path)
-            cl_sz = os.path.getsize(cl_path)
-            ratio = sqlite_sz / cl_sz
+        r = compare_row_orders(label, table, cols, rows, cluster_cols)
+        print(f"  {label} | SQLite {mb(r['sqlite_bytes']):.2f} MB")
+        for order in ("original", "clustered"):
             print(
-                f"  {label:18s} | SQLite {mb(sqlite_sz):5.2f} MB | Parquet-Z9 {mb(pq_sz):4.2f} MB | "
-                f"Squish(uncl) {mb(uncl_sz):4.2f} MB | Squish(clustered) {mb(cl_sz):4.2f} MB "
-                f"({ratio:5.2f}x vs SQLite!)"
+                f"    {order:9s} | Parquet-Z9 {mb(r[f'parquet_{order}_bytes']):.2f} MB "
+                f"({r[f'parquet_{order}_ms']:.0f} ms) | SquishDB {mb(r[f'squish_{order}_bytes']):.2f} MB "
+                f"({r[f'squish_{order}_ms']:.0f} ms)"
             )
-            results.append(
-                {
-                    "label": label,
-                    "cluster_by": cluster_cols,
-                    "sqlite_bytes": sqlite_sz,
-                    "parquet_zstd9_bytes": pq_sz,
-                    "squish_unclustered_bytes": uncl_sz,
-                    "squish_clustered_bytes": cl_sz,
-                    "ratio_vs_sqlite": ratio,
-                }
-            )
+        results.append(r)
+    print("  Verified: all files hold the same rows bit for bit, in the expected physical order")
     return results
 
 

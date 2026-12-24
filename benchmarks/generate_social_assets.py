@@ -229,9 +229,9 @@ def build_social_preview_html(v2: dict, industry: dict, tp: dict) -> str:
 
     datasets = [
         {
-            "name": "IoT 150k",
+            "name": "IoT 150k clustered",
             "sqlite_mb": mb(iot["sqlite_bytes"]),
-            "parquet_mb": mb(iot["parquet_zstd9_bytes"]),
+            "parquet_mb": mb(iot["parquet_clustered_bytes"]),
             "squish_mb": mb(iot["squish_clustered_bytes"]),
             "ratio": iot["sqlite_bytes"] / iot["squish_clustered_bytes"],
         },
