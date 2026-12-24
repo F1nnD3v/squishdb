@@ -10,6 +10,7 @@ pub mod mvcc;
 pub mod parallel;
 pub mod pax;
 pub mod rpc;
+pub mod shared;
 pub mod sql;
 pub mod sqlite_import;
 pub mod storage;
@@ -34,6 +35,7 @@ use crate::index::{
 use crate::lock::{atomic_replace_file, OsFileLock};
 use crate::parallel::ParallelPool;
 use crate::pax::{encode_pax_page, CompressionProfile, DEFAULT_PAGE_ROWS};
+use crate::shared::{HotRows, Shared};
 use crate::sql::{
     eval_bool, eval_bool_fast, eval_expr_fast, execute_statement, extract_column_predicates,
     format_expr, page_might_match, parse_expr_str, parse_sql, parse_sql_with_params,
@@ -244,16 +246,19 @@ impl DbStats {
     }
 }
 
+/// Buffered rows by lowercase table name.
+type HotBuffers = Shared<HashMap<String, HotRows>>;
+
 struct SavepointState {
     name: String,
-    snapshot_catalog: Catalog,
-    snapshot_hot: HashMap<String, Vec<Row>>,
+    snapshot_catalog: Shared<Catalog>,
+    snapshot_hot: HotBuffers,
     wal_ops_len: usize,
 }
 
 struct TxState {
-    snapshot_catalog: Catalog,
-    snapshot_hot: HashMap<String, Vec<Row>>,
+    snapshot_catalog: Shared<Catalog>,
+    snapshot_hot: HotBuffers,
     pending_wal_ops: Vec<WalOp>,
     savepoints: Vec<SavepointState>,
     implicit_savepoint_tx: bool,
@@ -266,8 +271,8 @@ pub struct Database {
     mvcc_managed: bool,
     storage: StorageFile,
     wal: WalFile,
-    catalog: Catalog,
-    hot_buffers: HashMap<String, Vec<Row>>,
+    catalog: Shared<Catalog>,
+    hot_buffers: HotBuffers,
     cache: PageCache,
     index_cache: IndexBlockCache,
     options: DbOptions,
@@ -342,8 +347,8 @@ impl Database {
             mvcc_managed: false,
             storage,
             wal,
-            catalog,
-            hot_buffers: HashMap::new(),
+            catalog: catalog.into(),
+            hot_buffers: HotBuffers::default(),
             cache: PageCache::new(options.cache_pages),
             index_cache: IndexBlockCache::new(options.index_cache_blocks),
             options,
@@ -391,8 +396,8 @@ impl Database {
             mvcc_managed: false,
             storage,
             wal,
-            catalog,
-            hot_buffers: HashMap::new(),
+            catalog: catalog.into(),
+            hot_buffers: HotBuffers::default(),
             cache: PageCache::new(cache_cap),
             index_cache: IndexBlockCache::new(idx_cap),
             options,
@@ -449,8 +454,8 @@ impl Database {
             mvcc_managed: true,
             storage,
             wal,
-            catalog,
-            hot_buffers: HashMap::new(),
+            catalog: catalog.into(),
+            hot_buffers: HotBuffers::default(),
             cache: PageCache::new(cache_cap),
             index_cache: IndexBlockCache::new(idx_cap),
             options,
@@ -497,7 +502,7 @@ impl Database {
         {
             let (storage, catalog) = StorageFile::open(&self.path)?;
             self.storage = storage;
-            self.catalog = catalog;
+            self.catalog = catalog.into();
             self.hot_buffers.clear();
             self.cache.clear();
             self.index_cache.clear();
@@ -547,14 +552,15 @@ impl Database {
         self.maybe_auto_checkpoint()
     }
 
-    /// Creates a lightweight MVCC snapshot copy (called by `SharedDatabase`).
+    /// Returns the parts of a new MVCC snapshot. The catalog and buffered rows stay shared with
+    /// this database until one side changes them (called by `SharedDatabase`).
     pub(crate) fn snapshot_for_mvcc(
         &self,
     ) -> (
         PathBuf,
         storage::Superblock,
-        Catalog,
-        HashMap<String, Vec<Row>>,
+        Shared<Catalog>,
+        HotBuffers,
         DbOptions,
         bool,
     ) {
@@ -573,8 +579,8 @@ impl Database {
     pub(crate) fn from_mvcc_snapshot(
         path: PathBuf,
         superblock: storage::Superblock,
-        catalog: Catalog,
-        hot_buffers: HashMap<String, Vec<Row>>,
+        catalog: Shared<Catalog>,
+        hot_buffers: HotBuffers,
         options: DbOptions,
         foreign_keys_enabled: bool,
         read_only: bool,
@@ -663,7 +669,7 @@ impl Database {
                         self.catalog.tables.push(TableEntry {
                             schema: s.clone(),
                             pages: Vec::new(),
-                        });
+                        }.into());
                         applied.push(WalOp::CreateTableV5(s));
                     }
                     WalOp::DropTable(name) => {
@@ -1107,7 +1113,7 @@ impl Database {
                     self.catalog.tables.push(TableEntry {
                         schema,
                         pages: Vec::new(),
-                    });
+                    }.into());
                 }
             }
             WalOp::DropTable(name) => {
@@ -1651,7 +1657,7 @@ impl Database {
         self.catalog.tables.push(TableEntry {
             schema: schema.clone(),
             pages: Vec::new(),
-        });
+        }.into());
         let wal_op = if schema.check_constraints.is_empty() && schema.foreign_keys.is_empty() {
             WalOp::CreateTable(schema)
         } else {
@@ -1929,7 +1935,7 @@ impl Database {
         if live_rows.is_empty() {
             self.hot_buffers.remove(&key);
         } else {
-            self.hot_buffers.insert(key, live_rows);
+            self.hot_buffers.insert(key, live_rows.into());
         }
 
         Ok(Some((canonical_table, canonical_col)))
@@ -2247,7 +2253,7 @@ impl Database {
             }
             let tbl_key = schema.name.to_ascii_lowercase();
             if let Some(hot) = self.hot_buffers.get(&tbl_key) {
-                for r in hot {
+                for r in hot.iter() {
                     let k: Vec<Value> = col_idxs.iter().map(|&ci| r.values[ci].clone()).collect();
                     if let Some(h) = hash_key_tuple(&k) {
                         let bucket = seen.entry(h).or_default();
@@ -2297,7 +2303,7 @@ impl Database {
             }
         }
 
-        self.catalog.indexes.push(entry);
+        self.catalog.indexes.push(entry.into());
         Ok(())
     }
 
@@ -2345,7 +2351,7 @@ impl Database {
             )));
         }
         self.build_index_in_memory(index_name, table_name, &columns, &desc, kind, unique)?;
-        let last = self.catalog.indexes.last().unwrap().clone();
+        let last = IndexEntry::clone(self.catalog.indexes.last().unwrap());
         self.record_wal_op(WalOp::CreateIndexV5 {
             name: last.name,
             table_name: last.table_name,
@@ -2784,7 +2790,7 @@ impl Database {
         // Check hot buffer
         let key = schema.name.to_ascii_lowercase();
         if let Some(hot) = self.hot_buffers.get(&key) {
-            for r in hot {
+            for r in hot.iter() {
                 if col_idxs
                     .iter()
                     .zip(target_vals)
@@ -3388,7 +3394,7 @@ impl Database {
 
             let key = schema.name.to_ascii_lowercase();
             if let Some(hot) = self.hot_buffers.get(&key) {
-                for ex in hot {
+                for ex in hot.iter() {
                     if let Some(ign) = ignore_rowids {
                         if ign.contains(&ex.rowid) {
                             continue;
@@ -3505,7 +3511,7 @@ impl Database {
             }
             let key = schema.name.to_ascii_lowercase();
             if let Some(hot) = self.hot_buffers.get(&key) {
-                for ex in hot {
+                for ex in hot.iter() {
                     if let Some(ign) = ignore_rowids {
                         if ign.contains(&ex.rowid) {
                             continue;
@@ -3754,7 +3760,11 @@ impl Database {
 
         let combined_len = self.hot_buffers.get(&key).map(|b| b.len()).unwrap_or(0) + rows.len();
         if combined_len >= flush_thresh {
-            let mut to_flush = self.hot_buffers.remove(&key).unwrap_or_default();
+            let mut to_flush = self
+                .hot_buffers
+                .remove(&key)
+                .unwrap_or_default()
+                .into_rows();
             let prev_hot_len = to_flush.len();
             to_flush.extend(rows);
             if !schema.cluster_by.is_empty() {
@@ -3772,14 +3782,14 @@ impl Database {
                     for (chunk, enc_res) in chunks.into_iter().zip(encoded_pages) {
                         let meta = self.storage.write_encoded_pax_page(enc_res?)?;
                         let pid = meta.page_id;
-                        self.catalog.tables[idx].pages.push(meta);
+                        self.catalog.tables[idx].pages.push(meta.into());
                         self.update_indexes_for_new_page_unsorted(&schema, pid, chunk);
                     }
                 } else {
                     for chunk in chunks {
                         let meta = self.storage.write_pax_page(&schema, chunk, profile)?;
                         let pid = meta.page_id;
-                        self.catalog.tables[idx].pages.push(meta);
+                        self.catalog.tables[idx].pages.push(meta.into());
                         self.update_indexes_for_new_page_unsorted(&schema, pid, chunk);
                     }
                 }
@@ -3794,12 +3804,12 @@ impl Database {
                 to_flush.extend(remainder);
                 to_flush.truncate(prev_hot_len);
                 if !to_flush.is_empty() {
-                    self.hot_buffers.insert(key, to_flush);
+                    self.hot_buffers.insert(key, to_flush.into());
                 }
                 return Err(e);
             }
             if !remainder.is_empty() {
-                self.hot_buffers.insert(key, remainder);
+                self.hot_buffers.insert(key, remainder.into());
             }
         } else {
             self.hot_buffers.entry(key).or_default().extend(rows);
@@ -3951,13 +3961,13 @@ impl Database {
                 let mut cols: Vec<Option<ColumnVector>> = vec![None; schema.columns.len()];
                 for (c_idx, col_def) in schema.columns.iter().enumerate() {
                     if needed_cols[c_idx] {
-                        let vals: Vec<Value> = hot.iter().map(|r| r.values[c_idx].clone()).collect();
+                        let vals = hot.map_to_vec(|r| r.values[c_idx].clone());
                         cols[c_idx] = Some(ColumnVector::from_values(col_def.col_type, vals));
                     }
                 }
                 let hot_batch = ColumnBatch {
                     row_count: n,
-                    rowids: hot.iter().map(|r| r.rowid).collect(),
+                    rowids: hot.map_to_vec(|r| r.rowid),
                     columns: cols,
                 };
                 group_table.ingest_batch(&hot_batch, &[], vec_filter)?;
@@ -4125,7 +4135,7 @@ impl Database {
 
         let key = table_name_matches.to_ascii_lowercase();
         if let Some(hot) = self.hot_buffers.get(&key) {
-            for r in hot {
+            for r in hot.iter() {
                 if r.values[filter_col_idx].sql_cmp(target_val).is_eq() {
                     let mut row_vals = Vec::with_capacity(proj_cols.len());
                     for &pc in proj_cols {
@@ -4361,7 +4371,7 @@ impl Database {
         }
 
         if let Some(hot) = self.hot_buffers.get(&key) {
-            for row in hot {
+            for row in hot.iter() {
                 if let Some(expr) = where_clause {
                     if eval_bool_fast(expr, &eval_schema, row)? != Some(true) {
                         continue;
@@ -4690,7 +4700,11 @@ impl Database {
         for t_idx in 0..self.catalog.tables.len() {
             let schema = self.catalog.tables[t_idx].schema.clone();
             let key = schema.name.to_ascii_lowercase();
-            let mut pending = self.hot_buffers.remove(&key).unwrap_or_default();
+            let mut pending = self
+                .hot_buffers
+                .remove(&key)
+                .unwrap_or_default()
+                .into_rows();
             let mut removed_pids = HashSet::new();
 
             if !pending.is_empty() {
@@ -4744,14 +4758,14 @@ impl Database {
                     for (chunk, enc_res) in chunks.into_iter().zip(encoded) {
                         let meta = self.storage.write_encoded_pax_page(enc_res?)?;
                         let pid = meta.page_id;
-                        self.catalog.tables[t_idx].pages.push(meta);
+                        self.catalog.tables[t_idx].pages.push(meta.into());
                         self.update_indexes_for_new_page_unsorted(&schema, pid, chunk);
                     }
                 } else {
                     for chunk in chunks {
                         let meta = self.storage.write_pax_page(&schema, chunk, profile)?;
                         let pid = meta.page_id;
-                        self.catalog.tables[t_idx].pages.push(meta);
+                        self.catalog.tables[t_idx].pages.push(meta.into());
                         self.update_indexes_for_new_page_unsorted(&schema, pid, chunk);
                     }
                 }
@@ -4832,7 +4846,7 @@ impl Database {
                             }
                         }
                     }
-                    new_pages.push(meta);
+                    new_pages.push(meta.into());
                 }
             } else {
                 for chunk in chunks {
@@ -4851,14 +4865,14 @@ impl Database {
                             }
                         }
                     }
-                    new_pages.push(meta);
+                    new_pages.push(meta.into());
                 }
             }
 
             new_catalog.tables.push(TableEntry {
                 schema,
                 pages: new_pages,
-            });
+            }.into());
         }
 
         // Sort each rebuilt index ONCE (O(N log N) instead of O(P^2 R log(PR))) and write blocks.
@@ -4886,7 +4900,7 @@ impl Database {
                 }
             }
         }
-        new_catalog.indexes = new_indexes;
+        new_catalog.indexes = new_indexes.into_iter().map(Shared::from).collect();
 
         // Keep generation strictly monotonic across VACUUM so stale pre-vacuum WAL frames
         // are ignored even if power fails between atomic file replacement and WAL truncation.
@@ -4903,7 +4917,7 @@ impl Database {
             }
         };
 
-        self.catalog = final_catalog;
+        self.catalog = final_catalog.into();
         self.hot_buffers.clear();
         self.cache.clear();
         self.index_cache.clear();

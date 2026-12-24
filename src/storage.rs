@@ -11,6 +11,7 @@ use crate::pax::{
     decompress_bytes, encode_pax_page, ColumnZoneMap, CompressionAlgo, CompressionProfile,
     EncodedPaxPage, PaxHeader,
 };
+use crate::shared::Shared;
 use crate::types::{
     read_exact, read_str, read_u8, read_uvarint, read_zigzag_varint, write_str, write_uvarint,
     write_zigzag_varint, CheckConstraint, ColumnDef, ColumnType, Error, FkAction, ForeignKeyDef,
@@ -372,13 +373,13 @@ impl PageMeta {
 #[derive(Debug, Clone)]
 pub struct TableEntry {
     pub schema: TableSchema,
-    pub pages: Vec<PageMeta>,
+    pub pages: Vec<Shared<PageMeta>>,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct Catalog {
-    pub tables: Vec<TableEntry>,
-    pub indexes: Vec<IndexEntry>,
+    pub tables: Vec<Shared<TableEntry>>,
+    pub indexes: Vec<Shared<IndexEntry>>,
 }
 
 pub fn write_col_def(c: &ColumnDef, out: &mut Vec<u8>) {
@@ -514,6 +515,7 @@ pub fn migrate_catalog_forward(
             4 => {
                 // v4 -> v5: ensure every legacy single-column index has consistent columns/desc metadata.
                 for ix in &mut catalog.indexes {
+                    let ix: &mut IndexEntry = ix;
                     if ix.columns.is_empty() && !ix.column_name.is_empty() {
                         ix.columns.push(ix.column_name.clone());
                     }
@@ -639,7 +641,7 @@ impl Catalog {
             }
             let mut pages = Vec::with_capacity(num_pages);
             for _ in 0..num_pages {
-                pages.push(PageMeta::read_binary(buf, &mut pos)?);
+                pages.push(PageMeta::read_binary(buf, &mut pos)?.into());
             }
             tables.push(TableEntry {
                 schema: TableSchema {
@@ -652,7 +654,7 @@ impl Catalog {
                     foreign_keys: Vec::new(),
                 },
                 pages,
-            });
+            }.into());
         }
         let num_indexes = usize::try_from(read_uvarint(buf, &mut pos)?)
             .map_err(|_| Error::Corruption("Catalog index count overflow".into()))?;
@@ -661,7 +663,7 @@ impl Catalog {
         }
         let mut indexes = Vec::with_capacity(num_indexes);
         for _ in 0..num_indexes {
-            indexes.push(IndexEntry::read_binary_v4(buf, &mut pos)?);
+            indexes.push(IndexEntry::read_binary_v4(buf, &mut pos)?.into());
         }
         Ok(Catalog { tables, indexes })
     }
@@ -729,7 +731,7 @@ impl Catalog {
             }
             let mut pages = Vec::with_capacity(num_pages);
             for _ in 0..num_pages {
-                pages.push(PageMeta::read_binary(buf, &mut pos)?);
+                pages.push(PageMeta::read_binary(buf, &mut pos)?.into());
             }
             tables.push(TableEntry {
                 schema: TableSchema {
@@ -742,7 +744,7 @@ impl Catalog {
                     foreign_keys,
                 },
                 pages,
-            });
+            }.into());
         }
         let num_indexes = usize::try_from(read_uvarint(buf, &mut pos)?)
             .map_err(|_| Error::Corruption("Catalog index count overflow".into()))?;
@@ -751,7 +753,7 @@ impl Catalog {
         }
         let mut indexes = Vec::with_capacity(num_indexes);
         for _ in 0..num_indexes {
-            indexes.push(IndexEntry::read_binary(buf, &mut pos)?);
+            indexes.push(IndexEntry::read_binary(buf, &mut pos)?.into());
         }
         Ok(Catalog { tables, indexes })
     }

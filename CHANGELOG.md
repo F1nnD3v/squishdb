@@ -21,6 +21,7 @@ All notable changes to SquishDB are listed here. The format follows Keep a Chang
 ### Changed
 
 - File locks on targets without `flock` or `LockFileEx` use a path-keyed table inside the process, so the library compiles for wasm.
+- MVCC snapshots, transactions, and savepoints share the catalog and the buffered rows with the committed state instead of copying them. A write copies the 64-row chunks and the table metadata that it changes. `TableEntry.pages`, `Catalog.tables`, and `Catalog.indexes` in `squishdb::storage` now hold `Shared<T>` values, which dereference to the old types.
 
 ## [0.5.0-alpha.3] - 2026-12-17
 
