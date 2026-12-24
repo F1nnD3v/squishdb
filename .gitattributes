@@ -1,0 +1,5 @@
+tests/fixtures/format/** -text
+*.sh text eol=lf
+# Fuzz inputs are exact bytes.
+fuzz/seeds/** -text
+tests/fuzz_regressions/** -text

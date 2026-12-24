@@ -1,0 +1,1 @@
+INSERT INTO u (id, t_id, x) SELECT id + 100, a, c FROM t; SELECT x, COUNT(*) FROM u GROUP BY x;

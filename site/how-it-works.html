@@ -144,12 +144,12 @@ if roundtrip.to_bits() != v.to_bits() {
       <h2 id="results">Measured sizes</h2>
       <div class="scroll" tabindex="0" role="region" aria-label="File size results">
         <table class="wide">
-          <caption><span>Default balanced profile, where 1 MB is 1,048,576 bytes. Only the IoT row uses clustering.</span></caption>
+          <caption><span>Default balanced profile, where 1 MB is 1,048,576 bytes. Only the IoT row uses clustering, for both Parquet and SquishDB.</span></caption>
           <thead>
             <tr><th scope="col">Dataset</th><th scope="col" class="num">SQLite</th><th scope="col" class="num">Parquet Zstd 9</th><th scope="col" class="num">SquishDB</th><th scope="col" class="num">vs SQLite</th></tr>
           </thead>
           <tbody>
-            <tr><th scope="row">IoT, 150,000 rows</th><td class="num">7.82 MB</td><td class="num">1.50 MB</td><td class="num">0.40 MB</td><td class="num win">19.4x</td></tr>
+            <tr><th scope="row">IoT, 150,000 rows</th><td class="num">7.82 MB</td><td class="num">1.57 MB</td><td class="num">0.40 MB</td><td class="num win">19.4x</td></tr>
             <tr><th scope="row">JSON logs, 80,000</th><td class="num">14.81 MB</td><td class="num">1.47 MB</td><td class="num">1.05 MB</td><td class="num win">14.1x</td></tr>
             <tr><th scope="row">Orders, 100,000</th><td class="num">9.21 MB</td><td class="num">1.90 MB</td><td class="num">1.29 MB</td><td class="num win">7.1x</td></tr>
             <tr><th scope="row">Article text, 15,000</th><td class="num">13.31 MB</td><td class="num">2.46 MB</td><td class="num">2.47 MB</td><td class="num win">5.4x</td></tr>
@@ -201,7 +201,7 @@ curl -fsSL https://f1nnd3v.github.io/squishdb/install.sh | sh
 irm https://f1nnd3v.github.io/squishdb/install.ps1 | iex
 
 squishdb migrate copy.sqlite copy.sqdb</code></pre>
-      <p>You can also install from <a href="https://crates.io/crates/squishdb">crates.io</a> with <code>cargo install squishdb --version 0.5.0-alpha.3</code> (or <code>cargo binstall squishdb@0.5.0-alpha.3</code>), or download archives from the <a href="https://github.com/F1nnD3v/squishdb/releases">releases page</a>. If your ratio is poor or a value comes back wrong, open a <a href="https://github.com/F1nnD3v/squishdb/issues">GitHub issue</a> with the table schema.</p>
+      <p>You can also build the release with <code>cargo install --git https://github.com/F1nnD3v/squishdb --tag v0.5.0-alpha.3 squishdb</code>, or download archives from the <a href="https://github.com/F1nnD3v/squishdb/releases">releases page</a>. If your ratio is poor or a value comes back wrong, open a <a href="https://github.com/F1nnD3v/squishdb/issues">GitHub issue</a> with the table schema.</p>
     </article>
   </main>
 

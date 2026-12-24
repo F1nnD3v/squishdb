@@ -1,0 +1,1 @@
+SELECT TIME_BUCKET('5m', id, 's') AS bucket, FIRST(b, id), LAST(b, id) FROM t WHERE id < NOW('ms') GROUP BY bucket;

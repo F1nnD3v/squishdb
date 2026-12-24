@@ -1,0 +1,1 @@
+WITH big AS (SELECT id, a FROM t WHERE a > 0) SELECT u.*, big.a FROM u LEFT JOIN big ON u.t_id = big.id WHERE u.x LIKE '_%' OR u.x IS NULL ORDER BY u.id;

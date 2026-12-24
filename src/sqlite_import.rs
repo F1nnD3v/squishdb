@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufReader, ErrorKind, Read, Seek, SeekFrom};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::index::IndexKind;
 use crate::pax::CompressionProfile;
@@ -10,6 +10,9 @@ use crate::types::{
     CheckConstraint, ColumnDef, ColumnType, Error, FkAction, ForeignKeyDef, Result, Value,
 };
 use crate::{Database, DbOptions};
+
+mod verify;
+pub use verify::{migrate_sqlite_verified, TableVerification, VerifiedMigration, VerifyOutcome};
 
 const MAX_SQLITE_BTREE_DEPTH: usize = 64;
 
@@ -50,6 +53,9 @@ struct SqliteReader {
     text_encoding: u32,
     max_payload_bytes: usize,
     wal_pages: HashMap<u32, Vec<u8>>,
+    /// Returns TEXT that is not valid in the database encoding as a BLOB of the stored bytes,
+    /// so verification sees the bytes that the lossy decoding replaces.
+    strict_text: bool,
 }
 
 impl SqliteReader {
@@ -100,6 +106,7 @@ impl SqliteReader {
             text_encoding,
             max_payload_bytes,
             wal_pages,
+            strict_text: false,
         })
     }
 
@@ -324,6 +331,44 @@ impl SqliteReader {
         self.walk_index_page_stream(root_page, 0, &mut visited, &mut cb)
     }
 
+    /// Streams the rows of `tbl` in table column order, before type conversion. Fills columns that
+    /// a short record lacks with their defaults, and NULL rowid aliases with the rowid. The callback
+    /// also gets the number of fields that the record stored.
+    fn stream_table_rows<F>(&mut self, tbl: &ParsedSqliteTable, mut cb: F) -> Result<()>
+    where
+        F: FnMut(Vec<Value>, usize) -> Result<()>,
+    {
+        let num_cols = tbl.columns.len();
+        let col_defaults: Vec<Value> = tbl
+            .columns
+            .iter()
+            .map(|c| c.default_value.clone().unwrap_or(Value::Null))
+            .collect();
+        if tbl.without_rowid {
+            let rec_to_tbl = tbl.record_column_order();
+            self.stream_index_btree(tbl.root_page, |rec_vals| {
+                let stored = rec_vals.len();
+                let mut vals = col_defaults.clone();
+                for (v, &tbl_i) in rec_vals.into_iter().zip(&rec_to_tbl) {
+                    vals[tbl_i] = v;
+                }
+                cb(vals, stored)
+            })
+        } else {
+            self.stream_table_btree(tbl.root_page, |rowid, mut vals| {
+                let stored = vals.len();
+                vals.truncate(num_cols);
+                vals.extend_from_slice(&col_defaults[vals.len()..]);
+                if let Some(pk_i) = tbl.rowid_alias_col {
+                    if vals[pk_i].is_null() {
+                        vals[pk_i] = Value::Integer(rowid);
+                    }
+                }
+                cb(vals, stored)
+            })
+        }
+    }
+
     fn walk_index_page_stream<F>(
         &mut self,
         pgno: u32,
@@ -391,7 +436,7 @@ impl SqliteReader {
                         max_local,
                         min_local,
                     )?;
-                    let values = decode_sqlite_record(&payload, self.text_encoding)?;
+                    let values = decode_sqlite_record(&payload, self.text_encoding, self.strict_text)?;
                     self.walk_index_page_stream(left_child, depth + 1, visited, cb)?;
                     cb(values)?;
                 }
@@ -417,7 +462,7 @@ impl SqliteReader {
                         max_local,
                         min_local,
                     )?;
-                    let values = decode_sqlite_record(&payload, self.text_encoding)?;
+                    let values = decode_sqlite_record(&payload, self.text_encoding, self.strict_text)?;
                     cb(values)?;
                 }
             }
@@ -518,12 +563,15 @@ impl SqliteReader {
                     let rowid = rowid_u64 as i64;
                     let payload =
                         self.read_cell_payload(&page, pos, payload_len_u64, max_local, min_local)?;
-                    let values = decode_sqlite_record(&payload, self.text_encoding)?;
+                    let values = decode_sqlite_record(&payload, self.text_encoding, self.strict_text)?;
                     cb(rowid, values)?;
                 }
             }
             0x02 | 0x0A => {
-                // Index B-tree page (handled via stream_index_btree for WITHOUT ROWID tables)
+                // Skipping the page would drop its rows without an error.
+                return Err(Error::Corruption(
+                    "Expected SQLite table B-tree page, got an index page".into(),
+                ));
             }
             other => {
                 return Err(Error::InvalidData(format!(
@@ -556,7 +604,7 @@ fn read_sqlite_varint(buf: &[u8], start: usize) -> Result<(u64, usize)> {
     unreachable!()
 }
 
-fn decode_sqlite_record(payload: &[u8], text_encoding: u32) -> Result<Vec<Value>> {
+fn decode_sqlite_record(payload: &[u8], text_encoding: u32, strict_text: bool) -> Result<Vec<Value>> {
     if payload.is_empty() {
         return Ok(Vec::new());
     }
@@ -653,8 +701,11 @@ fn decode_sqlite_record(payload: &[u8], text_encoding: u32) -> Result<Vec<Value>
                     .map_err(|_| Error::Corruption("SQLite text length overflow".into()))?;
                 ensure_len(payload, dpos, len)?;
                 let bytes = &payload[dpos..dpos + len];
-                let s = decode_sqlite_text(bytes, text_encoding)?;
-                vals.push(Value::Text(s));
+                if strict_text && !is_valid_sqlite_text(bytes, text_encoding) {
+                    vals.push(Value::Blob(bytes.to_vec()));
+                } else {
+                    vals.push(Value::Text(decode_sqlite_text(bytes, text_encoding)?));
+                }
                 dpos += len;
             }
             _ => unreachable!(),
@@ -669,6 +720,16 @@ fn ensure_len(buf: &[u8], pos: usize, need: usize) -> Result<()> {
     } else {
         Ok(())
     }
+}
+
+fn is_valid_sqlite_text(bytes: &[u8], encoding: u32) -> bool {
+    let from_bytes = match encoding {
+        2 => u16::from_le_bytes,
+        3 => u16::from_be_bytes,
+        _ => return std::str::from_utf8(bytes).is_ok(),
+    };
+    let units = bytes.chunks_exact(2).map(|c| from_bytes([c[0], c[1]]));
+    bytes.len() % 2 == 0 && char::decode_utf16(units).all(|c| c.is_ok())
 }
 
 fn decode_sqlite_text(bytes: &[u8], encoding: u32) -> Result<String> {
@@ -705,6 +766,31 @@ struct ParsedSqliteTable {
     without_rowid: bool,
     /// Ordered PRIMARY KEY column names (used to remap WITHOUT ROWID records into table column order).
     pk_columns: Vec<String>,
+    /// Columns whose DEFAULT the import drops or changes. Short records need that value.
+    inexact_defaults: Vec<usize>,
+}
+
+impl ParsedSqliteTable {
+    /// Table column index of each record field. A `WITHOUT ROWID` record stores the PRIMARY KEY
+    /// columns in key order first, then the other columns in table order.
+    fn record_column_order(&self) -> Vec<usize> {
+        let mut order: Vec<usize> = Vec::with_capacity(self.columns.len());
+        if self.without_rowid {
+            for pkc in &self.pk_columns {
+                let ci = self
+                    .columns
+                    .iter()
+                    .position(|c| c.name.eq_ignore_ascii_case(pkc));
+                order.extend(ci.filter(|ci| !order.contains(ci)));
+            }
+        }
+        for ci in 0..self.columns.len() {
+            if !order.contains(&ci) {
+                order.push(ci);
+            }
+        }
+        order
+    }
 }
 
 struct ParsedSqliteIndex {
@@ -1571,6 +1657,7 @@ fn parse_sqlite_create_table(table_name: &str, root_page: u32, raw_sql: &str) ->
                     rowid_alias_col,
                     without_rowid: false,
                     pk_columns,
+                    inexact_defaults: Vec::new(),
                 });
             }
         }
@@ -1771,6 +1858,7 @@ fn parse_sqlite_create_table(table_name: &str, root_page: u32, raw_sql: &str) ->
         rowid_alias_col,
         without_rowid,
         pk_columns,
+        inexact_defaults: Vec::new(),
     })
 }
 
@@ -2064,12 +2152,16 @@ fn coerce_sqlite_value(v: Value, target: ColumnType) -> Value {
     }
 }
 
-fn remove_sqdb_sidecars(sqdb_path: &Path) {
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut p = path.as_os_str().to_os_string();
+    p.push(suffix);
+    PathBuf::from(p)
+}
+
+fn remove_sqdb_files(sqdb_path: &Path) {
     let _ = std::fs::remove_file(sqdb_path);
     for suffix in ["-wal", ".lock", "-mvcc.log", "-mvcc.meta", "-mvcc.snap.lock"] {
-        let mut p = sqdb_path.as_os_str().to_os_string();
-        p.push(suffix);
-        let _ = std::fs::remove_file(Path::new(&p));
+        let _ = std::fs::remove_file(with_suffix(sqdb_path, suffix));
     }
 }
 
@@ -2082,7 +2174,14 @@ pub fn migrate_sqlite<P1: AsRef<Path>, P2: AsRef<Path>>(
 ) -> Result<MigrationReport> {
     let sqlite_path = sqlite_path.as_ref();
     let sqdb_path = sqdb_path.as_ref();
+    check_distinct_paths(sqlite_path, sqdb_path)?;
+    let sqlite_bytes = std::fs::metadata(sqlite_path)?.len();
+    let mut reader = SqliteReader::open(sqlite_path)?;
+    let source = read_source_schema(&mut reader)?;
+    write_sqdb(&mut reader, &source, sqdb_path, &migrate_opts, sqlite_bytes)
+}
 
+fn check_distinct_paths(sqlite_path: &Path, sqdb_path: &Path) -> Result<()> {
     if sqlite_path == sqdb_path {
         return Err(Error::InvalidData(
             "Source SQLite path and destination SquishDB path must be different".into(),
@@ -2099,14 +2198,28 @@ pub fn migrate_sqlite<P1: AsRef<Path>, P2: AsRef<Path>>(
         }
     }
 
-    let sqlite_bytes = std::fs::metadata(sqlite_path)?.len();
+    Ok(())
+}
 
-    let mut reader = SqliteReader::open(sqlite_path)?;
+/// Tables and indexes to import, parsed from `sqlite_schema`.
+struct SourceSchema {
+    /// Ordered so that foreign key parents come before their children.
+    tables: Vec<ParsedSqliteTable>,
+    indexes: Vec<ParsedSqliteIndex>,
+    /// Objects and column properties that the import does not carry over.
+    skipped: Vec<String>,
+    /// Root page of `sqlite_sequence`, which holds the AUTOINCREMENT counters.
+    sequence_root: Option<u32>,
+}
+
+fn read_source_schema(reader: &mut SqliteReader) -> Result<SourceSchema> {
     // Page 1 is always sqlite_schema: (type, name, tbl_name, rootpage, sql)
     let master_rows = reader.read_table_btree(1)?;
 
     let mut parsed_tables = Vec::new();
     let mut parsed_indexes = Vec::new();
+    let mut skipped = Vec::new();
+    let mut sequence_root = None;
 
     for (_, vals) in master_rows {
         if vals.len() < 5 {
@@ -2134,15 +2247,29 @@ pub fn migrate_sqlite<P1: AsRef<Path>, P2: AsRef<Path>>(
         };
 
         if obj_name.starts_with("sqlite_") || tbl_name.starts_with("sqlite_") {
+            if obj_name == "sqlite_sequence" {
+                sequence_root = Some(root_page).filter(|&p| p > 0);
+            }
             continue;
         }
 
         if obj_type.eq_ignore_ascii_case("table") && root_page > 0 {
-            parsed_tables.push(parse_sqlite_create_table(&tbl_name, root_page, &ddl_sql)?);
+            let mut tbl = parse_sqlite_create_table(&tbl_name, root_page, &ddl_sql)?;
+            skipped.extend(verify::note_ddl_losses(&mut tbl, &ddl_sql));
+            parsed_tables.push(tbl);
+        } else if obj_type.eq_ignore_ascii_case("table") {
+            skipped.push(format!("virtual table \"{}\"", obj_name));
         } else if obj_type.eq_ignore_ascii_case("index") {
             if let Some(idx) = parse_sqlite_create_index(&obj_name, &tbl_name, &ddl_sql) {
+                if verify::has_collation(&ddl_sql) {
+                    skipped.push(format!("collation of index \"{}\"", obj_name));
+                }
                 parsed_indexes.push(idx);
+            } else {
+                skipped.push(format!("partial or expression index \"{}\"", obj_name));
             }
+        } else {
+            skipped.push(format!("{} \"{}\"", obj_type, obj_name));
         }
     }
 
@@ -2164,10 +2291,37 @@ pub fn migrate_sqlite<P1: AsRef<Path>, P2: AsRef<Path>>(
         }
     }
 
-    let ordered_tables = order_tables_for_fk(parsed_tables);
+    Ok(SourceSchema {
+        tables: order_tables_for_fk(parsed_tables),
+        indexes: parsed_indexes,
+        skipped,
+        sequence_root,
+    })
+}
 
+/// CLUSTER BY columns requested for `table`.
+fn cluster_columns(opts: &MigrateOptions, table: &str) -> Vec<String> {
+    opts.cluster_by
+        .get(&table.to_ascii_lowercase())
+        .or_else(|| opts.cluster_by.get(table))
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// Name of the generated UNIQUE index that keeps a composite PRIMARY KEY.
+fn pk_index_name(table: &str) -> String {
+    format!("idx_pk_{}", table.to_ascii_lowercase())
+}
+
+fn write_sqdb(
+    reader: &mut SqliteReader,
+    source: &SourceSchema,
+    sqdb_path: &Path,
+    migrate_opts: &MigrateOptions,
+    sqlite_bytes: u64,
+) -> Result<MigrationReport> {
     // Overwrite destination and any stale WAL/MVCC sidecars cleanly if they already exist.
-    remove_sqdb_sidecars(sqdb_path);
+    remove_sqdb_files(sqdb_path);
     let mut db_opts = DbOptions::default();
     db_opts.compression = migrate_opts.compression;
     db_opts.parallel_workers = migrate_opts.parallel_workers;
@@ -2179,14 +2333,8 @@ pub fn migrate_sqlite<P1: AsRef<Path>, P2: AsRef<Path>>(
     let mut total_rows = 0u64;
     let has_any_cluster = !migrate_opts.cluster_by.is_empty();
 
-    for tbl in &ordered_tables {
-        let cluster_cols = migrate_opts
-            .cluster_by
-            .get(&tbl.name.to_ascii_lowercase())
-            .or_else(|| migrate_opts.cluster_by.get(&tbl.name))
-            .cloned()
-            .unwrap_or_default();
-
+    for tbl in &source.tables {
+        let cluster_cols = cluster_columns(migrate_opts, &tbl.name);
         db.create_table_full(
             &tbl.name,
             tbl.columns.clone(),
@@ -2195,79 +2343,21 @@ pub fn migrate_sqlite<P1: AsRef<Path>, P2: AsRef<Path>>(
             tbl.foreign_keys.clone(),
         )?;
 
-        let int_pk_col = tbl.rowid_alias_col;
-        let num_cols = tbl.columns.len();
-        let col_defaults: Vec<Value> = tbl
-            .columns
-            .iter()
-            .map(|c| c.default_value.clone().unwrap_or(Value::Null))
-            .collect();
         let batch_limit = crate::pax::DEFAULT_PAGE_ROWS * 4;
         let mut batch: Vec<Vec<Value>> = Vec::with_capacity(batch_limit);
-
-        if tbl.without_rowid {
-            // In SQLite WITHOUT ROWID index B-trees, record fields are ordered as:
-            // [PK columns in declared PK order..., remaining non-PK columns in table definition order...].
-            let mut rec_to_tbl: Vec<usize> = Vec::with_capacity(num_cols);
-            for pkc in &tbl.pk_columns {
-                if let Some(ci) = tbl
-                    .columns
-                    .iter()
-                    .position(|c| c.name.eq_ignore_ascii_case(pkc))
-                {
-                    if !rec_to_tbl.contains(&ci) {
-                        rec_to_tbl.push(ci);
-                    }
-                }
+        reader.stream_table_rows(tbl, |vals, _| {
+            batch.push(
+                vals.into_iter()
+                    .zip(&tbl.columns)
+                    .map(|(v, col)| coerce_sqlite_value(v, col.col_type))
+                    .collect(),
+            );
+            total_rows += 1;
+            if batch.len() >= batch_limit {
+                db.bulk_insert(&tbl.name, std::mem::take(&mut batch))?;
             }
-            for ci in 0..num_cols {
-                if !rec_to_tbl.contains(&ci) {
-                    rec_to_tbl.push(ci);
-                }
-            }
-
-            reader.stream_index_btree(tbl.root_page, |rec_vals| {
-                let mut vals = col_defaults.clone();
-                for (rec_i, v) in rec_vals.into_iter().enumerate() {
-                    if let Some(&tbl_i) = rec_to_tbl.get(rec_i) {
-                        vals[tbl_i] = coerce_sqlite_value(v, tbl.columns[tbl_i].col_type);
-                    }
-                }
-                batch.push(vals);
-                total_rows += 1;
-                if batch.len() >= batch_limit {
-                    db.bulk_insert(&tbl.name, std::mem::take(&mut batch))?;
-                }
-                Ok(())
-            })?;
-        } else {
-            reader.stream_table_btree(tbl.root_page, |rowid, mut vals| {
-                let orig_len = vals.len();
-                if orig_len < num_cols {
-                    vals.reserve(num_cols - orig_len);
-                    for c_i in orig_len..num_cols {
-                        vals.push(col_defaults[c_i].clone());
-                    }
-                } else if orig_len > num_cols {
-                    vals.truncate(num_cols);
-                }
-                if let Some(pk_i) = int_pk_col {
-                    if vals[pk_i].is_null() {
-                        vals[pk_i] = Value::Integer(rowid);
-                    }
-                }
-                for (c_i, col_def) in tbl.columns.iter().enumerate() {
-                    let v = std::mem::replace(&mut vals[c_i], Value::Null);
-                    vals[c_i] = coerce_sqlite_value(v, col_def.col_type);
-                }
-                batch.push(vals);
-                total_rows += 1;
-                if batch.len() >= batch_limit {
-                    db.bulk_insert(&tbl.name, std::mem::take(&mut batch))?;
-                }
-                Ok(())
-            })?;
-        }
+            Ok(())
+        })?;
         if !batch.is_empty() {
             db.bulk_insert(&tbl.name, batch)?;
         }
@@ -2280,9 +2370,9 @@ pub fn migrate_sqlite<P1: AsRef<Path>, P2: AsRef<Path>>(
     }
 
     let mut indexes_migrated = 0usize;
-    for tbl in &ordered_tables {
+    for tbl in &source.tables {
         if tbl.pk_columns.len() > 1 {
-            let pk_idx_name = format!("idx_pk_{}", tbl.name.to_ascii_lowercase());
+            let pk_idx_name = pk_index_name(&tbl.name);
             let desc = vec![false; tbl.pk_columns.len()];
             if db
                 .create_index_full(
@@ -2300,7 +2390,7 @@ pub fn migrate_sqlite<P1: AsRef<Path>, P2: AsRef<Path>>(
             }
         }
     }
-    for idx in &parsed_indexes {
+    for idx in &source.indexes {
         if db
             .create_index_full(
                 &idx.name,
@@ -2322,7 +2412,7 @@ pub fn migrate_sqlite<P1: AsRef<Path>, P2: AsRef<Path>>(
     drop(db);
 
     Ok(MigrationReport {
-        tables_migrated: ordered_tables.len(),
+        tables_migrated: source.tables.len(),
         indexes_migrated,
         total_rows,
         sqlite_bytes,
