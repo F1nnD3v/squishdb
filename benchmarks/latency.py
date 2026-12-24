@@ -26,6 +26,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 QUANTILE_METHOD = "linear interpolation between order statistics (Hyndman-Fan type 7)"
 PERCENTILES = (95, 99)
 MIN_TAIL_SAMPLES = 10  # p95 needs 200 samples and p99 needs 1,000
+LOAD_BATCH_ROWS = 16_384
 
 CACHE_CONDITIONS = {
     "warm_connection": {
@@ -200,7 +201,9 @@ def time_queries(execute, fetch, queries):
     return total, executed, rows
 
 
-def query_worker(engine, path, warmup, queries):
+def open_engine(engine, path):
+    """Open a file read-only. Returns the connection, its execute and fetch steps, a function that
+    reads the settings, the peak memory before the open and the open time."""
     if engine == "sqlite":
         import sqlite3
         rss_before = own_peak_rss()
@@ -212,7 +215,32 @@ def query_worker(engine, path, warmup, queries):
         # this SQLite locks it again for every query.
         conn.execute("BEGIN")
         open_ms = ms_since(t0)
+
+        def settings():
+            pragma = {name: conn.execute(f"PRAGMA {name}").fetchone()[0]
+                      for name in ("cache_size", "page_size", "journal_mode")}
+            return {"version": sqlite3.sqlite_version, "workers": 1,
+                    "read_transaction": "one per connection", **pragma}
+
         execute, fetch = conn.execute, lambda cursor: cursor.fetchall()
+    elif engine in ("duckdb", "parquet"):
+        import duckdb
+        rss_before = own_peak_rss()
+        t0 = time.perf_counter_ns()
+        if engine == "duckdb":
+            conn = duckdb.connect(path, read_only=True)
+        else:  # a directory with one Parquet file per table, queried by DuckDB
+            conn = duckdb.connect()
+            for file in sorted(Path(path).glob("*.parquet")):
+                conn.execute(f"CREATE VIEW {file.stem} AS SELECT * FROM read_parquet('{sql_path(file)}')")
+        open_ms = ms_since(t0)
+
+        def settings():
+            workers, memory = conn.execute(
+                "SELECT current_setting('threads'), current_setting('memory_limit')").fetchone()
+            return {"version": duckdb.__version__, "query_engine": "DuckDB", "workers": workers, "memory_limit": memory}
+
+        execute, fetch = conn.execute, lambda result: result.fetchall()
     else:
         import squishdb
         from squishdb import _ffi
@@ -223,6 +251,9 @@ def query_worker(engine, path, warmup, queries):
         open_ms = ms_since(t0)
         handle = conn._ensure_open()
 
+        def settings():
+            return {"version": squishdb.version(), "workers": conn.execute("PRAGMA threads").fetchall()[0][0]}
+
         # The two steps of Connection.execute, split so that execute() excludes the row conversion.
         def execute(sql):
             result = lib.squishdb_execute(handle, sql.encode("utf-8"))
@@ -231,27 +262,70 @@ def query_worker(engine, path, warmup, queries):
 
         def fetch(result):
             return _ffi.extract_results(lib, result)[-1]["rows"]
+    return conn, execute, fetch, settings, rss_before, open_ms
 
+
+def sql_path(path):
+    return Path(path).as_posix().replace("'", "''")
+
+
+def query_worker(engine, path, warmup, queries):
+    conn, execute, fetch, settings, rss_before, open_ms = open_engine(engine, path)
     first, _, _ = time_queries(execute, fetch, warmup[:1])
     time_queries(execute, fetch, warmup[1:])
     total, executed, rows = time_queries(execute, fetch, queries)
     peak = own_peak_rss()
-
-    def pragma(name):
-        return conn.execute(f"PRAGMA {name}").fetchall()[0][0]
-
-    if engine == "sqlite":
-        settings = {"version": sqlite3.sqlite_version, "workers": 1, "read_only": True,
-                    "prepared_statements": False, "read_transaction": "one per connection",
-                    "cache_size": pragma("cache_size"),
-                    "page_size": pragma("page_size"), "journal_mode": pragma("journal_mode")}
-    else:
-        settings = {"version": squishdb.version(), "workers": pragma("threads"), "read_only": True,
-                    "prepared_statements": False}
+    used = {**settings(), "read_only": True, "prepared_statements": False}
     conn.close()
-    return {"settings": settings, "open_ms": open_ms, "open_and_first_query_ms": open_ms + first[0],
+    return {"settings": used, "open_ms": open_ms, "open_and_first_query_ms": open_ms + first[0],
             "warm_query_ms": total, "warm_execute_ms": executed, "rows": rows,
             "rss_before_open_bytes": rss_before, "peak_rss_bytes": peak}
+
+
+def result_worker(engine, path, sql):
+    """Rows of one untimed query for the result checks, or the error message of the engine."""
+    conn, execute, fetch, *_ = open_engine(engine, path)
+    try:
+        result = execute(sql)
+        # Only the reference engine names the columns.
+        columns = [d[0] for d in result.description] if engine == "sqlite" else None
+        return {"columns": columns, "rows": fetch(result)}
+    except Exception as exc:  # each engine has its own exception types
+        return {"error": f"{type(exc).__name__}: {exc}"}
+    finally:
+        conn.close()
+
+
+def load_worker(engine, path, tables):
+    """Load tables from Parquet files into a new SQLite or DuckDB file."""
+    load_ns = 0
+    if engine == "sqlite":
+        import sqlite3
+        import pyarrow.parquet as pq
+        conn = sqlite3.connect(path)
+        for table in tables:
+            conn.execute(f"CREATE TABLE {table['name']} ({', '.join(' '.join(c) for c in table['columns'])})")
+            insert = f"INSERT INTO {table['name']} VALUES ({', '.join('?' * len(table['columns']))})"
+            for batch in pq.ParquetFile(table["parquet"]).iter_batches(LOAD_BATCH_ROWS):
+                rows = list(zip(*(column.to_pylist() for column in batch.columns)))
+                t0 = time.perf_counter_ns()
+                conn.executemany(insert, rows)
+                load_ns += time.perf_counter_ns() - t0
+        t0 = time.perf_counter_ns()
+        conn.commit()
+        conn.execute("VACUUM")
+        conn.close()
+    else:
+        import duckdb
+        t0 = time.perf_counter_ns()
+        conn = duckdb.connect(path)
+        for table in tables:
+            conn.execute(f"CREATE TABLE {table['name']} AS "
+                         f"SELECT * FROM read_parquet('{sql_path(table['parquet'])}')")
+        conn.execute("CHECKPOINT")
+        conn.close()
+    load_ns += time.perf_counter_ns() - t0
+    return {"load_ms": load_ns / 1e6, "peak_rss_bytes": own_peak_rss()}
 
 
 def ingest_worker(engine, path, table, rows, batch_rows):
@@ -340,18 +414,19 @@ def ingest_worker(engine, path, table, rows, batch_rows):
 # Benchmark process
 # ---------------------------------------------------------------------------
 
-def run_worker(task, **job):
-    """Run one worker process. process_ms covers it from start to exit, with the Python startup,
-    the imports and the transport of the samples that the other times leave out."""
+def run_worker(task, *, timeout=None, **job):
+    """Run one worker process and stop it after `timeout` seconds. process_ms covers it from start to
+    exit, with the Python startup, the imports and the transport of the samples that the other times
+    leave out."""
     env = {**os.environ,
            "SQUISHDB_LIB_PATH": os.path.join(ROOT, "target", "release"),
            "PYTHONPATH": os.path.join(ROOT, "bindings", "python")}
     t0 = time.perf_counter_ns()
     proc = subprocess.run([sys.executable, os.path.abspath(__file__), task], input=json.dumps(job),
-                          capture_output=True, text=True, encoding="utf-8", env=env)
+                          capture_output=True, text=True, encoding="utf-8", env=env, timeout=timeout)
     process_ms = ms_since(t0)
     if proc.returncode:
-        raise RuntimeError(f"{task} worker for {job['engine']} failed:\n{proc.stderr}")
+        raise RuntimeError(f"{task} worker for {job['engine']} failed with exit code {proc.returncode}:\n{proc.stderr}")
     return {**json.loads(proc.stdout), "process_ms": process_ms}
 
 
@@ -374,13 +449,18 @@ def alternate(names, rounds):
 
 def measure_queries(targets, warmup, rounds):
     """Run each round of queries once per target, in a new process each time. `targets` maps a
-    name to its engine and file, `rounds` holds one list of SQL texts per round."""
+    name to its engine and file, `rounds` holds one list of queries per round. A query is a SQL text
+    or a dict with one SQL text per name."""
+    def texts(queries, name):
+        return [q if isinstance(q, str) else q[name] for q in queries]
+
     order = alternate(targets, len(rounds))
     runs = {name: [] for name in targets}
     for names, queries in zip(order, rounds):
         for name in names:
             engine, path = targets[name]
-            runs[name].append(run_worker("query", engine=engine, path=path, warmup=warmup, queries=queries))
+            runs[name].append(run_worker("query", engine=engine, path=path, warmup=texts(warmup, name),
+                                         queries=texts(queries, name)))
     return {
         "warmup_queries": len(warmup),
         "samples_per_round": [len(queries) for queries in rounds],
@@ -405,5 +485,6 @@ def measure_ingest(tmp, table, rows, batch_rows, rounds, check):
 
 
 if __name__ == "__main__":
-    worker = {"query": query_worker, "ingest": ingest_worker}[sys.argv[1]]
+    worker = {"query": query_worker, "result": result_worker, "load": load_worker,
+              "ingest": ingest_worker}[sys.argv[1]]
     json.dump(worker(**json.load(sys.stdin)), sys.stdout)

@@ -41,6 +41,10 @@ TYPE_SQL = {
 
 def pack_stream(table_name: str, columns, rows) -> bytes:
     """Packs schema + rows into SquishDB's exact binary stream format."""
+    return pack_header(table_name, columns) + struct.pack("<Q", len(rows)) + pack_rows(columns, rows)
+
+
+def pack_header(table_name: str, columns) -> bytes:
     parts = []
     tbytes = table_name.encode("utf-8")
     parts.append(struct.pack("<I", len(tbytes)))
@@ -52,8 +56,11 @@ def pack_stream(table_name: str, columns, rows) -> bytes:
         parts.append(struct.pack("<I", len(cb)))
         parts.append(cb)
         parts.append(struct.pack("<BB", ctype, flags))
-    parts.append(struct.pack("<Q", len(rows)))
+    return b"".join(parts)
 
+
+def pack_rows(columns, rows) -> bytes:
+    parts = []
     pack_i = struct.Struct("<Bq").pack
     pack_f = struct.Struct("<Bd").pack
     pack_l = struct.Struct("<BI").pack

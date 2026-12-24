@@ -7,6 +7,9 @@ README.md text between `<!-- NAME:start -->` and `<!-- NAME:end -->` from measur
 
 Copies the three reports to docs/benchmarks, so commit them with the charts.
 
+Reports of real_world.py are optional. The script copies those in benchmarks/ too, keeps the published
+ones of the other presets, and writes docs/benchmarks/REAL_WORKLOADS.md and the README block real-table.
+
     python3 benchmarks/update_charts.py --measure-throughput
     python3 benchmarks/update_charts.py --reports docs/benchmarks   render the published reports again
 """
@@ -20,7 +23,7 @@ import shutil
 import statistics
 import subprocess
 
-from latency import PERCENTILES, require, run_settings
+from latency import PERCENTILES, check_series, require, run_settings
 from result_check import require_verified
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -30,6 +33,10 @@ README_PATH = os.path.join(ROOT, "README.md")
 PUBLISHED_DIR = os.path.join(ROOT, "docs", "benchmarks")
 REPORTS = ("v2_results.json", "industry_results.json", "throughput_results.json")
 THROUGHPUT_ROUNDS = 5
+REPOSITORY = "https://github.com/F1nnD3v/squishdb"
+# The tick preset is missing, because nobody else can repeat a run on a local file.
+REAL_PRESETS = ("flights", "nyc-taxi", "gharchive", "clickbench", "tpch")
+REAL_ENGINES = {"sqlite": "SQLite", "duckdb": "DuckDB", "parquet": "Parquet (DuckDB)", "squishdb": "SquishDB"}
 
 
 def mb(b: int) -> float:
@@ -417,9 +424,124 @@ def generate_speed_svg(v2, tp):
         f.write(svg)
 
 
+def table(header, align, rows):
+    lines = ["| " + " | ".join(r) + " |" for r in (header, *rows)]
+    return "\n".join([lines[0], align, *lines[1:]])
+
+
+def real_report_name(preset):
+    return f"real_{preset}_results.json"
+
+
+def load_real_reports(bench_dir):
+    """The newest report per preset, from `bench_dir` or else from the published ones."""
+    reports = {}
+    for preset in REAL_PRESETS:
+        path = next((p for p in (os.path.join(d, real_report_name(preset)) for d in (bench_dir, PUBLISHED_DIR))
+                     if os.path.exists(p)), None)
+        if not path:
+            continue
+        with open(path, "r", encoding="utf-8") as f:
+            r = json.load(f)
+        require(r.get("verified") is True and r["checks"], f"{path} is not from a verified run. Run real_world.py again.")
+        require(r["run"]["mode"] == "full" and r["dataset"]["data_kind"] != "local",
+                f"{path}: only a full run on data that readers can get may be published")
+        require(not r["run"]["uncommitted_changes"],
+                f"{path}: the run had uncommitted changes, so its commit does not name the code. Commit and rerun.")
+        check_series(r, path)
+        reports[preset] = path, r
+    return reports
+
+
+def query_median(query, engine):
+    record = query.get("latency", {}).get("engines", {}).get(engine)
+    return record["warm_query_ms"]["summary"]["median"] if record else None
+
+
+def count_faster(queries, engine):
+    """How often SquishDB beats `engine`, out of the queries that both finished. A timeout or lack of
+    memory on one side counts for the other side."""
+    faster = compared = 0
+    for q in queries:
+        ours, theirs = query_median(q, "squishdb"), query_median(q, engine)
+        if ours is None and theirs is None:
+            continue
+        compared += 1
+        faster += theirs is None or (ours is not None and ours < theirs)
+    return f"{faster} of {compared}"
+
+
+def real_table(reports):
+    rows = []
+    for preset, (_, r) in reports.items():
+        sizes, run = r["sizes_bytes"], r["run"]
+        unsupported = sum(q["status"]["squishdb"] == "unsupported" for q in r["queries"])
+        rows.append([
+            f"[{preset}](docs/benchmarks/REAL_WORKLOADS.md#{preset})", r["dataset"]["data_kind"],
+            f"{sum(t['rows'] for t in r['dataset']['tables']):,}",
+            *(f"{mb(sizes[e]):,.2f} MB" for e in REAL_ENGINES),
+            *(count_faster(r["queries"], e) for e in ("sqlite", "duckdb", "parquet")), str(unsupported),
+            f"[{run['commit'][:7]}]({REPOSITORY}/tree/{run['commit']}), "
+            f"[raw](docs/benchmarks/{real_report_name(preset)})"])
+    if not rows:
+        return ""
+    return table(["Preset", "Data", "Rows", *REAL_ENGINES.values(), "Faster than SQLite", "Faster than DuckDB",
+                  "Faster than Parquet (DuckDB)", "Unsupported queries", "Code and raw output"],
+                 "|---|---|" + "---:|" * 9 + "---|", rows)
+
+
+def real_page(reports):
+    """Every query of every published report, with the ones that SquishDB loses or cannot run."""
+    out = ["# Real workloads", "",
+           "`benchmarks/update_charts.py` writes this page from the raw reports in this directory. Do not edit it.",
+           "[BENCHMARKS.md](../BENCHMARKS.md#real-workloads) explains the runs. Times are medians on a warm connection, "
+           "in milliseconds. The fastest engine of each query is bold. Parquet files have no engine of their own, "
+           "so DuckDB queries them.", ""]
+    for preset, (_, r) in reports.items():
+        data, run, hw = r["dataset"], r["run"], r["run"]["hardware"]
+        cell = lambda text: str(text).replace("|", "\\|").replace("\n", " ")
+        out += [f"## {preset}", "", f"{data['dataset']}. {data['data_kind'].capitalize()} data. {data['selection']}", ""]
+        out += [data["disclaimer"], ""] if data.get("disclaimer") else []
+        out += ["```bash", run["command"], "```", "",
+                f"- Code: [{run['commit']}]({REPOSITORY}/tree/{run['commit']}). Raw output: "
+                f"[{real_report_name(preset)}]({real_report_name(preset)}).",
+                f"- Machine: {hw['cpu']}, {hw['logical_cores']} logical cores, {run['os']}, {run['started_utc']}.",
+                f"- Licence: {data['licence']}", f"- Schema: {data['schema_mapping']}"]
+        out += [f"- Source: {s['url']}, published {s['published']}, downloaded {s['downloaded']}, {s['bytes']:,} bytes, "
+                f"SHA-256 `{s['sha256']}`." for s in data.get("sources", [])]
+        sizes, load = r["sizes_bytes"], r["load"]
+        rows = []
+        for engine, label in REAL_ENGINES.items():
+            peak = load[engine].get("peak_rss_bytes")
+            rows.append([label, f"{sizes[engine]:,}", "" if engine == "squishdb" else
+                         size_ratio(sizes[engine], sizes["squishdb"]),
+                         f"{load[engine]['load_ms']['summary']['median'] / 1000:,.2f} s",
+                         f"{mb(peak['summary']['median']):,.0f} MiB" if peak else "n/a"])
+        out += ["", table(["Storage", "Bytes", "SquishDB is", "Load, median", "Load, peak memory"],
+                          "|---|---:|---:|---:|---:|", rows), ""]
+        rows, missing = [], []
+        for q in r["queries"]:
+            if q["status"]["squishdb"] == "unsupported":
+                missing.append([q["name"], q["missing"], f"`{cell(q['error'])}`"])
+                continue
+            times = {e: query_median(q, e) for e in REAL_ENGINES}
+            best = min(t for t in times.values() if t is not None)
+            peak = q["latency"]["engines"].get("squishdb")
+            rows.append([cell(q["name"]), q["kind"], *(
+                f"timeout after {q['timeout_s']:g} s" if q["status"][e] == "timeout" else q["status"][e] if t is None else f"**{t:,.2f}**" if t == best else f"{t:,.2f}"
+                for e, t in times.items()), f"{mb(peak['peak_rss_bytes']['summary']['max']):,.0f} MiB" if peak else "n/a"])
+        out += [f"{run['sizes']['rounds'] * run['sizes']['samples']} samples per query and engine.", "",
+                table(["Query", "Kind", *REAL_ENGINES.values(), "SquishDB peak memory"],
+                      "|---|---|" + "---:|" * 5, rows), ""]
+        if missing:
+            out += ["SquishDB cannot run these queries, so no engine was timed on them:", "",
+                    table(["Query", "Missing in SquishDB", "Error"], "|---|---|---|", missing), ""]
+    return "\n".join(out)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--reports", default=BENCH_DIR, help="directory that holds the three reports")
+    parser.add_argument("--reports", default=BENCH_DIR, help="directory that holds the reports")
     parser.add_argument("--measure-throughput", action="store_true",
                         help="run the insert throughput test first, also done if its report is missing")
     args = parser.parse_args(argv)
@@ -434,6 +556,7 @@ def main(argv=None):
     if args.measure_throughput or not os.path.exists(tp_path):
         measure_throughput(tp_path)
     tp = load_throughput(tp_path)
+    real = load_real_reports(args.reports)
 
     generate_storage_svg(v2, industry)
     generate_speed_svg(v2, tp)
@@ -442,11 +565,16 @@ def main(argv=None):
         "row-order-tables": row_order_tables(v2),
         "latency-table": latency_table(v2),
         "throughput-list": throughput_list(tp),
+        "real-table": real_table(real),
     })
+    os.makedirs(PUBLISHED_DIR, exist_ok=True)
+    if real:
+        with open(os.path.join(PUBLISHED_DIR, "REAL_WORKLOADS.md"), "w", encoding="utf-8", newline="\n") as f:
+            f.write(real_page(real))
     if os.path.abspath(args.reports) != PUBLISHED_DIR:
-        os.makedirs(PUBLISHED_DIR, exist_ok=True)
-        for name in REPORTS:
-            shutil.copyfile(os.path.join(args.reports, name), os.path.join(PUBLISHED_DIR, name))
+        for path in (*(os.path.join(args.reports, name) for name in REPORTS), *(path for path, _ in real.values())):
+            if os.path.dirname(os.path.abspath(path)) != PUBLISHED_DIR:
+                shutil.copyfile(path, os.path.join(PUBLISHED_DIR, os.path.basename(path)))
         print(f"Copied the raw reports to {PUBLISHED_DIR}")
     print("Updated docs/charts/storage-comparison.svg, docs/charts/speed-comparison.svg, and README.md")
 

@@ -47,3 +47,6 @@ demo/wasm/squishdb.wasm
 # File-format fixtures are committed
 !tests/fixtures/format/*.sqdb
 !tests/fixtures/format/*.sqdb-wal
+
+# Downloaded benchmark sources
+benchmarks/data/

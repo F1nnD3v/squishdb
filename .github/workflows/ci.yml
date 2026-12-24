@@ -123,9 +123,16 @@ jobs:
 
       - name: Test benchmark result verification
         run: |
-          python3 -m pip install pyarrow
+          python3 -m pip install pyarrow duckdb
           python3 benchmarks/test_bench_verification.py
           python3 benchmarks/test_latency.py
+          python3 benchmarks/test_real_world.py
+
+      - name: Run the real workload presets on small invented data
+        run: |
+          for preset in flights nyc-taxi ticks gharchive clickbench tpch; do
+            python3 benchmarks/real_world.py --preset "$preset" --fixture
+          done
 
   format-compat:
     name: File format against published releases (Linux)
