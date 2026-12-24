@@ -29,7 +29,7 @@ The target bodies are in `tests/fuzz_targets/mod.rs`. `tests/fuzz_regressions.rs
 
 `.github/workflows/fuzz.yml` runs all seven targets for 30 minutes each on Monday and Thursday. Start it by hand from the Actions tab for a short run. It is separate from CI, so pull requests do not install nightly or wait for it.
 
-`campaign.py run` prints a table with the elapsed time, execution count, stop reason and covered edges of each target. It writes the table, a JSON report with versions, seed and invocation, the logs, and the failing inputs to `fuzz/artifacts/campaign/`. The workflow uploads that directory for 30 days.
+`campaign.py` builds the targets with optimizations and overflow checks. `campaign.py run` prints a table with the elapsed time, execution count, stop reason and covered edges of each target. It writes the table, a JSON report with versions, seed and invocation, the logs, and the failing inputs to `fuzz/artifacts/campaign/`. The workflow uploads that directory for 30 days.
 
 | Budget | Value |
 |---|---|
@@ -67,7 +67,7 @@ Do not seed a campaign with a real database. Mutated copies end up in the cache 
    SQUISHDB_FUZZ_INPUT=parse_sql:path/to/input cargo test --test fuzz_regressions -- --nocapture
    ```
 
-3. Minimize it further if needed with `cargo +nightly fuzz tmin -O parse_sql path/to/input`.
+3. Minimize it further if needed with `cargo +nightly fuzz tmin -O --debug-assertions parse_sql path/to/input`.
 4. Copy it to `tests/fuzz_regressions/<target>/<what-failed>`. `cargo test --test fuzz_regressions` must fail.
 5. Fix the bug. Add a named test with an assertion on the result when the input alone does not show what the correct behavior is.
 

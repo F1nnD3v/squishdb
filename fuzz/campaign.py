@@ -53,7 +53,7 @@ def binary(target):
 
 def build(targets):
     for target in targets:
-        subprocess.run(["cargo", "+nightly", "fuzz", "build", "-O", target], cwd=ROOT, check=True)
+        subprocess.run(["cargo", "+nightly", "fuzz", "build", "-O", "--debug-assertions", target], cwd=ROOT, check=True)
 
 
 def limits():
