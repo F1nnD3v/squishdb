@@ -8,7 +8,6 @@ All notable changes to SquishDB are listed here. The format follows Keep a Chang
 
 - `squishdb import` and `squishdb export` CLI commands for CSV, TSV, Parquet, and Arrow IPC files.
 - `import_csv`, `export_csv`, and `export_csv_file` in the library. CSV support uses `std` only. Import checks the whole file before it writes a row, and infers INTEGER, REAL, or TEXT for new tables.
-- `arrow_io::export_arrow_file` and `arrow_io::export_parquet_file` write a table to a path.
 - Optional `arrow` and `parquet` Cargo features with `squishdb::arrow_io::{import_arrow, export_arrow, import_parquet, export_parquet}`. Parquet reads Snappy, LZ4, gzip, and Brotli pages in pure Rust. The `parquet-zstd` feature adds Zstd pages and needs a C compiler.
 - `TIME_BUCKET(width, ts [, unit])` rounds an `INTEGER` Unix timestamp down to the start of its bucket. `width` is an integer or a duration string such as `'5m'` or `'1 hour'`, and `unit` is `'s'`, `'ms'`, `'us'`, or `'ns'`.
 - `NOW([unit])` returns the current Unix time for retention deletes such as `DELETE FROM t WHERE ts < NOW('ms') - 30 * 86400000`.
@@ -18,13 +17,47 @@ All notable changes to SquishDB are listed here. The format follows Keep a Chang
 - WebAssembly build for `wasm32-wasip1` and a browser demo in `demo/wasm/` that loads a CSV into a `.sqdb` file and compares its size with the CSV, the gzipped CSV, and SQLite.
 - `squishdb_wasm_alloc` and `squishdb_wasm_free` in the C ABI on wasm targets.
 - CI job that builds the wasm module, checks `wasm32-unknown-unknown`, and runs the Node smoke test.
+- Storage fault tests that fail or interrupt each WAL, checkpoint, `VACUUM`, and MVCC log step, an optional Linux run on a disposable filesystem in `scripts/storage_faults_linux.sh`, and `docs/DURABILITY.md` with the commit contract and test matrix.
+- `Error::is_commit_outcome_unknown` for a commit that failed and could not be removed from the WAL.
+- `docs/FILE_FORMAT.md` with the byte layout and the proposed 1.0 compatibility policy, and `docs/RELEASE_CHECKLIST.md`.
+- Upgrade tests on files written by each earlier release, and a CI job that runs the published releases against new files.
+- `squishdb check <file.sqdb> [--full] [--json]` and `check_database` in the library verify a database or backup without writing to the main file or WAL. The default mode checks superblocks, catalog, WAL, and page headers. `--full` reads every column chunk, rowid chunk, and index block, and compares index entries with live rows. Exit codes are 0 for a pass, 1 if the check could not run, 2 for corruption, and 3 for an incomplete check.
+- `arrow_io::export_arrow_file` and `arrow_io::export_parquet_file` write a table to a path.
 
 ### Changed
 
 - File locks on targets without `flock` or `LockFileEx` use a path-keyed table inside the process, so the library compiles for wasm.
+- `benchmarks/update_charts.py` and `benchmarks/generate_social_assets.py` refuse a `v2_results.json` that `bench_v2.py` did not verify, and the speed chart prints "slower" when SquishDB loses.
+- `benchmarks/bench_v2.py` measures Parquet and SquishDB in both original and clustered row order, checks the rows and their order in all four files, and reports load time with and without clustering. It used to compare clustered SquishDB files with Parquet files in original order.
+- `benchmarks/update_charts.py` writes the row order tables in `README.md` and refuses a `v2_results.json` without all four measurements for each dataset.
+- `SharedDatabase` writes the MVCC log record before the WAL frame.
+- A failed automatic checkpoint no longer fails the commit that triggered it.
+- Upgrading a `SQSHDB04` file replaces its old superblock, so `v0.4` reports an error instead of opening the state before the upgrade.
+- `WalFile::read_frames` and `read_frames_from` take the superblock instead of its generation.
+- MVCC snapshots, transactions, and savepoints share the catalog and the buffered rows with the committed state instead of copying them. A write copies the 64-row chunks and the table metadata that it changes. `TableEntry.pages`, `Catalog.tables`, and `Catalog.indexes` in `squishdb::storage` now hold `Shared<T>` values, which dereference to the old types.
+- `VACUUM`, and the clustered `squishdb import` that calls it, sorts rows and index entries in at most 64 MiB each and spills the rest to `.vacuum-sort-<n>` files next to the database. It used to hold every decoded row of a table in memory. `benchmarks/vacuum_memory.py` measures peak RSS and temporary bytes.
 
 ### Fixed
 
+- `benchmarks/bench_v2.py` compares every UUID lookup and `GROUP BY` value with SQLite in an untimed pass. It used to compare row counts only and print `exact match!`.
+- `Database::backup_to` and `BACKUP TO` return an error inside an active transaction, and on a read-only handle whose committed rows are only in the WAL. Both cases used to succeed with a backup that lacked those rows.
+- `BACKUP TO` on a `SharedDatabase` session includes deletes and schema changes that another handle committed to the WAL.
+- A read-only backup returns `Error::Busy` if another process checkpointed after the handle opened.
+- Backups return copy, flush, file sync, and directory sync errors. The destination changes only after the temporary file is synced, and an error after the rename says that the new backup is visible.
+- Each backup creates its own temporary file, so simultaneous backups to one destination no longer overwrite or delete each other's copy.
+- Fixed commits that recovery skipped after a checkpoint failed at the superblock fsync or the WAL truncate.
+- Fixed statements outside a transaction that failed at the WAL append but stayed in memory and reached disk at the next checkpoint.
+- Fixed commits that landed behind the bytes of a failed WAL append.
+- Fixed MVCC commits that failed at the MVCC log but persisted, applied their rows twice in memory, and hid from conflict detection.
+- Fixed missed MVCC conflicts after another process ran `VACUUM` and its new log grew past the old one.
+- Fixed lost MVCC commits after a process died between a checkpoint and its WAL truncate, or inside a WAL append.
+- Fixed a `Database` handle that kept the old catalog after `VACUUM` replaced the file and the reopen failed.
+- Fixed a leftover `.vacuum` file after a failed `VACUUM`.
+- Fixed a new database that could not open after an interrupted creation.
+- Fixed a failed `bulk_insert` on a clustered table that dropped earlier unflushed rows and kept rejected ones.
+- Fixed lost commits when opening a `SQSHDB04` file with a WAL. The reader rejected `v0.4` frames, and a writable open then deleted them.
+- Fixed the first checkpoint of a `SQSHDB04` file, which overwrote the old catalog before the new one was active. A crash at that point made the file unreadable.
+- An unknown tag in the newest superblock or catalog is now an error. Before, the open could use the previous generation and hide the last checkpoint.
 - `squishdb export` and `export_csv_file` replace the destination only after the whole export succeeds. A failed export used to truncate the previous file.
 - File exports reject the source database, its sidecar files, and symlinks or hard links to them.
 
