@@ -28,6 +28,7 @@ fn print_usage() {
     eprintln!("  squishdb stats <file.sqdb>                            Show storage, index & cache stats");
     eprintln!("  squishdb check <file.sqdb> [--full] [--json]          Verify a database or backup without changing it");
     eprintln!("  squishdb analyze <file.sqdb> [--table T] [--sample N] [--json]");
+    eprintln!("                   [--advise [--seed N] [--where EXPR]] Suggest a CLUSTER BY key");
     eprintln!("                                                        Report storage bytes per column without changing the file");
     eprintln!("  squishdb migrate <src.sqlite> <dst.sqdb> [--profile P] [--cluster tbl:c1,c2] [--threads N]");
     eprintln!("                   [--verify]                           Migrate SQLite 3 file directly to .sqdb");
@@ -309,6 +310,7 @@ fn run_check(path: &Path, args: &[String]) -> Result<()> {
 /// Exits with 2 if a page, chunk, or extent is damaged. An `Err` becomes exit code 1.
 fn run_analyze(path: &Path, args: &[String]) -> Result<()> {
     let (mut table, mut sample, mut json) = (None, None, false);
+    let (mut advise, mut advice) = (false, squishdb::advise::AdviseOptions::default());
     let mut args = args.iter();
     while let Some(flag) = args.next() {
         let mut value = || {
@@ -326,11 +328,30 @@ fn run_analyze(path: &Path, args: &[String]) -> Result<()> {
                     ))
                 })?);
             }
+            "--advise" => advise = true,
+            "--seed" => {
+                let v = value()?;
+                advice.seed = v
+                    .parse()
+                    .map_err(|_| Error::InvalidData(format!("Invalid --seed value: '{}'", v)))?;
+            }
+            "--where" => advice.predicates.push(value()?.clone()),
             "--json" => json = true,
             _ => return Err(Error::InvalidData(format!("Unknown analyze option: '{}'", flag))),
         }
     }
-    let report = squishdb::analyze_database(path, table, sample)?;
+    if !advise && (advice.seed != 0 || !advice.predicates.is_empty()) {
+        return Err(Error::InvalidData("--seed and --where need --advise".into()));
+    }
+    if table.is_none() && !advice.predicates.is_empty() {
+        return Err(Error::InvalidData("--where needs --table".into()));
+    }
+    let report = if advise {
+        advice.sample_pages = sample.map_or(0, NonZeroUsize::get);
+        squishdb::analyze_database_with_advice(path, table, sample, &advice)?
+    } else {
+        squishdb::analyze_database(path, table, sample)?
+    };
     if json {
         println!("{}", report.to_json());
     } else {

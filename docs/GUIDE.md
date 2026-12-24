@@ -43,6 +43,7 @@ squishdb <file.sqdb> -c "<SQL>"                       Execute SQL statement(s)
 squishdb stats <file.sqdb>                            Show storage, index & cache stats
 squishdb check <file.sqdb> [--full] [--json]          Verify a database or backup without changing it
 squishdb analyze <file.sqdb> [--table T] [--sample N] [--json]
+                 [--advise [--seed N] [--where EXPR]] Suggest a CLUSTER BY key
                                                       Report storage bytes per column without changing the file
 squishdb migrate <src.sqlite> <dst.sqdb> [--profile P] [--cluster tbl:c1,c2] [--threads N]
                  [--verify]                           Migrate SQLite 3 database directly to .sqdb
@@ -193,6 +194,79 @@ The default mode reads one header per page, so its runtime grows with the page c
 | `analyze --sample 1000` (all 62 pages) | 110 ms | 6.5 MB |
 
 A large WAL needs more of both, because the report replays it in memory as every open does.
+
+### Choosing a CLUSTER BY key
+
+Unreleased. [Build from source](#build-from-source) first.
+
+`squishdb analyze --advise` estimates how much smaller each table gets if `VACUUM` sorts it by another key. This script writes 200,000 readings from 50 interleaved devices:
+
+```python
+import random
+
+rng = random.Random(1)
+temp = [rng.uniform(10, 30) for _ in range(50)]
+hum = [rng.uniform(30, 70) for _ in range(50)]
+with open("readings.csv", "w", newline="\n") as f:
+    f.write("ts,device,temp,humidity,battery_mv\n")
+    for i in range(200000):
+        d = rng.randrange(50)
+        temp[d] += rng.uniform(-0.05, 0.05)
+        hum[d] += rng.uniform(-0.05, 0.05)
+        f.write(f"{1700000000 + i},dev-{d:02},{temp[d]:.2f},{hum[d]:.2f},{3600 + d * 7}\n")
+```
+
+```bash
+./target/release/squishdb import plant.sqdb readings.csv --table readings
+./target/release/squishdb analyze plant.sqdb --table readings --advise --where "device = 'dev-07'" --where "ts >= 1700150000"
+```
+
+The advice follows the storage report:
+
+```text
+CLUSTER BY advice for readings: change the key
+(device) saves bytes: 35.0% estimated, 32.9% to 37.3%.
+To apply it: ALTER TABLE "readings" CLUSTER BY ("device"); VACUUM;
+Sample: 196608 of 200000 live rows, 49152 to pick from 13 keys and 147456 to measure. Seed 0. 1243 ms.
+  order                 total         pages      rowids     catalog     indexes  saving (range)
+  current order        904545        903844         302         701           0  baseline
+  rowid order          904545        903844         302         701           0  0.0% (-1.0% to 1.0%)
+  (device)             587519        586780      201762         739           0  35.0% (32.9% to 37.3%), picked
+  (device, ts)         587518        586780      201762         738           0  35.0% (32.9% to 37.3%)
+  (battery_mv)         587521        586780      201762         741           0  35.0% (32.9% to 37.3%)
+  (ts)                 904543        903844         302         699           0  0.0% (-1.0% to 1.0%)
+Rows read for device = 'dev-07':
+  current order   100.0%
+  rowid order     100.0%
+  (device)         11.1%
+  (device, ts)     11.1%
+  (battery_mv)     11.1%
+  (ts)            100.0%
+Rows read for ts >= 1700150000:
+  current order    22.2%
+  rowid order      22.2%
+  (device)        100.0%
+  (device, ts)    100.0%
+  (battery_mv)    100.0%
+  (ts)             22.2%
+VACUUM writes a second file of about 589214 bytes before it replaces the first.
+VACUUM applies the key with 16384 rows per page and the balanced profile.
+Rows outside the sample compress like the sampled ones.
+Savings leave out what VACUUM alone reclaims from deleted rows and small pages.
+Reads count zone map and Bloom filter pruning in the sample, not index use or time.
+```
+
+After the `ALTER TABLE` and `VACUUM` lines from the plan, the file went from 905,082 to 587,286 bytes, 35.1% less. The `ts` filter shows the price. In time order it reads 22.2% of the rows, and by device it reads all of them.
+
+- **Sample.** The command reads at most 24 pages' worth of rows per table, from early, middle and recent parts, and includes buffered rows. It picks the key on one quarter of them and measures it on the rest. `--sample PAGES` changes the limit, `--seed N` moves the sampled rows, and the same seed on the same data gives the same plan. `keys_tried` and `columns_skipped` in the JSON plan say what the search covered.
+- **Bytes.** `total` is the pages with rowids, plus the table's catalog entries and index blocks, scaled from the sample to all rows. Compare orders by the saving, because the scaled byte counts can be off by more.
+- **Range.** The range covers the spread between three separate parts of the sample and the change in saving as the sample grows. It is a guide and not a guarantee. The command recommends a key only if the low end is at least 2%.
+- **No recommendation.** The command also stops if the table has fewer than 65,536 live rows. If the range is wide, a larger `--sample` can settle it, mostly on tables with thousands of interleaved keys.
+- **Rows read.** Each `--where` shows the share of rows in pages that zone maps and Bloom filters cannot skip. It needs `--table`. It does not count indexes, and the command does not use it to pick a key. Without `--where` the plan says nothing about query speed.
+
+`--json` adds the same plan as `cluster_plan` to each table, or `null` without `--advise`. If the command cannot read a sampled page, the table gets no plan, `problems` names the page, and the exit code is 2. `source` has the generation, WAL size and live rows that the plan was made from, so run the command again if one of them has changed. `recommended_key` is `null` unless `decision` is `recommend`. The other decisions are `not_enough_rows`, `no_candidate`, `current_key_is_best`, `saving_too_small` and `saving_uncertain`. `baseline` and `selected` are positions in `layouts`. `vacuum_temp_bytes` is the estimated size of the second file that `VACUUM` writes with the selected key.
+
+Planning writes no temporary files and does not change the database. On a table with 1,000,000 rows it took a median of 2.7 seconds and at most 144 MiB of memory on a busy desktop, or 6.9 seconds and 324 MiB with `--sample 64`. The [comparison with real rewrites](experiments/42-cluster-advice.md) lists the errors, including the poor predictions.
 
 ### Query latency
 
@@ -400,6 +474,11 @@ println!("{}", stats.format_report());
 let sample = std::num::NonZeroUsize::new(4); // decode up to 4 pages per table, or None
 let report = squishdb::analyze_database("metrics.sqdb", Some("metrics"), sample)?;
 println!("{}", report); // or report.to_json()
+
+let plan = db.advise_cluster("metrics", &squishdb::advise::AdviseOptions::default())?;
+if let Some(key) = &plan.recommended_key {
+    println!("{}: {}", key.join(", "), plan.reason);
+}
 
 db.backup_to("metrics-backup.sqdb")?;
 
