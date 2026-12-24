@@ -9,7 +9,7 @@ homepage = "https://f1nnd3v.github.io/squishdb/"
 readme = "README.md"
 keywords = ["database", "embedded", "sql", "compression", "columnar"]
 categories = ["database-implementations", "compression"]
-exclude = ["site/", "docs/assets/", "docs/launch/", "fuzz/"]
+exclude = ["site/", "docs/assets/", "docs/benchmarks/", "docs/launch/", "fuzz/"]
 
 [lib]
 name = "squishdb"
