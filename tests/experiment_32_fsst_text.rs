@@ -844,6 +844,7 @@ fn random_string(r: &mut Rng) -> String {
 fn source_lines() -> Vec<String> {
     let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/src");
     let mut files: Vec<_> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).collect();
+    files.retain(|f| f.extension().is_some_and(|e| e == "rs"));
     files.sort();
     let mut seen = HashSet::new();
     let mut lines = Vec::new();
