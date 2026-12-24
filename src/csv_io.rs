@@ -13,6 +13,7 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Seek, SeekFrom, Write};
 use std::path::Path;
 
+use crate::export_file::export_to_file;
 use crate::types::{ColumnDef, ColumnType, Error, Result, Value};
 use crate::Database;
 
@@ -356,9 +357,8 @@ fn validate_delimiter(d: u8) -> Result<()> {
 /// field per table column. If `table` does not exist, import creates it with column names from
 /// the header (`c1`, `c2`, ... without one) and infers INTEGER, REAL or TEXT per column.
 ///
-/// shortcut: a constraint failure (UNIQUE, CHECK, FK) in an existing table keeps the batches
-/// loaded before it, upgrade to a transaction once `bulk_insert` supports one without the
-/// `insert_batch` slow path.
+/// An error leaves the database as it was before the call. Inside an active transaction, a
+/// successful import commits or rolls back with that transaction.
 pub fn import_csv<P: AsRef<Path>>(
     db: &mut Database,
     path: P,
@@ -473,19 +473,21 @@ pub fn import_csv<P: AsRef<Path>>(
                 .collect();
             mapping = (0..cols.len()).collect();
             let defaults = vec![Value::Null; cols.len()];
-            db.create_table_full(
-                table,
-                cols.clone(),
-                opts.cluster_by.clone(),
-                Vec::new(),
-                Vec::new(),
-            )?;
             (cols, defaults)
         }
     };
 
     // Pass 2: convert and load.
-    let load = (|| -> Result<u64> {
+    let rows = db.import_atomically(|db| {
+        if created_table {
+            db.create_table_full(
+                table,
+                target_cols.clone(),
+                opts.cluster_by.clone(),
+                Vec::new(),
+                Vec::new(),
+            )?;
+        }
         file.seek(SeekFrom::Start(0))?;
         let mut reader = CsvReader::new(BufReader::new(&mut file), opts.delimiter);
         if opts.has_header && reader.next_record()?.is_none() {
@@ -526,20 +528,7 @@ pub fn import_csv<P: AsRef<Path>>(
             )));
         }
         Ok(loaded)
-    })();
-
-    let rows = match load {
-        Ok(n) => n,
-        Err(e) => {
-            if created_table {
-                let _ = db.drop_table(table);
-            }
-            return Err(e);
-        }
-    };
-    if !db.in_transaction() {
-        db.checkpoint()?;
-    }
+    })?;
 
     Ok(ImportReport {
         rows,
@@ -626,6 +615,9 @@ fn write_text<W: Write>(out: &mut W, s: &str, delimiter: u8) -> Result<()> {
 ///
 /// shortcut: loads the whole table through `scan_all`, upgrade to a page-by-page scan when
 /// exports must stay below the table size in memory.
+///
+/// An error can leave partial output in `out`. The caller owns `out` and must discard it.
+/// [`export_csv_file`] does this for file paths.
 pub fn export_csv<W: Write>(
     db: &mut Database,
     table: &str,
@@ -663,7 +655,11 @@ pub fn export_csv<W: Write>(
     Ok(rows.len() as u64)
 }
 
-/// Convenience wrapper around [`export_csv`] that creates or truncates `path`.
+/// Writes `table` as CSV to `path`. The export goes to a temporary file in the same directory
+/// and replaces `path` when it is complete, so an error keeps the previous file.
+///
+/// Fails if `path` is the open database, one of its sidecars, or a link to them. A pipe or
+/// device gets the bytes directly.
 pub fn export_csv_file<P: AsRef<Path>>(
     db: &mut Database,
     table: &str,
@@ -674,8 +670,7 @@ pub fn export_csv_file<P: AsRef<Path>>(
     if db.table_schema(table).is_none() {
         return Err(Error::Schema(format!("No such table: '{}'", table)));
     }
-    let file = File::create(path)?;
-    export_csv(db, table, file, opts)
+    export_to_file(db, path.as_ref(), |db, file| export_csv(db, table, file, opts))
 }
 
 #[cfg(test)]

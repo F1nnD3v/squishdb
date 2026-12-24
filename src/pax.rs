@@ -237,6 +237,17 @@ fn read_chunk_meta(buf: &[u8], pos: &mut usize, rel_acc: &mut u32) -> Result<Col
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Rowid chunks and column chunks decoded on this thread.
+    pub(crate) static CHUNKS_DECODED: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+#[cfg(test)]
+fn count_decoded(rowids: usize, columns: usize) {
+    CHUNKS_DECODED.with(|c| c.set((c.get().0 + rowids, c.get().1 + columns)));
+}
+
 pub struct EncodedPaxPage {
     pub stored_bytes: Vec<u8>,
     pub raw_pax_len: u32,
@@ -537,6 +548,8 @@ pub fn encode_pax_page(
 
 /// Decodes a single compressed `rowids` chunk after CRC32 verification.
 pub fn decode_rowids_chunk(chunk_bytes: &[u8], meta: &ColumnChunkMeta, row_count: usize) -> Result<Vec<i64>> {
+    #[cfg(test)]
+    count_decoded(1, 0);
     let actual_crc = crc32fast::hash(chunk_bytes);
     if actual_crc != meta.crc32 {
         return Err(Error::Corruption(format!(
@@ -556,6 +569,8 @@ pub fn decode_column_chunk_vector(
     meta: &ColumnChunkMeta,
     row_count: usize,
 ) -> Result<ColumnVector> {
+    #[cfg(test)]
+    count_decoded(0, 1);
     let actual_crc = crc32fast::hash(chunk_bytes);
     if actual_crc != meta.crc32 {
         return Err(Error::Corruption(format!(
@@ -610,6 +625,8 @@ pub fn decode_pax_page(
     if r_end > data.len() {
         return Err(Error::Corruption("PAX-v4 rowids chunk out of bounds".into()));
     }
+    #[cfg(test)]
+    count_decoded(1, 0);
     // Whole-page CRC32 already verified above; decode rowids directly with zero-copy Cow.
     let raw_rowids = decompress_bytes_cow(&data[r_start..r_end], rc.algo, rc.raw_len as usize)?;
     let mut rpos = 0usize;
@@ -643,6 +660,8 @@ pub fn decode_pax_page(
         if end > data.len() {
             return Err(Error::Corruption("PAX-v4 column chunk out of bounds".into()));
         }
+        #[cfg(test)]
+        count_decoded(0, 1);
         let chunk = &data[start..end];
         let raw = decompress_bytes_cow(chunk, cm.algo, cm.raw_len as usize)?;
         let mut cpos = 0usize;
