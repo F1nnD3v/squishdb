@@ -39,6 +39,7 @@ squishdb = { git = "https://github.com/F1nnD3v/squishdb" }
 squishdb <file.sqdb>                                  Interactive SQL REPL
 squishdb <file.sqdb> -c "<SQL>"                       Execute SQL statement(s)
 squishdb stats <file.sqdb>                            Show storage, index & cache stats
+squishdb check <file.sqdb> [--full] [--json]          Verify a database or backup without changing it
 squishdb analyze <file.sqdb> [--table T] [--sample N] [--json]
                                                       Report storage bytes per column without changing the file
 squishdb migrate <src.sqlite> <dst.sqdb> [--profile P] [--cluster tbl:c1,c2] [--threads N]
@@ -210,6 +211,16 @@ SquishDB picks the format from the file extension (`.csv`, `.tsv`, `.parquet`, `
 
 When importing into a new table from CSV or TSV, SquishDB infers `INTEGER`, `REAL`, or `TEXT` per column and keeps zero-padded strings (`01234`) and leading-plus strings (`+14155550199`) as `TEXT`. Create the table first to enforce your own schema. Empty unquoted fields import as `NULL`, quoted empty strings (`""`) import as empty `TEXT`, and `BLOB` values use the `\x` hex form.
 
+An import is one unit. If it returns an error, the table keeps its previous rows, indexes, and next generated key, and an import that would have created a table leaves none. Run the corrected file again without cleaning up first. A process that dies during an import leaves the complete old or the complete new state.
+
+Outside a transaction, SquishDB writes the imported pages to the main file and publishes them with one checkpoint at the end, so only page metadata and new index entries stay in memory. If you call `import_csv`, `import_arrow`, or `import_parquet` between `db.begin()` and `db.commit()`, a failed import rolls back only its own rows, and the outer transaction decides whether a successful one stays. The rows then stay in memory until the commit. In our test, 1,000,000 four-column CSV rows peaked at 650 MB inside a transaction and 21 MB outside one.
+
+With `--cluster`, `squishdb import` runs `VACUUM` after the import commits. If only that step fails, the command prints a warning and exits with 0. Do not import the file again.
+
+Export writes to a temporary `.squishdb-export-N.tmp` file in the destination directory, syncs it, and renames it over the destination. A failed export keeps the previous file. The destination directory must allow new files, and a killed process can leave the temporary file behind. Export rejects the source database, its sidecar files such as `-wal` and `.lock`, and links to them. Pipes and devices such as `/dev/stdout` get the bytes directly, so a failed export can leave partial output there.
+
+In Rust, `export_csv_file`, `arrow_io::export_arrow_file`, and `arrow_io::export_parquet_file` follow these rules. `export_csv`, `export_arrow`, and `export_parquet` accept any writer, and the caller must discard partial output after an error.
+
 CSV and TSV work in the default build with no extra crates. Parquet and Arrow IPC require optional Cargo features:
 
 ```bash
@@ -328,6 +339,9 @@ let report = squishdb::analyze_database("metrics.sqdb", Some("metrics"), sample)
 println!("{}", report); // or report.to_json()
 
 db.backup_to("metrics-backup.sqdb")?;
+
+let report = squishdb::check_database("metrics-backup.sqdb", true)?; // true = full mode
+assert_eq!(report.outcome(), squishdb::CheckOutcome::Verified);
 ```
 
 ## SQL reference
@@ -447,6 +461,20 @@ Units are `'s'`, `'ms'`, `'us'`, and `'ns'`. Duration strings take a whole numbe
 
 Grouping by `TIME_BUCKET` uses the hash aggregate path, not the vectorized `GROUP BY`. Empty buckets do not appear in the output.
 
+#### Retention deletes
+
+`DELETE FROM t WHERE ts < <constant>` compares the cutoff with the minimum and maximum of `ts` on each page. `<=`, `>`, and `>=` work the same way, and the constant can be an expression such as `NOW('ms') - 30 * 86400000`, which SquishDB evaluates once per statement.
+
+| Page | What the delete reads |
+|---|---|
+| No row matches | Nothing |
+| Every row matches and `ts` has no `NULL` | Rowids |
+| Some rows match, or the page has no exact bounds | `ts` and rowids |
+
+Rows with a `NULL` timestamp stay. Other predicates, including two conditions joined with `AND`, read every column of each page that may match. So does a delete from a table that a foreign key references. Load rows in time order, or use `CLUSTER BY (ts)`, so that most pages are entirely expired or entirely kept.
+
+A delete does not shrink the file. It appends the deleted rowids to the WAL. The next checkpoint drops fully deleted pages from the catalog, and `VACUUM` rewrites the file without them and returns the space.
+
 ### Transactions and maintenance
 
 ```sql
@@ -481,6 +509,21 @@ SquishDB picks the smallest lossless codec per column per 16,384-row page, so de
    - `CompressionProfile::None`: columnar encodings only (Delta, FOR, RLE, Dictionary) with no general-purpose compressor.
 4. **Run `CHECKPOINT;` after bulk writes.** Uncheckpointed rows sit uncompressed in `.sqdb-wal` until `auto_checkpoint_rows` (default 32,768) or an explicit `CHECKPOINT;`.
 
+## VACUUM memory and disk space
+
+`VACUUM` reads each table a few pages at a time and writes the new file as it goes. The row sort holds up to 64 MiB of decoded rows, and all index sorts together hold another 64 MiB. Beyond that, `VACUUM` writes sorted runs to disk and merges them. A table without `CLUSTER BY` skips the row sort if its pages do not overlap in rowid. Updates of older rows and `INTEGER PRIMARY KEY` values inserted out of order cause such overlaps.
+
+Two things can push memory above these limits. `VACUUM` decodes and compresses whole pages, so a page of large text or BLOB values must fit in memory. The page and index directory in the catalog also stays in memory, as it does for any open database.
+
+`VACUUM` needs free disk space next to the database for these files:
+
+| File | Size |
+|---|---|
+| `mydb.sqdb.vacuum` | The compacted database, which replaces `mydb.sqdb` at the end |
+| `mydb.sqdb.vacuum-sort-<n>` | Uncompressed rows of one table at a time if the row sort spills, plus the uncompressed index entries. A sort that needs an extra merge pass takes twice its size |
+
+`VACUUM` deletes both kinds of file if it fails, for example on a full disk, and the old database stays in place. A killed process can leave them behind. The next `VACUUM` removes them, or you can delete them while no process has the database open.
+
 ## Files, locking, and durability
 
 | File | Purpose |
@@ -494,6 +537,12 @@ SquishDB picks the smallest lossless codec per column per 16,384-row page, so de
 Multiple processes can open a database concurrently with `Database::open_readonly`, or open concurrent read-write MVCC sessions across processes with `SharedDatabase::open`. A legacy single-writer `Database::open` takes an exclusive OS lock, and any second writer gets `Error::Busy` right away instead of racing on the file.
 
 Set `DbOptions { sync_wal: true, .. }` to fsync the WAL on every commit. Every superblock, PAX-v4 page, column chunk, and WAL frame carries a CRC32 checksum. After a crash, SquishDB replays every valid WAL frame and drops any torn tail frame.
+
+A commit that returns an error did not persist, unless `Error::is_commit_outcome_unknown` returns true. [DURABILITY.md](DURABILITY.md) defines each result and lists the failures the tests cover.
+
+[FILE_FORMAT.md](FILE_FORMAT.md) describes the byte layout, which releases read which files, and how upgrades work.
+
+Opening a `SQSHDB04` file for writing upgrades it at the first checkpoint or on close, and older releases cannot read it afterwards. Back it up with the old release first. A read-only open leaves it unchanged.
 
 ## Backups and recovery
 
@@ -509,9 +558,58 @@ Or from Rust:
 db.backup_to("/path/to/backup-2026-11-21.sqdb")?;
 ```
 
-SquishDB checkpoints the WAL, writes a temporary file next to the destination, calls `sync_all`, and replaces the target atomically (`MoveFileExW` on Windows, `rename` on Unix). If copying fails halfway through, any existing backup at the destination stays untouched.
+A successful backup holds every committed row the caller can see, and the file opens without a WAL or any other sidecar. SquishDB checkpoints the WAL and copies the database to a temporary file with a unique name next to the destination. It syncs that file, then replaces the destination atomically (`MoveFileExW` on Windows, `rename` on Unix).
+
+Some states return an error instead of an older snapshot:
+
+| State | Result | How to retry |
+|---|---|---|
+| `Database` with an active transaction | Error | `COMMIT` or `ROLLBACK`, then back up |
+| `SharedDatabase` session, with or without a transaction | Copies the latest committed state, without the session's own uncommitted rows | Not needed |
+| Read-only `SharedDatabase` session | Error | Use a read-write session |
+| `Database::open_readonly`, and the WAL held committed rows at open | Error | Run `CHECKPOINT` on a writable handle, reopen the read-only handle |
+| `Database::open_readonly`, and another process checkpointed since | `Error::Busy` | Reopen the read-only handle |
+
+If the copy, the flush, the file sync, or the replacement fails, the call returns that error, removes its temporary file, and leaves the previous backup untouched. On Unix, SquishDB also syncs the directory after the rename. If only that sync fails, the error says that the new backup is already visible, because a power loss may still undo the rename. Run the backup again. On Windows, `MOVEFILE_WRITE_THROUGH` covers this step.
+
+A process killed during a backup can leave a `<destination>.<pid>-<n>.backup_tmp` file. Delete it once no backup is running.
 
 For offline copies, run `CHECKPOINT;`, close the writer, and copy the single `.sqdb` file with `cp`, `rsync`, or `aws s3 cp`.
+
+### Checking a file
+
+```bash
+squishdb check archive.sqdb                # structural checks
+squishdb check archive.sqdb --full --json  # read everything, print one JSON object
+```
+
+`check` never repairs a file and never writes to the main file or the WAL. It creates the same lock sidecars as a read-only open. On read-only media it runs without them.
+
+The default mode reads both superblocks, the catalog, the WAL, and every page header. It checks checksums, bounds, overlaps, row counts, deleted slots, and the table and columns behind each index. It lists the column chunks, rowid chunks, and index blocks that it did not read under `skipped`.
+
+`--full` also reads those, one page or index block at a time. It checks each column against its zone map and Bloom filter, and compares every index with the live rows of its table.
+
+| Exit code | JSON `result` | Meaning |
+|---|---|---|
+| 0 | `verified` | Full mode read and verified every reachable object |
+| 0 | `structure_ok` | The default checks passed. Damage in column data or index blocks can still exist |
+| 1 | none, the error goes to stderr | The check did not run: wrong arguments, missing file, unsupported format, or a writer holds the lock |
+| 2 | `corrupt` | `problems` names each damaged table, page, column, index block, or WAL byte offset. Row values are never printed |
+| 3 | `incomplete` | No damage was found, but the database changed while the check ran without its lock files. Run it again |
+
+Crash leftovers appear under `notes` and do not fail the check:
+
+- An unfinished last WAL frame, or WAL frames that a checkpoint already wrote to the main file.
+- A damaged superblock slot when the other slot holds the newest commit, or when the WAL can replay the interrupted checkpoint.
+- Bytes after the end of the committed data.
+
+These cases are corruption, because opening the file would drop committed data:
+
+- The newest catalog is damaged, even if the older superblock still opens.
+- A superblock slot is damaged, data follows the surviving generation, and no WAL can replay it.
+- A WAL frame is complete but fails its CRC32, or a damaged frame comes before a valid one. With `sync_wal = false`, a power loss can also leave a last frame like this.
+
+`check` reads WAL frames and their operations but does not apply them. Index comparisons cover the last checkpoint. A `SharedDatabase` can keep committing during a check. The result then covers the generation that the check started with, and `changed_during_check` is true. `VACUUM` and `Database::open` return `Error::Busy` until the check ends.
 
 ## Tests and benchmarks
 
@@ -523,15 +621,24 @@ cargo test --release --test integration
 cargo test --release --test fuzz_and_crash
 cargo test --release --test adversarial_bugs
 cargo test --release --test audit_regressions
+
+# Injected storage failures at each persistence boundary
+cargo test --release --lib fault_tests
 ```
 
-Benchmark scripts require Python 3, plus `pyarrow` if you want the Apache Parquet comparison:
+Benchmark scripts require Python 3, plus `pyarrow` 25 or newer if you want the Apache Parquet comparison:
 
 ```bash
+# Peak RSS, temporary bytes, and time of VACUUM
+python3 benchmarks/vacuum_memory.py
+
 python3 benchmarks/compare_sqlite.py balanced
 python3 benchmarks/compare_industry.py
 python3 benchmarks/bench_v2.py
+python3 benchmarks/test_bench_verification.py
 ```
+
+`bench_v2.py` compares every query value with SQLite after the timed runs. It exits nonzero on a mismatch and names the query, key, column, and both values. It also writes Parquet and SquishDB files in original and clustered row order, and exits nonzero if a file holds different rows or a different order.
 
 ## Troubleshooting
 

@@ -28,6 +28,31 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+/// Source error inside `Error::Io` when a failed commit may still be on disk.
+#[derive(Debug)]
+struct CommitOutcomeUnknown(std::io::Error);
+
+impl fmt::Display for CommitOutcomeUnknown {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "commit outcome unknown, read the data back before retrying: {}", self.0)
+    }
+}
+
+impl std::error::Error for CommitOutcomeUnknown {}
+
+impl Error {
+    pub(crate) fn commit_outcome_unknown(e: std::io::Error) -> Self {
+        Error::Io(std::io::Error::new(e.kind(), CommitOutcomeUnknown(e)))
+    }
+
+    /// Returns true if a write or sync failed and SquishDB could not remove the
+    /// commit from the WAL. The transaction is on disk in full or not at all.
+    /// For any other error, a commit did not persist.
+    pub fn is_commit_outcome_unknown(&self) -> bool {
+        matches!(self, Error::Io(e) if e.get_ref().is_some_and(|s| s.is::<CommitOutcomeUnknown>()))
+    }
+}
+
 impl From<std::io::Error> for Error {
     fn from(e: std::io::Error) -> Self {
         Error::Io(e)

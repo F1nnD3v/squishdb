@@ -220,7 +220,7 @@ pub fn analyze_database<P: AsRef<Path>>(
             .indexes
             .iter()
             .filter(|ix| ix.table_name.eq_ignore_ascii_case(&t.schema.name))
-            .map(index_cost)
+            .map(|ix| index_cost(ix))
             .collect();
         r.tables.push(cost);
     }

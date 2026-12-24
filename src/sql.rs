@@ -3676,20 +3676,58 @@ fn eval_expr_ctx(
                 if lv.is_null() || rv.is_null() {
                     return Ok(Value::Null);
                 }
-                let ord = lv.sql_cmp(&rv);
-                let b = match op {
-                    BinOp::Eq => ord == Ordering::Equal,
-                    BinOp::Ne => ord != Ordering::Equal,
-                    BinOp::Lt => ord == Ordering::Less,
-                    BinOp::Le => ord != Ordering::Greater,
-                    BinOp::Gt => ord == Ordering::Greater,
-                    BinOp::Ge => ord != Ordering::Less,
-                    _ => unreachable!(),
-                };
+                let b = cmp_matches(*op, &lv, &rv);
                 Ok(Value::Integer(if b { 1 } else { 0 }))
             }
         },
     }
+}
+
+/// Applies a comparison operator to two non-NULL values.
+pub(crate) fn cmp_matches(op: BinOp, l: &Value, r: &Value) -> bool {
+    let ord = l.sql_cmp(r);
+    match op {
+        BinOp::Eq => ord == Ordering::Equal,
+        BinOp::Ne => ord != Ordering::Equal,
+        BinOp::Lt => ord == Ordering::Less,
+        BinOp::Le => ord != Ordering::Greater,
+        BinOp::Gt => ord == Ordering::Greater,
+        BinOp::Ge => ord != Ordering::Less,
+        _ => unreachable!(),
+    }
+}
+
+/// Splits `column < constant` (also `<=`, `>`, `>=`, and the constant on the left) into the column
+/// index, the operator as seen from the column, and the constant evaluated once.
+/// Returns `None` for any other predicate, a NULL constant, or one that fails to evaluate.
+pub(crate) fn column_cutoff(
+    expr: &Expr,
+    schema: &TableSchema,
+    now: Option<std::time::SystemTime>,
+) -> Option<(usize, BinOp, Value)> {
+    let Expr::Binary { left, op, right } = expr else {
+        return None;
+    };
+    let flipped = match op {
+        BinOp::Lt => BinOp::Gt,
+        BinOp::Le => BinOp::Ge,
+        BinOp::Gt => BinOp::Lt,
+        BinOp::Ge => BinOp::Le,
+        _ => return None,
+    };
+    let (table, name, op, constant) = match (left.as_ref(), right.as_ref()) {
+        (Expr::Column { table, name }, c) => (table, name, *op, c),
+        (c, Expr::Column { table, name }) => (table, name, flipped, c),
+        _ => return None,
+    };
+    if !alias_matches(table, &schema.name) {
+        return None;
+    }
+    let col = schema.col_index(name)?;
+    // Without a row, any column reference in the constant is an error.
+    let es = EvalSchema::from_single(&schema.name, schema).with_now(now);
+    let cutoff = eval_expr_ctx(constant, &es, None, None, None).ok()?;
+    (!cutoff.is_null()).then_some((col, op, cutoff))
 }
 
 fn eval_aggregate(agg: &AggFunc, schema: &EvalSchema, rows: &[Vec<Value>]) -> Result<Value> {

@@ -217,6 +217,7 @@ int squishdb_in_transaction(const SquishDb* db);
 
 int squishdb_checkpoint(SquishDb* db);
 int squishdb_vacuum(SquishDb* db);
+/** Fails while a transaction is active, and on read-only handles that see rows only in the WAL. */
 int squishdb_backup_to(SquishDb* db, const char* dest_path);
 
 /** Returns a newly allocated formatted stats report. Free with squishdb_string_free(). */
