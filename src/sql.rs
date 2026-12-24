@@ -4307,12 +4307,13 @@ fn sql_like(text: &str, pattern: &str) -> bool {
     let mut match_idx = 0usize;
 
     while ti < t.len() {
-        if pi < p.len() && (p[pi] == '_' || p[pi] == t[ti]) {
-            ti += 1;
-            pi += 1;
-        } else if pi < p.len() && p[pi] == '%' {
+        // The wildcard comes first, because the text may hold a literal '%' too.
+        if pi < p.len() && p[pi] == '%' {
             star_idx = Some(pi);
             match_idx = ti;
+            pi += 1;
+        } else if pi < p.len() && (p[pi] == '_' || p[pi] == t[ti]) {
+            ti += 1;
             pi += 1;
         } else if let Some(si) = star_idx {
             pi = si + 1;
