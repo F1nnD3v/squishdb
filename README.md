@@ -272,7 +272,7 @@ A database lives in one `.sqdb` file with double-buffered A/B CRC32 superblocks,
 
 ## Benchmarks
 
-Measured against vacuumed SQLite C and Apache Parquet with Zstd level 9 on the same synthetic relational datasets. The query and load timings come from one run on a 4 vCPU Linux cloud VM with an Intel Xeon at 2.10 GHz and 15 GiB of RAM:
+All datasets up to [Real workloads](#real-workloads) are synthetic. [benchmarks/bench_v2.py](benchmarks/bench_v2.py) and [benchmarks/compare_industry.py](benchmarks/compare_industry.py) generate them from fixed seeds and compare SquishDB with vacuumed SQLite C and Apache Parquet at Zstd level 9. The query and load timings come from one run on a 4 vCPU Linux cloud VM with an Intel Xeon at 2.10 GHz and 15 GiB of RAM:
 
 ![Disk size comparison on identical rows](docs/charts/storage-comparison.svg)
 
@@ -357,15 +357,24 @@ python3 benchmarks/verify_real_dataset.py \
 
 Use your own CSV or SQLite dataset with the verifier. It checks the row count and a random bit-exact sample, then reports file sizes and query latencies. For a CSV source, add `--build-sqlite` to create a temporary vacuumed SQLite comparison file.
 
-[benchmarks/real_world.py](benchmarks/real_world.py) loads one CSV or Parquet file into SquishDB, SQLite, and DuckDB and writes Parquet (Zstd level 9) as a size reference. It reports disk size, ingest time, and warm query latency for a full scan, a time range, `GROUP BY`, a time-bucket `GROUP BY`, and a text filter, and it checks every query result against SQLite. Presets cover the nycflights13 flights table, one month of NYC TLC yellow taxi trips, and XAUUSD tick exports:
+### Real workloads
+
+[benchmarks/real_world.py](benchmarks/real_world.py) loads the same rows into SquishDB, SQLite and DuckDB and into a Parquet file (Zstd level 9), which DuckDB queries. Flights, taxi trips, GitHub events and web page views are real data. The TPC-H tables are generated. The ClickBench and TPC-H runs use a part of the data or the queries, so they are not official results of those benchmarks.
+
+<!-- real-table:start -->
+
+<!-- real-table:end -->
+
+SquishDB has no `EXISTS`, no scalar subqueries, and no string or date functions apart from `TIME_BUCKET` and `NOW`, so it cannot run 2 of the 43 ClickBench queries and 11 of the 22 TPC-H queries. `update_charts.py` fills the table above and writes `docs/benchmarks/REAL_WORKLOADS.md`, which lists every query, including the ones SquishDB loses, does not finish or cannot run. No measured run is published yet.
 
 ```bash
 cargo build --release
 python3 -m pip install duckdb pyarrow
-python3 benchmarks/real_world.py --preset flights --file flights.csv
-python3 benchmarks/real_world.py --preset nyc-taxi --file yellow_tripdata_2024-01.parquet
-python3 benchmarks/real_world.py --preset xauusd --file XAUUSD_ticks.csv --ts-col time --ts-unit ms
+python3 benchmarks/real_world.py --preset flights     # or nyc-taxi, gharchive, clickbench, tpch
+python3 benchmarks/real_world.py --preset ticks --file XAUUSD_ticks.csv --ts-col time --ts-unit ms
 ```
+
+Each command downloads its pinned source, checks every result against SQLite and writes one JSON report. [docs/BENCHMARKS.md](docs/BENCHMARKS.md#real-workloads) has the sources, licences and disk space.
 
 ## Backups
 
@@ -398,6 +407,7 @@ python3 benchmarks/bench_v2.py          # --smoke for a short run that is never 
 # Check that bench_v2.py rejects wrong results (needs pyarrow)
 python3 benchmarks/test_bench_verification.py
 python3 benchmarks/test_latency.py
+python3 benchmarks/test_real_world.py    # also needs duckdb
 
 # Regenerate the SVG charts and README numbers from the JSON reports, and copy the reports to docs/benchmarks
 python3 benchmarks/update_charts.py --measure-throughput

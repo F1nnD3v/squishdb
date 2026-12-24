@@ -1,133 +1,139 @@
 #!/usr/bin/env python3
 """
-Real-dataset benchmark: SquishDB vs SQLite vs DuckDB on the same rows.
+Real workloads: SquishDB against SQLite, DuckDB and Parquet (Zstd level 9, queried by DuckDB).
 
-The script loads a CSV or Parquet file, converts every column to INTEGER, REAL or
-TEXT (timestamps become integer epochs), writes the identical rows into each engine,
-and reports:
+One command per preset downloads the pinned source files, loads the same rows into every engine,
+checks the stored rows and every query result, and writes benchmarks/real_<preset>_results.json:
 
-  1. Disk size: source file, Parquet (Zstd level 9), vacuumed SQLite (with and
-     without a timestamp index), DuckDB after CHECKPOINT, and SquishDB.
-  2. Ingest time per engine.
-  3. Warm query latency (median of --runs after one warmup) for a full scan
-     aggregate, a time-range filter (written with >= AND <= and with BETWEEN),
-     low- and high-cardinality GROUP BY, a time-bucket GROUP BY and a text
-     equality filter. Every result is cross-checked against SQLite.
+    python3 benchmarks/real_world.py --preset flights      336,776 flights, 2013
+    python3 benchmarks/real_world.py --preset nyc-taxi     2,964,624 taxi trips, January 2024
+    python3 benchmarks/real_world.py --preset clickbench   1,000,000 web page views, --scale up to 100 files
+    python3 benchmarks/real_world.py --preset tpch         generated TPC-H tables, --scale is the scale factor (0.1)
+    python3 benchmarks/real_world.py --preset gharchive    one hour of GitHub events, --scale is the hours
+    python3 benchmarks/real_world.py --preset ticks --file XAUUSD.csv    your own tick export
 
-Ingest timing starts from rows already in memory. SQLite uses executemany in one
-transaction plus VACUUM, DuckDB uses CREATE TABLE AS from an Arrow table, and
-SquishDB uses `squishdb import-bin` (run `cargo build --release` first). Add
---measure-binding to also time the Python binding's bulk_insert.
+Run `cargo build --release` and `python3 -m pip install duckdb pyarrow` first. A result that differs
+from SQLite stops the run with an error and no report. --fixture runs a preset on small invented data.
+docs/BENCHMARKS.md describes the report, the timing boundaries, the disk space and the licences.
 
-Engines run in-process through Python: sqlite3, duckdb and the SquishDB ctypes
-binding in bindings/python. Install the comparison engines with:
+The tick preset reads MT5 "Export ticks" files with separate <DATE> and <TIME> columns like this:
 
-    python3 -m pip install duckdb pyarrow
-
-Presets (the data files are not downloaded by this script):
-
-  flights   nycflights13 flights.csv (336,776 US domestic flights from NYC, 2013).
-            The CSV ships inside the nycflights13 sdist on PyPI:
-              pip download --no-deps --no-binary :all: nycflights13
-              unzip nycflights13-*/nycflights13/data/flights.csv.zip
-  nyc-taxi  NYC TLC yellow taxi trip records, one month of Parquet, e.g.
-            https://d37ci6vzurychx.cloudfront.net/trip-data/yellow_tripdata_2024-01.parquet
-  xauusd    Tick CSV with a time column plus bid and ask, e.g. an MT5 export.
-            Override column names with --ts-col, --value-col and --delimiter.
-
-Examples:
-
-    python3 benchmarks/real_world.py --preset flights --file flights.csv
-    python3 benchmarks/real_world.py --preset nyc-taxi --file yellow_tripdata_2024-01.parquet
-    python3 benchmarks/real_world.py --preset xauusd --file XAUUSD_ticks.csv \\
-        --ts-col time --ts-unit ms --value-col bid
-    # MT5 "Export ticks" files are tab-separated with separate <DATE> and <TIME>:
-    python3 benchmarks/real_world.py --preset xauusd --file XAUUSD.csv \\
-        --delimiter tab --ts-col "<DATE>+<TIME>" --ts-format "%Y.%m.%d %H:%M:%S.%f" \\
-        --ts-unit ms --value-col "<BID>"
+    python3 benchmarks/real_world.py --preset ticks --file XAUUSD.csv --delimiter tab \\
+        --ts-col "<DATE>+<TIME>" --ts-format "%Y.%m.%d %H:%M:%S.%f" --value-col "<BID>"
 """
 
 from __future__ import annotations
 
 import argparse
-import contextlib
-import decimal
+import gzip
+import hashlib
+import io
 import json
 import math
-import os
-import shutil
-import sqlite3
-import statistics
+import re
+import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
+import urllib.request
+import zipfile
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Optional
-
-BENCH_DIR = Path(__file__).resolve().parent
-ROOT = BENCH_DIR.parent
-for _p in (str(ROOT / "bindings" / "python"), str(BENCH_DIR)):
-    if _p not in sys.path:
-        sys.path.insert(0, _p)
+from typing import Any, Iterator, Optional
 
 try:
     import duckdb
-except ImportError:
-    duckdb = None  # type: ignore[assignment]
-
-try:
     import pyarrow as pa
     import pyarrow.compute as pc
     import pyarrow.csv as pacsv
     import pyarrow.parquet as pq
-except ImportError:
-    pa = pc = pacsv = pq = None  # type: ignore[assignment]
+except ImportError as exc:
+    sys.exit(f"{exc}. Run: python3 -m pip install duckdb pyarrow")
 
-import squishdb  # noqa: E402  (bindings/python, loads target/release/libsquishdb)
-from compare_sqlite import COL_INT, COL_REAL, COL_TEXT, SQUISH_BIN, pack_stream  # noqa: E402
-from result_check import floats_close  # noqa: E402
+from bench_v2 import PARQUET_OPTIONS
+from compare_sqlite import COL_INT, COL_REAL, COL_TEXT, SQUISH_BIN, pack_header, pack_rows
+from latency import (
+    LOAD_BATCH_ROWS,
+    alternate,
+    measure_queries,
+    require,
+    run_settings,
+    run_worker,
+    series,
+)
+from real_fixtures import write_fixture
+from real_presets import (
+    CLICKBENCH_QUERIES,
+    GHARCHIVE_DAY,
+    GHARCHIVE_FIRST_HOUR,
+    GHARCHIVE_QUERIES,
+    PRESETS,
+    SECONDS as UNIT_PER_S,
+    TPCH_QUERIES,
+    clickbench_queries,
+    dialect,
+    time_series_queries,
+)
+from result_check import TOLERANCE_LABEL, ResultMismatch, verify_result
 
-REQUIRED_ENGINES = ("sqlite", "duckdb", "squishdb")
-COMPARE_ENGINES = ("duckdb", "squishdb")
+BENCH_DIR = Path(__file__).resolve().parent
+ENGINES = ("sqlite", "duckdb", "parquet", "squishdb")
+PROFILE = "balanced"
+LOAD_ROUNDS = 3
+SMALL_RUN = {"rounds": 1, "samples": 2, "load_rounds": 1}  # --fixture and --limit
+FIXTURE_TPCH_SCALE = 0.01
 
-PRESETS: dict[str, dict[str, Any]] = {
-    "flights": {
-        "table": "flights",
-        "ts_col": "time_hour",
-        "ts_unit": "s",
-        "group_low": "carrier",
-        "group_high": "tailnum",
-        "value_col": "arr_delay",
-        "sum_col": "distance",
-        "eq_col": "dest",
-        "bucket_s": 86_400,
-    },
-    "nyc-taxi": {
-        "table": "trips",
-        "ts_col": "tpep_pickup_datetime",
-        "ts_unit": "s",
-        "group_low": "payment_type",
-        "group_high": "PULocationID",
-        "value_col": "fare_amount",
-        "sum_col": "trip_distance",
-        "eq_col": "store_and_fwd_flag",
-        "bucket_s": 3_600,
-    },
-    "xauusd": {
-        "table": "ticks",
-        "ts_col": "time",
-        "ts_unit": "ms",
-        "group_low": None,
-        "group_high": None,
-        "value_col": "bid",
-        "sum_col": None,
-        "eq_col": None,
-        "bucket_s": 60,
-    },
-}
 
-UNIT_PER_S = {"s": 1, "ms": 1_000, "us": 1_000_000, "ns": 1_000_000_000}
+# ---------------------------------------------------------------------------
+# Sources
+# ---------------------------------------------------------------------------
+
+def file_record(path: Path) -> dict:
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            digest.update(chunk)
+    return {"bytes": path.stat().st_size, "sha256": digest.hexdigest()}
+
+
+def fetch(source: dict, data_dir: Path) -> tuple[Path, dict]:
+    """Download a source once and compare it with its pinned SHA-256."""
+    path = data_dir / source["url"].rsplit("/", 1)[1]
+    if not path.exists():
+        print(f"Downloading {source['url']}", flush=True)
+        data_dir.mkdir(parents=True, exist_ok=True)
+        part = path.with_name(path.name + ".part")
+        request = urllib.request.Request(source["url"], headers={"User-Agent": "squishdb-benchmark"})
+        with urllib.request.urlopen(request, timeout=60) as response, open(part, "wb") as f:
+            while chunk := response.read(1 << 20):
+                f.write(chunk)
+        # A closed connection ends the loop without an error, and not every file has a pinned hash.
+        length = response.headers.get("Content-Length")
+        require(length in (None, str(part.stat().st_size)), f"{source['url']}: the download is incomplete, run again")
+        part.replace(path)
+    record = file_record(path)
+    pinned = source.get("sha256")
+    require(pinned in (None, record["sha256"]),
+            f"{path} has SHA-256 {record['sha256']}, expected {pinned}. Delete it to download it again.")
+    downloaded = datetime.fromtimestamp(path.stat().st_mtime, timezone.utc).date().isoformat()
+    return path, {"url": source["url"], "published": source.get("published"), "downloaded": downloaded,
+                  **record, "pinned": pinned is not None}
+
+
+def preset_sources(preset: str, scale: float) -> list[dict]:
+    """The pinned files, and for a larger --scale the next files of the same dataset without a pin."""
+    sources = list(PRESETS[preset]["sources"])
+    for i in range(1, int(scale)):
+        if preset == "clickbench":
+            sources.append({"url": sources[0]["url"].replace("hits_0", f"hits_{i}"), "published": "2022-07-03"})
+        elif preset == "gharchive":
+            hour = datetime.fromisoformat(GHARCHIVE_DAY) + timedelta(hours=GHARCHIVE_FIRST_HOUR + i)
+            sources.append({"url": f"https://data.gharchive.org/{hour:%Y-%m-%d}-{hour.hour}.json.gz",
+                            "published": f"{hour:%Y-%m-%d}"})
+    return sources
 
 
 # ---------------------------------------------------------------------------
@@ -135,12 +141,25 @@ UNIT_PER_S = {"s": 1, "ms": 1_000, "us": 1_000_000, "ns": 1_000_000_000}
 # ---------------------------------------------------------------------------
 
 def read_source(path: Path, delimiter: str) -> pa.Table:
-    if path.suffix.lower() == ".parquet":
+    if path.name.endswith(".tar.gz"):  # the nycflights13 package holds flights.csv in a zip file
+        with tarfile.open(path) as tar:
+            member = next(m for m in tar if m.name.endswith("/data/flights.csv.zip"))
+            with zipfile.ZipFile(io.BytesIO(tar.extractfile(member).read())) as z:
+                path = io.BytesIO(z.read("flights.csv"))
+    elif path.suffix.lower() == ".parquet":
         return pq.read_table(path)
     delim = "\t" if delimiter == "tab" else delimiter
     opts = pacsv.ParseOptions(delimiter=delim)
     conv = pacsv.ConvertOptions(null_values=["", "NA", "NULL", "null"], strings_can_be_null=True)
     return pacsv.read_csv(path, parse_options=opts, convert_options=conv)
+
+
+def to_epoch(ns: pa.Array, unit: str) -> pa.Array:
+    step = pa.scalar(1_000_000_000 // UNIT_PER_S[unit], pa.int64())
+    epoch = pc.divide(ns, step)
+    require(pc.all(pc.equal(pc.multiply(epoch, step), ns)).as_py() is not False,
+            f"A timestamp has digits below 1 {unit}, pass a finer --ts-unit")
+    return epoch
 
 
 def build_ts_column(tbl: pa.Table, spec: str, fmt: Optional[str], unit: str) -> pa.Array:
@@ -176,8 +195,7 @@ def build_ts_column(tbl: pa.Table, spec: str, fmt: Optional[str], unit: str) -> 
             frac = pc.struct_field(parts, "frac")
             frac = pc.if_else(pc.equal(frac, ""), "0", frac)
             frac_ns = pc.cast(pc.utf8_rpad(frac, width=9, padding="0"), pa.int64())
-            ns = pc.add(pc.cast(base, pa.int64()), frac_ns)
-            return pc.divide(ns, pa.scalar(1_000_000_000 // UNIT_PER_S[unit], pa.int64()))
+            return to_epoch(pc.add(pc.cast(base, pa.int64()), frac_ns), unit)
         if fmt:
             col = pc.strptime(col, format=fmt, unit="ns", error_is_null=False)
         else:
@@ -189,15 +207,14 @@ def build_ts_column(tbl: pa.Table, spec: str, fmt: Optional[str], unit: str) -> 
                 except pa.ArrowInvalid as exc:
                     raise SystemExit(f"Cannot parse timestamps in {spec!r} ({exc}); pass --ts-format") from exc
     if pa.types.is_timestamp(col.type):
-        ns = pc.cast(pc.cast(col, pa.timestamp("ns")), pa.int64())
-        return pc.divide(ns, pa.scalar(1_000_000_000 // UNIT_PER_S[unit], pa.int64()))
+        return to_epoch(pc.cast(pc.cast(col, pa.timestamp("ns")), pa.int64()), unit)
     raise SystemExit(f"Cannot turn column {spec!r} of type {col.type} into an epoch")
 
 
-def normalize(tbl: pa.Table, ts_spec: str, ts_name: str, fmt: Optional[str], unit: str) -> pa.Table:
-    """Map every column to int64, float64 or string so all engines store the same values."""
-    ts = build_ts_column(tbl, ts_spec, fmt, unit)
-    drop = {ts_spec} if ts_spec in tbl.column_names else set(ts_spec.split("+"))
+def normalize(tbl: pa.Table, ts_spec: Optional[str] = None, fmt: Optional[str] = None, unit: str = "s") -> pa.Table:
+    """Map every column to int64, float64 or string so all engines store the same values. The
+    column `ts_spec` moves to the end as ts."""
+    drop = {ts_spec} if ts_spec in tbl.column_names else set(ts_spec.split("+")) if ts_spec else set()
     cols, names = [], []
     for name in tbl.column_names:
         if name in drop:
@@ -212,8 +229,7 @@ def normalize(tbl: pa.Table, ts_spec: str, ts_name: str, fmt: Optional[str], uni
         elif pa.types.is_floating(t) or pa.types.is_decimal(t):
             col = pc.cast(col, pa.float64())
         elif pa.types.is_timestamp(t):
-            col = pc.divide(pc.cast(pc.cast(col, pa.timestamp("ns")), pa.int64()),
-                            pa.scalar(1_000_000_000 // UNIT_PER_S[unit], pa.int64()))
+            col = to_epoch(pc.cast(pc.cast(col, pa.timestamp("ns")), pa.int64()), unit)
         elif pa.types.is_date(t):
             col = pc.cast(pc.cast(col, pa.date32()), pa.int32()).cast(pa.int64())
         elif pa.types.is_string(t) or pa.types.is_large_string(t) or pa.types.is_null(t):
@@ -222,8 +238,9 @@ def normalize(tbl: pa.Table, ts_spec: str, ts_name: str, fmt: Optional[str], uni
             col = pc.cast(col, pa.string())
         cols.append(col)
         names.append(sanitize(name))
-    cols.append(ts)
-    names.append(ts_name)
+    if ts_spec:
+        cols.append(build_ts_column(tbl, ts_spec, fmt, unit))
+        names.append("ts")
     return pa.table(cols, names=names)
 
 
@@ -240,400 +257,369 @@ def sql_type(t: pa.DataType) -> str:
     return "TEXT"
 
 
+GHARCHIVE_SCHEMA = pa.schema([
+    ("id", pa.int64()), ("type", pa.string()), ("ts", pa.int64()), ("actor_id", pa.int64()), ("repo_id", pa.int64()),
+    ("repo_name", pa.string()), ("org_id", pa.int64()), ("action", pa.string()), ("ref_type", pa.string()),
+    ("push_commits", pa.int64())])
+
+
+def read_events(path: Path) -> pa.Table:
+    """Ten fields of each GitHub Archive event. User names and message texts stay out."""
+    rows = []
+    with gzip.open(path, "rt", encoding="utf-8") as f:
+        for line in f:
+            e = json.loads(line)
+            payload = e["payload"]
+            ts = int(datetime.fromisoformat(e["created_at"].replace("Z", "+00:00")).timestamp())
+            rows.append((int(e["id"]), e["type"], ts, e["actor"]["id"], e["repo"]["id"], e["repo"]["name"],
+                         e.get("org", {}).get("id"), payload.get("action"), payload.get("ref_type"), payload.get("size")))
+    return pa.table([pa.array(c, t) for c, t in zip(zip(*rows), GHARCHIVE_SCHEMA.types)], schema=GHARCHIVE_SCHEMA)
+
+
+def tpch_tables(scale: float, data_dir: Path, work: Path) -> Iterator[tuple[str, pa.Table]]:
+    path = work / "dbgen.duckdb"
+    conn = duckdb.connect(str(path), config={"extension_directory": str(data_dir / "duckdb_extensions")})
+    conn.execute("INSTALL tpch")
+    conn.execute("LOAD tpch")
+    conn.execute(f"CALL dbgen(sf = {scale})")
+    for (name,) in conn.execute("SHOW TABLES").fetchall():
+        for batch in conn.sql(f"SELECT * FROM {name}").to_arrow_reader(1 << 20):
+            yield name, normalize(pa.Table.from_batches([batch]))
+    conn.close()
+    path.unlink()
+
+
+def read_tables(args, cfg: dict, files: list[Path], work: Path) -> Iterator[tuple[str, pa.Table]]:
+    """Yield the normalized rows of the preset in source order, as (table name, part of the table)."""
+    if args.preset == "tpch":
+        yield from tpch_tables(args.scale, args.data_dir, work)
+    elif args.preset == "clickbench":
+        for path in files:
+            source = pq.ParquetFile(path)
+            for i in range(source.num_row_groups):
+                yield "hits", normalize(source.read_row_group(i))
+    elif args.preset == "gharchive":
+        for path in files:
+            yield "events", read_events(path)
+    else:
+        for path in files:
+            yield cfg["table"], normalize(read_source(path, args.delimiter), cfg["ts_col"], args.ts_format, cfg["ts_unit"])
+
+
+def write_tables(tables: Iterator[tuple[str, pa.Table]], limit: Optional[int], parquet_dir: Path) -> tuple[list[dict], float]:
+    """Write one Parquet file per table. It is the storage baseline and the input of every load."""
+    parquet_dir.mkdir()
+    writers: dict[str, pq.ParquetWriter] = {}
+    rows: dict[str, int] = {}
+    seconds = 0.0
+    options = dict(PARQUET_OPTIONS)
+    group = options.pop("row_group_size")
+    for name, part in tables:
+        if limit is not None:
+            part = part.slice(0, max(0, limit - rows.get(name, 0)))
+        t0 = time.perf_counter()
+        if name not in writers:
+            writers[name] = pq.ParquetWriter(parquet_dir / f"{name}.parquet", part.schema, **options)
+        if part.num_rows:
+            writers[name].write_table(part, row_group_size=group)
+        seconds += time.perf_counter() - t0
+        rows[name] = rows.get(name, 0) + part.num_rows
+    t0 = time.perf_counter()
+    for writer in writers.values():
+        writer.close()
+    seconds += time.perf_counter() - t0
+    require(rows and all(rows.values()), f"A table has no rows: {rows}")
+    return [{"name": name, "rows": n, "parquet": str(parquet_dir / f"{name}.parquet"),
+             "columns": [[f.name, sql_type(f.type)] for f in pq.read_schema(parquet_dir / f"{name}.parquet")]}
+            for name, n in rows.items()], seconds * 1000.0
+
+
+def write_stream(table: dict, path: Path) -> None:
+    """Pack a table for `squishdb import-bin`. Adds the SHA-256 of the stream, which identifies the
+    dataset, and of its rows, which `squishdb export-bin` must return bit for bit."""
+    code = {"INTEGER": COL_INT, "REAL": COL_REAL, "TEXT": COL_TEXT}
+    columns = [(name, code[t], False, False) for name, t in table["columns"]]
+    whole, stored = hashlib.sha256(), hashlib.sha256()
+    with open(path, "wb") as f:
+        def write(data, *digests):
+            f.write(data)
+            for digest in digests:
+                digest.update(data)
+
+        write(pack_header(table["name"], columns), whole)
+        write(struct.pack("<Q", table["rows"]), whole, stored)
+        for batch in pq.ParquetFile(table["parquet"]).iter_batches(LOAD_BATCH_ROWS):
+            write(pack_rows(columns, zip(*(c.to_pylist() for c in batch.columns))), whole, stored)
+    table.update(stream=str(path), sha256=whole.hexdigest(), rows_sha256=stored.hexdigest())
+
+
 # ---------------------------------------------------------------------------
 # Engines
 # ---------------------------------------------------------------------------
 
-def file_bytes(path: Path) -> int:
-    total = 0
-    for suffix in ("", "-wal", ".wal"):
-        p = Path(str(path) + suffix)
-        if p.exists():
-            total += p.stat().st_size
-    return total
+def load(engine: str, path: Path, tables: list[dict]) -> dict:
+    """Load every table into a new file. The Parquet file is ready, so it only has a write time."""
+    for suffix in ("", "-wal", ".wal", ".lock"):
+        Path(f"{path}{suffix}").unlink(missing_ok=True)
+    if engine != "squishdb":
+        record = run_worker("load", engine=engine, path=str(path), tables=tables)
+        record.pop("process_ms")
+    else:
+        seconds, peak = 0.0, 0
+        for table in tables:
+            got = run_worker("command", engine=engine, cmd=[SQUISH_BIN, "import-bin", str(path), PROFILE],
+                             stdin=table["stream"])
+            seconds, peak = seconds + got["seconds"], max(peak, got["peak_rss_bytes"])
+        record = {"load_ms": seconds * 1000.0, "peak_rss_bytes": peak}
+    record["file_bytes"] = sum(p.stat().st_size for p in (Path(f"{path}{s}") for s in ("", "-wal", ".wal")) if p.exists())
+    return record
 
 
-def build_sqlite(path: Path, table: str, ddl: str, rows: list, ts: str) -> dict:
-    t0 = time.perf_counter()
-    with contextlib.closing(sqlite3.connect(path)) as conn:
-        conn.execute(f"CREATE TABLE {table} ({ddl})")
-        ph = ", ".join("?" * len(rows[0]))
-        conn.executemany(f"INSERT INTO {table} VALUES ({ph})", rows)
-        conn.commit()
-        conn.execute("VACUUM")
-    ingest = time.perf_counter() - t0
-    size = file_bytes(path)
-    with contextlib.closing(sqlite3.connect(path)) as conn:
-        conn.execute(f"CREATE INDEX idx_{table}_ts ON {table} ({ts})")
-        conn.commit()
-        conn.execute("VACUUM")
-    return {"ingest_s": ingest, "bytes": size, "bytes_with_ts_index": file_bytes(path)}
-
-
-def build_duckdb(path: Path, table: str, arrow_tbl: pa.Table, threads: Optional[int] = None) -> dict:
-    t0 = time.perf_counter()
-    with contextlib.closing(duckdb.connect(str(path))) as conn:
-        if threads is not None:
-            conn.execute(f"SET threads = {threads}")
-        conn.register("src_arrow", arrow_tbl)
-        conn.execute(f"CREATE TABLE {table} AS SELECT * FROM src_arrow")
-        conn.unregister("src_arrow")
-        conn.execute("CHECKPOINT")
-    return {"ingest_s": time.perf_counter() - t0, "bytes": file_bytes(path)}
-
-
-def build_squish(path: Path, table: str, arrow_tbl: pa.Table, rows: list, profile: str,
-                 cluster: Optional[str]) -> dict:
-    """Load through `squishdb import-bin`, the native bulk path the other benchmarks use.
-
-    Packing rows into the stream format runs in Python and is excluded from the timing,
-    the same way DuckDB's timing starts from an Arrow table already in memory."""
-    type_code = {"INTEGER": COL_INT, "REAL": COL_REAL, "TEXT": COL_TEXT}
-    columns = [(n, type_code[sql_type(f.type)], False, False)
-               for n, f in zip(arrow_tbl.column_names, arrow_tbl.schema)]
-    stream = pack_stream(table, columns, rows)
-    cmd = [str(SQUISH_BIN), "import-bin", str(path), profile] + ([cluster] if cluster else [])
-    t0 = time.perf_counter()
-    try:
-        subprocess.run(cmd, input=stream, check=True, capture_output=True)
-    except FileNotFoundError as exc:
-        raise SystemExit(f"{SQUISH_BIN} not found. Run: cargo build --release") from exc
-    except subprocess.CalledProcessError as exc:
-        stderr = exc.stderr.decode("utf-8", errors="replace").strip() if exc.stderr else ""
-        detail = f"\n{stderr}" if stderr else ""
-        raise SystemExit(f"squishdb import-bin failed (exit {exc.returncode}): {cmd}{detail}") from exc
-    return {"ingest_s": time.perf_counter() - t0, "bytes": file_bytes(path)}
-
-
-def time_binding_insert(path: Path, table: str, ddl: str, rows: list, profile: str) -> float:
-    """Time Connection.bulk_insert in the Python binding (one ctypes call per value)."""
-    t0 = time.perf_counter()
-    with contextlib.closing(squishdb.connect(path, compression=profile)) as conn:
-        conn.execute(f"CREATE TABLE {table} ({ddl});")
-        step = 262_144
-        for i in range(0, len(rows), step):
-            conn.bulk_insert(table, rows[i:i + step])
-        conn.checkpoint()
-    return time.perf_counter() - t0
+def check_stored_rows(path: Path, table: dict) -> dict:
+    digest = hashlib.sha256()
+    with subprocess.Popen([SQUISH_BIN, "export-bin", str(path), table["name"]], stdout=subprocess.PIPE) as proc:
+        for chunk in iter(lambda: proc.stdout.read(1 << 20), b""):
+            digest.update(chunk)
+    require(proc.returncode == 0 and digest.hexdigest() == table["rows_sha256"],
+            f"{table['name']}: SquishDB does not return the loaded rows bit for bit")
+    names = [name for name, _ in table["columns"]]
+    return {"name": f"stored rows of {table['name']}", "engine": "squishdb", "reference": "loaded rows",
+            "rows": table["rows"], "exact_columns": names, "tolerance_columns": [], "order_checked": True}
 
 
 # ---------------------------------------------------------------------------
 # Queries
 # ---------------------------------------------------------------------------
 
-def make_queries(cfg: dict, table: str, ts: str, lo: int, hi: int, eq_value: Optional[str]) -> list:
-    """Return (name, sql) pairs. `sql` is a string, or a dict keyed by engine with a
-    "default" entry when one engine needs different syntax for the same query."""
-    v = cfg["value_col"]
-    q: list = []
-    agg = f"COUNT(*), AVG({v})" + (f", SUM({cfg['sum_col']})" if cfg.get("sum_col") else "")
-    q.append(("full scan aggregate", f"SELECT {agg} FROM {table}"))
-    rng = f"SELECT COUNT(*), AVG({v}), MIN({v}), MAX({v}) FROM {table} WHERE "
-    q.append(("time range, 1/12 of span (>= AND <=)", rng + f"{ts} >= {lo} AND {ts} <= {hi}"))
-    q.append(("same range written as BETWEEN", rng + f"{ts} BETWEEN {lo} AND {hi}"))
-    for key in ("group_low", "group_high"):
-        g = cfg.get(key)
-        if g:
-            q.append((f"GROUP BY {g}", f"SELECT {g}, COUNT(*), AVG({v}) FROM {table} GROUP BY {g}"))
-    b = cfg["bucket_s"] * UNIT_PER_S[cfg["ts_unit"]]
-    # SQLite and SquishDB divide integers with "/"; DuckDB's "/" returns DOUBLE, so it uses "//".
-    bucket = f"SELECT {ts} / {b}, COUNT(*), AVG({v}) FROM {table} GROUP BY {ts} / {b}"
-    q.append((f"time bucket GROUP BY ({cfg['bucket_s']} s)",
-              {"default": bucket, "duckdb": bucket.replace(f"{ts} / {b}", f"{ts} // {b}")}))
-    if cfg.get("eq_col") and eq_value is not None:
-        e = cfg["eq_col"]
-        lit = eq_value.replace("'", "''")
-        q.append((f"text equality {e} = '{eq_value}'",
-                  f"SELECT COUNT(*), AVG({v}) FROM {table} WHERE {e} = '{lit}'"))
-    return q
-
-
-def _cell_sort_key(x: Any) -> tuple:
-    if x is None:
-        return (0,)
-    if isinstance(x, (int, float, decimal.Decimal)):
-        return (1, x)
-    if isinstance(x, str):
-        return (2, x)
-    if isinstance(x, bytes):
-        return (3, x)
-    return (4, str(type(x)), str(x))
-
-
 def norm_result(rows: list) -> list:
-    out = []
-    for r in rows:
-        nr = []
-        for x in r:
-            if isinstance(x, float):
-                nr.append(None if math.isnan(x) else x)
-            elif isinstance(x, decimal.Decimal):
-                nr.append(None if x.is_nan() else x)
-            elif isinstance(x, bool):
-                nr.append(int(x))
-            else:
-                nr.append(x)
-        out.append(tuple(nr))
-    # Engines order GROUP BY output and NULLs differently, so compare sorted rows.
-    return sorted(out, key=lambda row: tuple(_cell_sort_key(x) for x in row))
+    """Rows as tuples, with NaN as None because SQLite stores NaN as NULL."""
+    return [tuple(None if isinstance(x, float) and math.isnan(x) else x for x in row) for row in rows]
 
 
-def results_match(a: list, b: list) -> bool:
-    if len(a) != len(b):
-        return False
-    for ra, rb in zip(a, b):
-        if len(ra) != len(rb):
-            return False
-        for x, y in zip(ra, rb):
-            if isinstance(x, float) or isinstance(y, float):
-                if x is None or y is None:
-                    if x is not y:
-                        return False
-                elif not isinstance(x, (int, float, decimal.Decimal)) or not isinstance(
-                    y, (int, float, decimal.Decimal)
-                ):
-                    return False
-                elif not floats_close(float(x), float(y)):
-                    return False
-            elif x != y:
-                return False
-    return True
+def is_ordered(sql: str) -> bool:
+    """True if the outer query has an ORDER BY. Every such query here has a total order."""
+    return sql.rfind(" ORDER BY ") > sql.rfind(" FROM ")
 
 
-def query_matched(q: dict[str, Any]) -> bool:
-    if q.get("errors"):
-        return False
-    ms = q.get("ms", {})
-    if any(ms.get(eng) is None for eng in REQUIRED_ENGINES):
-        return False
-    rm = q.get("results_match", {})
-    return all(rm.get(eng) is True for eng in COMPARE_ENGINES)
+def compare(query, engine: str, reference: dict, rows: list) -> dict:
+    columns = reference["columns"]
+    approx = [c for c in columns if c in query.approx or re.match(r"(SUM|AVG)\(", c)]
+    ordered = is_ordered(query.sql)
+    verify_result(query.name, columns, norm_result(reference["rows"]), norm_result(rows), ordered=ordered,
+                  approx=approx, engine=engine)
+    return {"name": query.name, "engine": engine, "reference": "sqlite", "rows": len(rows),
+            "exact_columns": [c for c in columns if c not in approx], "tolerance_columns": approx,
+            "order_checked": ordered}
 
 
-def _require_optional_deps() -> None:
-    missing = [name for name, mod in (("duckdb", duckdb), ("pyarrow", pa)) if mod is None]
-    if missing:
-        sys.exit(
-            f"Missing dependency ({', '.join(missing)}). Run: python3 -m pip install duckdb pyarrow"
-        )
+def run_query(query, paths: dict, size: dict, timeout: float, checks: list) -> dict:
+    """Check one query in every engine, then time it. Returns its record for the report."""
+    sql = {engine: dialect(query.sql, engine) for engine in ENGINES}
+    record: dict[str, Any] = {"name": query.name, "kind": query.kind, "rewrites": query.rewrites}
+    record.update({"sql_source": query.source} if query.source else {"sql": sql})
+
+    if query.unsupported:
+        got = run_worker("result", engine="squishdb", path=paths["squishdb"], sql=sql["squishdb"], timeout=timeout)
+        require("error" in got, f"{query.name}: SquishDB now runs this SQL, so remove `unsupported` in real_presets.py")
+        error = got["error"].removeprefix("ValueError: ").replace(sql["squishdb"] + ": ", "")
+        return {**record, "status": {"squishdb": "unsupported"}, "missing": query.unsupported, "error": error}
+
+    def result(engine):
+        try:
+            return run_worker("result", engine=engine, path=paths[engine], sql=sql[engine], timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return "timeout"
+        except RuntimeError as exc:
+            # Rust aborts with this message. The Linux kernel kills the process instead.
+            if re.search(r"exit code -9:|memory allocation of \d+ bytes failed", str(exc)):
+                return "out of memory"
+            raise
+
+    results, status = {}, {}
+    with ThreadPoolExecutor() as pool:  # the checks are not timed, so the engines may overlap
+        answers = dict(zip(ENGINES, pool.map(result, ENGINES)))
+    for engine, got in answers.items():
+        if isinstance(got, str):
+            status[engine] = got
+            continue
+        require("error" not in got, f"{query.name} failed in {engine}: {got.get('error')}")
+        results[engine], status[engine] = got, "verified"
+    require("sqlite" in results, f"{query.name}: {status.get('sqlite')} in SQLite after at most {timeout:g} s, so nothing can check the others")
+    for engine in results:
+        if engine != "sqlite":
+            checks.append(compare(query, engine, results["sqlite"], results[engine]["rows"]))
+    n = len(results["sqlite"]["rows"])
+    targets = {engine: (engine, paths[engine]) for engine in results}
+    latency = measure_queries(targets, [sql], [[sql] * size["samples"]] * size["rounds"])
+    for engine, timed in latency["engines"].items():
+        require(timed["rows"]["samples"] == [n * size["samples"]] * size["rounds"],
+                f"{query.name}: the timed runs of {engine} returned another number of rows")
+    return {**record, "status": status, "timeout_s": timeout, "result_rows": n, "latency": latency}
 
 
-def time_query(fn: Callable[[], list], runs: int) -> tuple[float, list]:
-    result = fn()  # warmup
-    samples = []
-    for _ in range(runs):
-        t0 = time.perf_counter()
-        fn()
-        samples.append((time.perf_counter() - t0) * 1000.0)
-    return statistics.median(samples), result
+def preset_queries(args, cfg: dict, tables: list[dict]) -> tuple[list, list[dict]]:
+    """The queries of the preset and the source record of a downloaded query file."""
+    if args.preset == "tpch":
+        return TPCH_QUERIES, []
+    if args.preset == "gharchive":
+        return GHARCHIVE_QUERIES, []
+    if args.preset == "clickbench":
+        path, record = fetch(CLICKBENCH_QUERIES, args.data_dir)
+        return clickbench_queries(path.read_text(encoding="utf-8")), [record]
+    table = tables[0]
+    data = pq.read_table(table["parquet"], columns=["ts", *([cfg["eq_col"]] if cfg.get("eq_col") else [])])
+    ts = pc.drop_null(data["ts"])
+    require(len(ts) and pc.min(ts).as_py() >= 0, "Timestamps are missing or before 1970, check --ts-col and --ts-format")
+    # Quantiles, because one wrong timestamp in the source would stretch a range of the whole span.
+    lo, hi = (x.as_py() for x in pc.quantile(ts, [0.4, 0.4 + 1 / 12], interpolation="lower"))
+    value = None
+    if cfg.get("eq_col"):
+        counts = sorted((-c["counts"], c["values"]) for c in pc.value_counts(pc.drop_null(data[cfg["eq_col"]])).to_pylist())
+        value = counts[min(1, len(counts) - 1)][1]  # the second most common, so most rows do not match
+    return time_series_queries(cfg, table["name"], lo, hi, value), []
 
 
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 
-def fmt_bytes(n: Optional[int]) -> str:
-    if n is None:
-        return "n/a"
-    return f"{n / 1_048_576:,.2f} MB"
-
-
-def main() -> int:
+def parse_args(argv):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--file", required=True, type=Path, help="CSV or Parquet source file")
-    ap.add_argument("--preset", choices=sorted(PRESETS), required=True)
-    ap.add_argument("--table")
+    ap.add_argument("--preset", choices=PRESETS, required=True)
+    ap.add_argument("--scale", type=float, help="clickbench: files, gharchive: hours, tpch: scale factor (0.1)")
+    ap.add_argument("--file", type=Path, help="local source file instead of the download, required for ticks")
+    ap.add_argument("--fixture", action="store_true", help="small invented data, for tests")
+    ap.add_argument("--limit", type=int, help="only the first N rows of each table, never published")
+    ap.add_argument("--timeout", type=float, default=120, help="seconds for one query in the check")
+    ap.add_argument("--data-dir", type=Path, default=BENCH_DIR / "data", help="where downloads stay")
+    ap.add_argument("--out", type=Path, help="report path")
     ap.add_argument("--ts-col", help="timestamp column, or DATE+TIME to join two columns")
     ap.add_argument("--ts-format", help="strptime format for string timestamps")
     ap.add_argument("--ts-unit", choices=sorted(UNIT_PER_S))
     ap.add_argument("--value-col")
     ap.add_argument("--delimiter", default=",", help="CSV delimiter, or 'tab'")
-    ap.add_argument("--limit", type=int, help="use only the first N rows")
-    ap.add_argument("--profile", default="balanced", choices=["fast", "balanced", "max"])
-    ap.add_argument("--cluster-by-ts", action="store_true", help="CREATE TABLE ... CLUSTER BY (ts) in SquishDB")
-    ap.add_argument("--runs", type=int, default=7)
-    ap.add_argument("--measure-binding", action="store_true",
-                    help="also time Connection.bulk_insert in the Python binding")
-    ap.add_argument("--threads", type=int, help="DuckDB thread count (default: all cores)")
-    ap.add_argument("--keep", type=Path, help="keep the generated database files in this directory")
-    ap.add_argument("--json-out", type=Path)
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
+    default = PRESETS[args.preset].get("scale", 1)
+    args.scale = float(default if args.scale is None else args.scale)
+    if args.preset == "ticks" and not (args.file or args.fixture):
+        ap.error("--preset ticks needs --file")
+    if args.preset == "tpch" and args.file:
+        ap.error("--preset tpch generates its tables, so --file does not apply")
+    if args.scale <= 0 or (args.preset in ("clickbench", "gharchive") and not args.scale.is_integer()):
+        ap.error("--scale must be a positive whole number, or any positive number for tpch")
+    if args.scale != default and args.preset not in ("clickbench", "gharchive", "tpch"):
+        ap.error(f"--preset {args.preset} has no --scale")
+    if args.preset == "clickbench" and args.scale > 100:
+        ap.error("ClickBench has 100 files")
     if args.limit is not None and args.limit <= 0:
-        ap.error("--limit must be > 0")
-    if args.runs <= 0:
-        ap.error("--runs must be > 0")
-    if args.threads is not None and args.threads <= 0:
-        ap.error("--threads must be > 0")
-    _require_optional_deps()
+        ap.error("--limit must be positive")
+    return args
 
+
+def main(argv=None) -> None:
+    args = parse_args(argv)
+    if not Path(SQUISH_BIN).exists():
+        sys.exit(f"{SQUISH_BIN} not found. Run: cargo build --release")
     cfg = dict(PRESETS[args.preset])
-    for key in ("table", "ts_col", "ts_unit", "value_col"):
-        if getattr(args, key) is not None:
+    for key in ("ts_col", "ts_unit", "value_col"):
+        if getattr(args, key):
             cfg[key] = getattr(args, key)
-    table = cfg["table"]
-    ts = "ts"
+    if cfg.get("value_col"):
+        cfg["value_col"] = sanitize(cfg["value_col"])
+    mode = "fixture" if args.fixture else "partial" if args.limit else "full"
+    size = SMALL_RUN if mode != "full" else {**{k: cfg[k] for k in ("rounds", "samples")}, "load_rounds": LOAD_ROUNDS}
+    if args.fixture and args.preset == "tpch":
+        args.scale = FIXTURE_TPCH_SCALE
+    out = args.out or BENCH_DIR / f"real_{args.preset}{'' if mode == 'full' else '_' + mode}_results.json"
+    out.unlink(missing_ok=True)  # a failed run must not leave an older report behind
+    scale = f" --scale {args.scale:g}" if args.scale != cfg.get("scale", 1) else ""
+    run = {**run_settings(mode), "command": f"python3 benchmarks/real_world.py --preset {args.preset}{scale}",
+           "sizes": size, "timeout_s": args.timeout}
+    checks: list[dict] = []
 
-    t0 = time.perf_counter()
-    raw = read_source(args.file, args.delimiter)
-    if args.limit is not None:
-        raw = raw.slice(0, args.limit)
-    arrow_tbl = normalize(raw, cfg["ts_col"], ts, args.ts_format, cfg["ts_unit"])
-    for key in ("value_col", "sum_col", "group_low", "group_high", "eq_col"):
-        if cfg.get(key):
-            cfg[key] = sanitize(cfg[key])
-            if cfg[key] not in arrow_tbl.column_names:
-                sys.exit(f"Column {cfg[key]!r} not found. Columns: {', '.join(arrow_tbl.column_names)}")
-    if arrow_tbl.num_rows == 0:
-        sys.exit("Source has no rows")
-    ts_min = pc.min(arrow_tbl[ts]).as_py()
-    ts_max = pc.max(arrow_tbl[ts]).as_py()
-    if ts_min is None or ts_min < 0:
-        sys.exit("Timestamp column has NULLs only or negative epochs; check --ts-col/--ts-format")
-    span = ts_max - ts_min
-    lo = ts_min + int(span * 0.40)
-    hi = lo + span // 12
-    eq_value = None
-    if cfg.get("eq_col"):
-        vc = pc.value_counts(arrow_tbl[cfg["eq_col"]]).to_pylist()
-        vc = [x for x in vc if x["values"] is not None]
-        if vc:
-            # second most common value, so the filter keeps a minority of rows
-            vc.sort(key=lambda x: -x["counts"])
-            eq_value = str(vc[min(1, len(vc) - 1)]["values"])
-    rows = list(zip(*[c.to_pylist() for c in arrow_tbl.columns]))
-    ddl = ", ".join(f"{n} {sql_type(f.type)}" for n, f in zip(arrow_tbl.column_names, arrow_tbl.schema))
-    print(f"Loaded {len(rows):,} rows x {arrow_tbl.num_columns} columns from {args.file.name} "
-          f"in {time.perf_counter() - t0:.1f} s")
+    with tempfile.TemporaryDirectory(prefix="squish_real_") as tmp:
+        work = Path(tmp)
+        if args.fixture and args.preset != "tpch":
+            args.file = write_fixture(args.preset, work)
+        if args.file:
+            fetched = [(args.file, {"url": None, "file": args.file.name, **file_record(args.file), "pinned": False})]
+        else:
+            fetched = [fetch(source, args.data_dir) for source in preset_sources(args.preset, args.scale)]
+        files, sources = [f for f, _ in fetched], [r for _, r in fetched]
 
-    workdir = Path(tempfile.mkdtemp(prefix="squish_real_"))
-    report: dict[str, Any] = {
+        print("Converting the source to Parquet and to the SquishDB import stream", flush=True)
+        tables, parquet_ms = write_tables(read_tables(args, cfg, files, work), args.limit, work / "parquet")
+        for table in tables:
+            write_stream(table, work / f"{table['name']}.stream")
+        queries, query_sources = preset_queries(args, cfg, tables)
+
+        paths = {"sqlite": str(work / "data.sqlite"), "duckdb": str(work / "data.duckdb"),
+                 "parquet": str(work / "parquet"), "squishdb": str(work / "data.sqdb")}
+        loads: dict[str, list[dict]] = {engine: [] for engine in ENGINES}
+        parquet_bytes = sum(Path(t["parquet"]).stat().st_size for t in tables)
+        loads["parquet"].append({"load_ms": parquet_ms, "file_bytes": parquet_bytes})
+        for names in alternate(("sqlite", "duckdb", "squishdb"), size["load_rounds"]):
+            for engine in names:
+                print(f"Loading {engine}", flush=True)
+                loads[engine].append(load(engine, Path(paths[engine]), tables))
+        for table in tables:
+            Path(table["stream"]).unlink()
+            checks.append(check_stored_rows(Path(paths["squishdb"]), table))
+            for engine in ENGINES:
+                got = run_worker("result", engine=engine, path=paths[engine], sql=f"SELECT COUNT(*) FROM {table['name']}")
+                require(got.get("rows") == [[table["rows"]]], f"{engine} has {got} rows in {table['name']}, expected {table['rows']}")
+
+        results = []
+        for i, query in enumerate(queries, start=1):
+            print(f"[{i}/{len(queries)}] {query.name}", flush=True)
+            results.append(run_query(query, paths, size, args.timeout, checks))
+
+    sizes = {engine: runs[-1]["file_bytes"] for engine, runs in loads.items()}
+    report = {
+        "verified": True,  # every check above raises on a mismatch
+        "run": run,
         "preset": args.preset,
-        "source": args.file.name,
-        "rows": len(rows),
-        "columns": arrow_tbl.num_columns,
-        "profile": args.profile,
-        "cluster_by_ts": args.cluster_by_ts,
-        "cpu_count": os.cpu_count(),
-        "versions": {
-            "sqlite": sqlite3.sqlite_version,
-            "duckdb": duckdb.__version__,
-            "squishdb": squishdb.version(),
+        "dataset": {
+            **{k: cfg[k] for k in ("dataset", "licence", "schema_mapping")},
+            "selection": cfg["selection"].format(scale=f"{args.scale:g}"),
+            "data_kind": "generated" if args.fixture else "local" if args.file else cfg["data_kind"],
+            "disclaimer": cfg.get("disclaimer"), "scale": args.scale, "limit": args.limit,
+            "sources": sources + query_sources,
+            "tables": [{k: t[k] for k in ("name", "rows", "columns", "sha256")} for t in tables],
         },
+        "sizes_bytes": sizes,
+        "bytes_divided_by_squishdb_bytes": {engine: b / sizes["squishdb"] for engine, b in sizes.items()},
+        "squish_profile": PROFILE,
+        "parquet_options": PARQUET_OPTIONS,
+        "load": {engine: {k: series([r[k] for r in runs]) for k in runs[0]} for engine, runs in loads.items()},
+        "queries": results,
+        "checks": checks,
     }
-    try:
-        src_bytes = args.file.stat().st_size
-        pq_path = workdir / "data.parquet"
-        pq.write_table(arrow_tbl, pq_path, compression="zstd", compression_level=9)
-        report["sizes"] = {"source": src_bytes, "parquet_zstd9": pq_path.stat().st_size}
-
-        print("Building SQLite ...")
-        sl = build_sqlite(workdir / "data.sqlite", table, ddl, rows, ts)
-        print("Building DuckDB ...")
-        dk = build_duckdb(workdir / "data.duckdb", table, arrow_tbl, args.threads)
-        print("Building SquishDB ...")
-        sq = build_squish(workdir / "data.sqdb", table, arrow_tbl, rows, args.profile,
-                          ts if args.cluster_by_ts else None)
-        if args.measure_binding:
-            print("Timing the Python binding bulk_insert ...")
-            report["binding_bulk_insert_s"] = time_binding_insert(
-                workdir / "binding.sqdb", table, ddl, rows, args.profile)
-        del rows
-        report["sizes"].update({
-            "sqlite": sl["bytes"],
-            "sqlite_with_ts_index": sl["bytes_with_ts_index"],
-            "duckdb": dk["bytes"],
-            "squishdb": sq["bytes"],
-        })
-        report["ingest_s"] = {"sqlite": sl["ingest_s"], "duckdb": dk["ingest_s"], "squishdb": sq["ingest_s"]}
-
-        with contextlib.ExitStack() as stack:
-            sconn = stack.enter_context(contextlib.closing(sqlite3.connect(workdir / "data.sqlite")))
-            dconn = stack.enter_context(
-                contextlib.closing(duckdb.connect(str(workdir / "data.duckdb"), read_only=True))
-            )
-            if args.threads is not None:
-                dconn.execute(f"SET threads = {args.threads}")
-            qconn = stack.enter_context(
-                contextlib.closing(squishdb.connect(workdir / "data.sqdb", read_only=True))
-            )
-
-            engines = {
-                "sqlite": lambda s: sconn.execute(s).fetchall(),
-                "duckdb": lambda s: dconn.execute(s).fetchall(),
-                "squishdb": lambda s: qconn.execute(s).fetchall(),
-            }
-            report["queries"] = []
-            for name, spec in make_queries(cfg, table, ts, lo, hi, eq_value):
-                entry: dict[str, Any] = {"name": name, "sql": spec, "ms": {}}
-                results = {}
-                for eng, run in engines.items():
-                    sql = spec if isinstance(spec, str) else spec.get(eng, spec["default"])
-                    try:
-                        ms, res = time_query(lambda r=run, q=sql: r(q), args.runs)
-                        entry["ms"][eng] = ms
-                        results[eng] = norm_result(res)
-                    except Exception as exc:  # report unsupported SQL instead of aborting
-                        entry["ms"][eng] = None
-                        entry.setdefault("errors", {})[eng] = str(exc)[:200]
-                base = results.get("sqlite")
-                entry["results_match"] = {
-                    eng: results_match(base, results[eng])
-                    for eng in COMPARE_ENGINES
-                    if base is not None and eng in results
-                }
-                report["queries"].append(entry)
-    finally:
-        if args.keep:
-            args.keep.mkdir(parents=True, exist_ok=True)
-            for f in workdir.iterdir():
-                shutil.move(str(f), args.keep / f.name)
-        shutil.rmtree(workdir, ignore_errors=True)
-
+    with open(out, "w", encoding="utf-8", newline="\n") as f:
+        json.dump(report, f, indent=2)
     print_report(report)
-    if args.json_out:
-        args.json_out.write_text(json.dumps(report, indent=2), encoding="utf-8")
-        print(f"\nWrote {args.json_out}")
-    bad = [q["name"] for q in report["queries"] if not query_matched(q)]
-    if bad:
-        print(f"\nQuery errors or mismatches in: {', '.join(bad)}")
-        return 1
-    return 0
+    print(f"\nEvery result matches SQLite. Floating-point SUM and AVG may differ by {TOLERANCE_LABEL}.\nWrote {out}")
 
 
 def print_report(r: dict) -> None:
-    s = r["sizes"]
-    sq = s["squishdb"]
-    print(f"\n{r['preset']}: {r['rows']:,} rows, {r['columns']} columns, "
-          f"profile={r['profile']}, cluster_by_ts={r['cluster_by_ts']}, cpus={r['cpu_count']}")
-    print(f"versions: {r['versions']}")
-    print("\n| Storage | Size | SquishDB is smaller by |")
-    print("|---|---:|---:|")
-    for label, key in (("Source file", "source"), ("Parquet (Zstd L9)", "parquet_zstd9"),
-                       ("SQLite (vacuumed)", "sqlite"), ("SQLite + ts index", "sqlite_with_ts_index"),
-                       ("DuckDB", "duckdb"), ("SquishDB", "squishdb")):
-        ratio = "" if key == "squishdb" else f"{s[key] / sq:.2f}x"
-        print(f"| {label} | {fmt_bytes(s[key])} | {ratio} |")
-    i = r["ingest_s"]
-    n = r["rows"]
-    print("\n| Ingest | SQLite | DuckDB | SquishDB |")
-    print("|---|---:|---:|---:|")
-    print(f"| seconds | {i['sqlite']:.2f} | {i['duckdb']:.2f} | {i['squishdb']:.2f} |")
-    print(f"| rows/s | {n / i['sqlite']:,.0f} | {n / i['duckdb']:,.0f} | {n / i['squishdb']:,.0f} |")
-    if "binding_bulk_insert_s" in r:
-        b = r["binding_bulk_insert_s"]
-        print(f"\nPython binding bulk_insert: {b:.2f} s ({n / b:,.0f} rows/s)")
-    print("\n| Query (median ms, warm) | SQLite | DuckDB | SquishDB | Results match |")
-    print("|---|---:|---:|---:|---|")
+    rows = sum(t["rows"] for t in r["dataset"]["tables"])
+    print(f"\n{r['preset']}: {rows:,} rows, {r['dataset']['data_kind']} data, {r['run']['mode']} run")
+    for engine, record in r["load"].items():
+        rss = record.get("peak_rss_bytes")
+        print(f"  {engine:9s} {r['sizes_bytes'][engine]:>14,} bytes ({r['bytes_divided_by_squishdb_bytes'][engine]:.2f}x "
+              f"SquishDB) | load {record['load_ms']['summary']['median'] / 1000:.2f} s"
+              + (f" | peak RSS {rss['summary']['median'] / 2**20:,.0f} MiB" if rss else ""))
+    print("  Median ms, warm: " + ", ".join(ENGINES))
     for q in r["queries"]:
         cells = []
-        for eng in REQUIRED_ENGINES:
-            v = q["ms"].get(eng)
-            cells.append("error" if v is None else f"{v:.2f}")
-        match = "yes" if query_matched(q) else "no"
-        print(f"| {q['name']} | {' | '.join(cells)} | {match} |")
-        for eng, err in q.get("errors", {}).items():
-            print(f"    {eng} error: {err}")
+        for engine in ENGINES:
+            timed = q.get("latency", {}).get("engines", {}).get(engine)
+            cells.append(f"{timed['warm_query_ms']['summary']['median']:,.2f}" if timed else q["status"].get(engine, "-"))
+        print(f"  {q['name']:45s} " + " ".join(f"{c:>12s}" for c in cells))
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        main()
+    except (ResultMismatch, ValueError) as exc:
+        sys.exit(str(exc))

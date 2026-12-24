@@ -37,6 +37,11 @@ def floats_close(a, b) -> bool:
     return math.isclose(a, b, rel_tol=FLOAT_REL_TOL, abs_tol=FLOAT_ABS_TOL)
 
 
+def _sort_key(x):
+    """Order cells as SQLite does: NULL, numbers, text."""
+    return (0, 0) if x is None else (2, x) if isinstance(x, str) else (1, x)
+
+
 def _index_by_key(query, columns, key, rows, engine):
     k = columns.index(key)
     out = {}
@@ -51,17 +56,17 @@ def _index_by_key(query, columns, key, rows, engine):
     return out
 
 
-def verify_rows(query, columns, key, sqlite_rows, squish_rows, approx=()):
+def verify_rows(query, columns, key, sqlite_rows, squish_rows, approx=(), engine="SquishDB"):
     """Compare rows by `key` in any order. Columns in `approx` allow the float tolerance.
 
     Every other column must have the same type and value in both engines."""
     expected = _index_by_key(query, columns, key, sqlite_rows, "SQLite")
-    actual = _index_by_key(query, columns, key, squish_rows, "SquishDB")
+    actual = _index_by_key(query, columns, key, squish_rows, engine)
     for k in list(expected) + [k for k in actual if k not in expected]:
         if k not in actual or k not in expected:
             raise ResultMismatch(
                 f"{query}\n  key {key}={k!r}: SQLite={expected.get(k, 'no row')!r} "
-                f"SquishDB={actual.get(k, 'no row')!r}"
+                f"{engine}={actual.get(k, 'no row')!r}"
             )
         for col, a, b in zip(columns, expected[k], actual[k]):
             same = type(a) is type(b) and (
@@ -69,8 +74,19 @@ def verify_rows(query, columns, key, sqlite_rows, squish_rows, approx=()):
             )
             if not same:
                 raise ResultMismatch(
-                    f"{query}\n  key {key}={k!r} column {col!r}: SQLite={a!r} SquishDB={b!r}"
+                    f"{query}\n  key {key}={k!r} column {col!r}: SQLite={a!r} {engine}={b!r}"
                 )
+
+
+def verify_result(query, columns, sqlite_rows, rows, *, ordered, approx=(), engine="SquishDB"):
+    """Compare whole results by position. Without `ordered`, both sides are sorted first, the columns
+    in `approx` last, so duplicate rows and any row order are fine."""
+    sides = [sqlite_rows, rows]
+    if not ordered:
+        by = sorted(range(len(columns)), key=lambda c: columns[c] in approx)
+        sides = [sorted(side, key=lambda row: [_sort_key(row[c]) for c in by]) for side in sides]
+    expected, actual = ([(i, *row) for i, row in enumerate(side)] for side in sides)
+    verify_rows(query, ["row", *columns], "row", expected, actual, approx, engine)
 
 
 def verify_descending(query, columns, column, rows):
