@@ -29,7 +29,7 @@ pub const MIN_SAVING: f64 = 0.02;
 const SETS: usize = 4;
 /// Early, middle and recent rows. Every set has one run of rows from each region.
 const REGIONS: usize = 3;
-const DEFAULT_SAMPLE_PAGES: usize = 24;
+pub(crate) const DEFAULT_SAMPLE_PAGES: usize = 24;
 const MAX_COLUMNS: usize = 8;
 /// A longer key must beat a shorter one by this fraction of the bytes.
 const KEY_LENGTH_TOLERANCE: f64 = 0.005;
@@ -377,7 +377,7 @@ fn encode_page(
 
 /// Picks the sampled runs as `(set, first row, rows)`, in row order. Empty if the table cannot
 /// fill one page per set.
-fn sample_runs(
+pub(crate) fn sample_runs(
     live_rows: u64,
     page_rows: u64,
     sample_pages: usize,
@@ -659,7 +659,7 @@ impl Database {
 
     /// Reads the live rows of every run, with the set of the run. `runs` are in row order, so each
     /// page is read once. Buffered rows follow the pages, in the order of the next checkpoint.
-    fn read_sample(&mut self, t: usize, runs: &[(usize, u64, u64)]) -> Result<Vec<(usize, Vec<Row>)>> {
+    pub(crate) fn read_sample(&mut self, t: usize, runs: &[(usize, u64, u64)]) -> Result<Vec<(usize, Vec<Row>)>> {
         let entry = self.catalog.tables[t].clone();
         let schema = &entry.schema;
         let mut sample: Vec<(usize, Vec<Row>)> = runs.iter().map(|r| (r.0, Vec::new())).collect();
@@ -862,28 +862,28 @@ fn in_page(err: Error, table: &str, page: &PageMeta) -> Error {
     }
 }
 
-fn quoted(s: &str) -> String {
+pub(crate) fn quoted(s: &str) -> String {
     let mut out = String::new();
     json_escape(s, &mut out);
     out
 }
 
-fn json_list<T>(items: impl IntoIterator<Item = T>, item: impl Fn(T) -> String) -> String {
+pub(crate) fn json_list<T>(items: impl IntoIterator<Item = T>, item: impl Fn(T) -> String) -> String {
     let items: Vec<String> = items.into_iter().map(item).collect();
     format!("[{}]", items.join(","))
 }
 
 /// Escapes control characters, so a name cannot forge a line of the report. Quotes stay readable.
-fn printable(s: &str) -> String {
+pub(crate) fn printable(s: &str) -> String {
     let escape = |c: char| if c.is_control() { c.escape_debug().to_string() } else { c.to_string() };
     s.chars().map(escape).collect()
 }
 
-fn or_null<T>(value: Option<T>, json: impl Fn(T) -> String) -> String {
+pub(crate) fn or_null<T>(value: Option<T>, json: impl Fn(T) -> String) -> String {
     value.map_or_else(|| "null".into(), json)
 }
 
-fn profile_name(profile: CompressionProfile) -> &'static str {
+pub(crate) fn profile_name(profile: CompressionProfile) -> &'static str {
     match profile {
         CompressionProfile::Fast => "fast",
         CompressionProfile::Balanced => "balanced",

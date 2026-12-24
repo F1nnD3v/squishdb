@@ -6,6 +6,7 @@ mod backup;
 pub mod cache;
 pub mod check;
 pub mod csv_io;
+mod disk_space;
 pub mod encoding;
 mod export_file;
 mod fault;
@@ -17,6 +18,7 @@ mod import_tests;
 pub mod index;
 pub mod lock;
 pub mod mvcc;
+pub mod optimize;
 pub mod parallel;
 pub mod pax;
 mod retention;
@@ -4991,6 +4993,13 @@ impl Database {
     }
 
     pub fn vacuum(&mut self) -> Result<()> {
+        self.rewrite_file(None)
+    }
+
+    /// Writes a compacted copy of the database and replaces the file with it. With `changes`, only
+    /// the named tables get a new layout, every other table keeps its stored bytes, and the copy
+    /// must pass `vacuum::verify` before it replaces the original.
+    fn rewrite_file(&mut self, changes: Option<&vacuum::Changes>) -> Result<()> {
         self.require_writable()?;
         if self.active_tx.is_some() {
             return Err(Error::Sql(
@@ -5005,7 +5014,7 @@ impl Database {
         let _ = std::fs::remove_file(&tmp_path);
 
         let final_catalog = match self
-            .write_vacuum_file(&tmp_path)
+            .write_vacuum_file(&tmp_path, changes)
             .and_then(|_| self.storage.replace_from_temp(&tmp_path))
         {
             Ok(cat) => cat,
@@ -5032,7 +5041,11 @@ impl Database {
     }
 
     /// Writes and syncs a compacted copy of the committed rows, indexes, and catalog.
-    fn write_vacuum_file(&mut self, tmp_path: &Path) -> Result<()> {
+    fn write_vacuum_file(
+        &mut self,
+        tmp_path: &Path,
+        changes: Option<&vacuum::Changes>,
+    ) -> Result<()> {
         let mut new_storage = StorageFile::create_temp_for_vacuum(tmp_path)?;
         let mut new_catalog = Catalog::default();
         new_storage.superblock.next_table_id = self.storage.superblock.next_table_id;
@@ -5041,13 +5054,25 @@ impl Database {
         // Nothing below reads the caches, and a successful VACUUM empties them anyway.
         self.cache.clear();
         self.index_cache.clear();
+        let mut catalog = self.catalog.clone();
+        for (table, layout) in changes.into_iter().flatten() {
+            let t = self.find_table_idx(table).ok_or_else(|| {
+                Error::Schema(format!("No such table: '{}'", table))
+            })?;
+            catalog.tables[t].schema.cluster_by = layout.key.clone();
+        }
+        if changes.is_some() {
+            // Copied pages keep their ids, so new pages must not reuse one.
+            new_storage.superblock.next_page_id = self.storage.superblock.next_page_id;
+        }
         let source = vacuum::Source {
             path: &self.path,
-            catalog: &self.catalog,
+            catalog: &catalog,
             hot: &self.hot_buffers,
             pool: &self.pool,
             page_rows: self.options.page_rows,
             profile,
+            changes,
         };
         vacuum::rebuild(&source, &mut new_storage, &mut new_catalog)?;
 
@@ -5055,7 +5080,11 @@ impl Database {
         // are ignored even if power fails between atomic file replacement and WAL truncation.
         new_storage.superblock.generation = self.storage.superblock.generation;
         new_storage.commit_catalog(&new_catalog, profile)?;
-        new_storage.mirror_superblock_both_slots()
+        new_storage.mirror_superblock_both_slots()?;
+        if changes.is_some() {
+            vacuum::verify(&source, tmp_path)?;
+        }
+        Ok(())
     }
 
     pub fn stats(&self) -> Result<DbStats> {

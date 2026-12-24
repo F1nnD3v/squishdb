@@ -263,7 +263,7 @@ fn analyze(
 }
 
 /// Opens the newest generation together with the WAL that belongs to it.
-fn open_snapshot(path: &Path) -> Result<(Database, u64)> {
+pub(crate) fn open_snapshot(path: &Path) -> Result<(Database, u64)> {
     // Look before locking, so a mistyped path does not leave lock files behind.
     if !std::fs::metadata(path)?.is_file() {
         return Err(Error::InvalidData(format!(

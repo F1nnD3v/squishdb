@@ -101,9 +101,12 @@ printf '1\tAAPL\t100\n2\tMSFT\t50\n' > fills.tsv
 
 # Estimate which CLUSTER BY key makes a table smaller, for tables with at least 65,536 rows
 ./target/release/squishdb analyze ticks.sqdb --table ticks --advise
+
+# Plan a smaller layout without changing the file. --out saves the plan, --apply rewrites the file
+./target/release/squishdb optimize ticks.sqdb --target size
 ```
 
-[docs/GUIDE.md](docs/GUIDE.md#storage-per-column) explains every figure in the `analyze` report, with a measured example. The [`--advise` section](docs/GUIDE.md#choosing-a-cluster-by-key) shows a plan next to a real rewrite.
+[docs/GUIDE.md](docs/GUIDE.md#storage-per-column) explains every figure in the `analyze` report, with a measured example. The [`--advise` section](docs/GUIDE.md#choosing-a-cluster-by-key) shows a plan next to a real rewrite. [Change a table's layout](docs/GUIDE.md#change-a-tables-layout) covers the targets of `optimize`, a measured telemetry example, and recovery.
 
 Parquet and Arrow IPC need an optional Cargo feature, so the default binary keeps its 13-crate dependency tree. Rebuild with `--features parquet` for both formats in pure Rust, or `--features parquet-zstd` to add Zstd Parquet pages with a C compiler:
 

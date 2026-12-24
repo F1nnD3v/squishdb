@@ -24,6 +24,7 @@ A `Database` handle hides a transaction with an unknown outcome and cuts it from
 - The superblock write publishes a checkpoint. If that write or its fsync fails, SquishDB restores the previous superblock and keeps the WAL.
 - An automatic checkpoint runs after its commit is in the WAL. A failed one does not fail the commit. The next commit above the row threshold tries again, and an explicit `checkpoint` call returns the error.
 - The rename publishes a `VACUUM`. An earlier failure removes the temporary file and leaves the database file as it was.
+- `squishdb optimize --apply` publishes through the same rename. Before it, the command reads the new file back and compares every row of the rewritten tables with the original. `src/optimize_tests.rs` fails and interrupts the rewrite at its storage boundaries. It samples every fifteenth page write and covers all other boundaries.
 - Two failures leave a `Database` handle out of step with its file. One is a superblock that SquishDB could not restore. The other is a `VACUUM` rename followed by a failed reopen or directory fsync. The handle then refuses writes until you reopen the database. `SharedDatabase` reloads by itself.
 - `SharedDatabase` writes the MVCC log record before the WAL frame. A process that dies between the two leaves a record without a commit, so another writer can get `Error::Busy` for a conflict with a transaction that never happened. A retry succeeds.
 
