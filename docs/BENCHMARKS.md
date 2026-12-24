@@ -94,7 +94,7 @@ MetaTrader 5 writes separate `<DATE>` and `<TIME>` columns. `python3 benchmarks/
 - No engine has keys, secondary indexes or a sort order that the source does not have. An index would make SQLite faster on narrow filters.
 - `squishdb export-bin` must return the loaded rows bit for bit. The other engines must have the same row counts.
 - Every query must return the SQLite result in every engine before the timing starts. Only floating-point `SUM` and `AVG` may differ, by a relative 1e-9 or an absolute 1e-6. `ORDER BY` results must have the same order. A mismatch or an unexpected error stops the run without a report.
-- `LIKE` ignores case in SQLite and SquishDB and not in DuckDB, so DuckDB runs `ILIKE`.
+- `LIKE` ignores the case of ASCII letters in SQLite and SquishDB and is case-sensitive in DuckDB, so DuckDB runs `ILIKE`. `ILIKE` also ignores the case of other letters, such as `É`.
 - Time buckets use `TIME_BUCKET` in SquishDB and integer division in the others.
 
 A query that needs SQL missing in SquishDB has the status `unsupported`, with the error message. No engine is timed on it. The run fails if SquishDB starts to accept it, so the list stays current. A query that takes longer than `--timeout`, 120 seconds by default, has the status `timeout` for that engine, and the other engines are still timed. An engine process that runs out of memory gets the status `out of memory` in the same way. In TPC-H Q5 at scale factor 0.1, the SquishDB join order needs more memory than a normal machine has, so run that preset with nothing else open.
