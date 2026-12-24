@@ -475,7 +475,7 @@ let opts = DbOptions { page_rows: 4_096, ..DbOptions::default() };
 let mut db = Database::open_with_options("documents.sqdb", opts)?;
 ```
 
-On a table with 1 KB of text per row, this cut the memory of a primary key lookup from 39.7 MB to 9.9 MB and changed the file size by 0.07%. On narrow tables, the file grew by 3%. [Experiment 36](experiments/36-page-size.md) has the measurements.
+On a table with 1 KB of text per row, this cut the memory of a primary key lookup from 39.6 MB to 9.9 MB and changed the file size by 0.06%. On a narrow telemetry table, the file grew by 6%. [Experiment 36](experiments/36-page-size.md) has the measurements.
 
 The file does not store this setting. Pass the same value on each writable open, because `VACUUM` rewrites all tables with the page size of the current connection.
 
