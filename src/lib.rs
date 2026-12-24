@@ -1509,6 +1509,26 @@ impl Database {
         &mut self,
         load: impl FnOnce(&mut Self) -> Result<T>,
     ) -> Result<T> {
+        Ok(self.import_staged(load, false)?.0)
+    }
+
+    /// `import_atomically` followed by a `VACUUM`, without encoding the rows twice.
+    ///
+    /// The rename of the `VACUUM` publishes the import. If the `VACUUM` fails before the rename,
+    /// a checkpoint publishes the import and the `VACUUM` error is returned next to the result.
+    #[doc(hidden)]
+    pub fn import_atomically_compacted<T>(
+        &mut self,
+        load: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<(T, Option<Error>)> {
+        self.import_staged(load, true)
+    }
+
+    fn import_staged<T>(
+        &mut self,
+        load: impl FnOnce(&mut Self) -> Result<T>,
+        compact: bool,
+    ) -> Result<(T, Option<Error>)> {
         if self.active_tx.is_some() {
             let sp = self.alloc_internal_savepoint("import");
             self.savepoint(&sp)?;
@@ -1517,7 +1537,8 @@ impl Database {
                 self.rollback_to_savepoint(&sp)?;
             }
             self.release_savepoint(&sp)?;
-            return res;
+            // `VACUUM` refuses to run inside the outer transaction and reports that.
+            return Ok((res?, compact.then(|| self.vacuum().err()).flatten()));
         }
 
         let was_dirty = self.dirty;
@@ -1537,6 +1558,15 @@ impl Database {
             }
         };
         let tx = self.active_tx.take();
+        let mut vacuum_error = None;
+        if compact {
+            match self.vacuum() {
+                Ok(()) => return Ok((out, None)),
+                // The rename took effect, so the old catalog no longer matches the file.
+                Err(e) if self.storage.stopped => return Err(e),
+                Err(e) => vacuum_error = Some(e),
+            }
+        }
         if let Err(e) = self.checkpoint() {
             // Keep the staged pages allocated. A failed superblock sync may still reach the disk.
             if let Some(tx) = tx {
@@ -1546,7 +1576,7 @@ impl Database {
             self.dirty = was_dirty;
             return Err(e);
         }
-        Ok(out)
+        Ok((out, vacuum_error))
     }
 
     pub fn has_savepoints(&self) -> bool {
