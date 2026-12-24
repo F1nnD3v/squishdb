@@ -23,6 +23,7 @@ import tempfile
 import xml.etree.ElementTree as ET
 
 from result_check import require_verified
+from update_charts import load_throughput, warm
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BENCH_DIR = os.path.join(ROOT, "benchmarks")
@@ -251,8 +252,8 @@ def build_social_preview_html(v2: dict, industry: dict, tp: dict) -> str:
         },
     ]
 
-    gb_sq_ms = v2["analytics"]["sqlite_ms"]
-    gb_sh_ms = v2["analytics"]["squish_ms"]
+    gb_sq_ms = warm(v2["analytics"], "sqlite")["median"]
+    gb_sh_ms = warm(v2["analytics"], "squish")["median"]
     gb_speedup = gb_sq_ms / gb_sh_ms
 
     bulk_rps = tp["bulk_pax_checkpoint_rps"]
@@ -814,8 +815,7 @@ def main():
     require_verified(v2)
     with open(os.path.join(bench_dir, "industry_results.json"), "r", encoding="utf-8") as f:
         industry = json.load(f)
-    with open(os.path.join(bench_dir, "throughput_results.json"), "r", encoding="utf-8") as f:
-        tp = json.load(f)
+    tp = load_throughput(os.path.join(bench_dir, "throughput_results.json"))
 
     os.makedirs(ASSETS_DIR, exist_ok=True)
 

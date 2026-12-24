@@ -780,11 +780,12 @@ python3 benchmarks/vacuum_memory.py
 
 python3 benchmarks/compare_sqlite.py balanced
 python3 benchmarks/compare_industry.py
-python3 benchmarks/bench_v2.py
+python3 benchmarks/bench_v2.py          # add --smoke for a short run
 python3 benchmarks/test_bench_verification.py
+python3 benchmarks/test_latency.py
 ```
 
-`bench_v2.py` compares every query value with SQLite after the timed runs. It exits nonzero on a mismatch and names the query, key, column, and both values. It also writes Parquet and SquishDB files in original and clustered row order, and exits nonzero if a file holds different rows or a different order.
+`bench_v2.py` compares every query value with SQLite after the timed runs. It exits nonzero on a mismatch and names the query, key, column, and both values. It also writes Parquet and SquishDB files in original and clustered row order, and exits nonzero if a file holds different rows or a different order. [BENCHMARKS.md](BENCHMARKS.md) explains the smoke run, the full comparison and the report format.
 
 ## Troubleshooting
 

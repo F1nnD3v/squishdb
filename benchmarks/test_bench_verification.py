@@ -1,7 +1,7 @@
 """
 Checks that bench_v2.py rejects wrong SquishDB results.
 
-Each end-to-end case runs bench_v2.main() in a child process under `python -O`, with one
+Each end-to-end case runs a bench_v2.py smoke run in a child process under `python -O`, with one
 fault injected into the SquishDB side. Row counts stay equal to SQLite in every case.
 Needs `cargo build --release` and pyarrow.
 """
@@ -20,11 +20,11 @@ import bench_v2  # noqa: E402
 from compare_sqlite import COL_INT, COL_REAL, COL_TEXT  # noqa: E402
 from result_check import ROW_ORDER_FIELDS, ResultMismatch, require_verified, verify_descending, verify_rows  # noqa: E402
 
-# Skips the clustering benchmark and redirects v2_results.json to a temporary directory.
+# Skips the clustering benchmark and redirects smoke_results.json to a temporary directory.
 DRIVER = """
 import os, sys
 import bench_v2, verify_real_dataset
-bench_v2.run_clustering_bench = lambda: []
+bench_v2.run_clustering_bench = lambda size: []
 bench_v2.__file__ = os.path.join(sys.argv[1], "bench_v2.py")
 real_pack = bench_v2.pack_stream
 real_query = verify_real_dataset.RpcClient.query
@@ -35,7 +35,7 @@ def corrupt_rows(target, change):
     bench_v2.pack_stream = pack
 
 {fault}
-bench_v2.main()
+bench_v2.main(["--smoke"])
 """
 
 WRONG_SUM = """
@@ -74,7 +74,7 @@ class BenchV2RejectsWrongResults(unittest.TestCase):
                 capture_output=True,
                 text=True,
             )
-            return proc, os.path.exists(os.path.join(tmp, "v2_results.json"))
+            return proc, os.path.exists(os.path.join(tmp, "smoke_results.json"))
 
     def assert_rejected(self, fault, *diagnostics):
         proc, wrote_results = self.run_bench(fault)
@@ -151,12 +151,14 @@ class ResultCheck(unittest.TestCase):
         case = dict.fromkeys(ROW_ORDER_FIELDS, 1)
         labels = ("Multi-Device IoT (150k)", "JSON Logs (80k)", "E-Commerce (100k)")
         clustering = [{"label": label, **case} for label in labels]
-        require_verified({"verified": True, "clustering": clustering})
-        rejected = [{"clustering": clustering}, {"verified": True}]
-        rejected += [{"verified": True, "clustering": clustering[:i] + clustering[i + 1 :]} for i in range(3)]
+        full = {"verified": True, "run": {"mode": "full"}}
+        require_verified({**full, "clustering": clustering})
+        rejected = [{**full, "verified": False, "clustering": clustering}, full]
+        rejected += [{**full, "run": run, "clustering": clustering} for run in ({}, {"mode": "smoke"})]
+        rejected += [{**full, "clustering": clustering[:i] + clustering[i + 1 :]} for i in range(3)]
         for field in ROW_ORDER_FIELDS:
             stale = {k: v for k, v in clustering[1].items() if k != field}
-            rejected.append({"verified": True, "clustering": [clustering[0], stale, clustering[2]]})
+            rejected.append({**full, "clustering": [clustering[0], stale, clustering[2]]})
         for v2 in rejected:
             with self.subTest(v2=v2), self.assertRaises(SystemExit):
                 require_verified(v2)
@@ -187,7 +189,7 @@ class RowOrder(unittest.TestCase):
     CLUSTERED_IDS = [11, 4, 8, 7, 12, 3, 6, 10, 1, 5, 9, 2]
 
     def compare(self):
-        return bench_v2.compare_row_orders("fixture", "t", self.COLS, self.ROWS, "city,ts")
+        return bench_v2.compare_row_orders("fixture", "t", self.COLS, self.ROWS, "city,ts", 1)
 
     def test_all_four_files_hold_the_fixture_in_the_intended_order(self):
         arrow = bench_v2.rows_to_arrow_table(self.COLS, self.ROWS)
