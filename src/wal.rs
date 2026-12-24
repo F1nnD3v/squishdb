@@ -1,11 +1,12 @@
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
+use crate::fault::{self, Point};
 use crate::index::IndexKind;
 use crate::storage::{
     read_check_constraint, read_col_def, read_foreign_key, write_check_constraint, write_col_def,
-    write_foreign_key,
+    write_foreign_key, Superblock, FORMAT_VERSION_V4,
 };
 use crate::types::{
     read_str, read_u8, read_uvarint, read_zigzag_varint, write_str, write_uvarint,
@@ -481,7 +482,7 @@ enum RawFrame<'a> {
     Damaged,
 }
 
-fn parse_frame(raw: &[u8], pos: usize) -> RawFrame<'_> {
+fn parse_frame(raw: &[u8], pos: usize, format_version: u32) -> RawFrame<'_> {
     if raw.len().saturating_sub(pos) < 20 {
         return RawFrame::Incomplete;
     }
@@ -499,7 +500,11 @@ fn parse_frame(raw: &[u8], pos: usize) -> RawFrame<'_> {
     let mut hasher = crc32fast::Hasher::new();
     hasher.update(&raw[pos..pos + 16]);
     hasher.update(payload);
-    if hasher.finalize() != expected_crc {
+    // v0.4 checksummed the payload only. A v4 file can hold frames of both kinds, because
+    // commits before the upgrade checkpoint append to the same WAL.
+    let v4_frame =
+        format_version == FORMAT_VERSION_V4 && crc32fast::hash(payload) == expected_crc;
+    if hasher.finalize() != expected_crc && !v4_frame {
         return RawFrame::Damaged;
     }
     RawFrame::Complete {
@@ -546,11 +551,12 @@ pub(crate) struct WalInspection {
 /// Classifies every byte of a WAL against the main file's generation.
 /// An unfinished last frame was never committed. A bad frame with a valid frame after it, or a
 /// frame that is all there but fails its CRC32, is damage: recovery would drop that transaction.
-pub(crate) fn inspect_wal(raw: &[u8], current_gen: u64) -> WalInspection {
+pub(crate) fn inspect_wal(raw: &[u8], db: &Superblock) -> WalInspection {
+    let current_gen = db.generation;
     let mut out = WalInspection::default();
     let mut pos = 0usize;
     while pos < raw.len() {
-        let incomplete = match parse_frame(raw, pos) {
+        let incomplete = match parse_frame(raw, pos, db.version) {
             RawFrame::Complete {
                 base_generation,
                 payload,
@@ -580,7 +586,7 @@ pub(crate) fn inspect_wal(raw: &[u8], current_gen: u64) -> WalInspection {
         };
         let later_live_frame = (pos + 1..raw.len().saturating_sub(19)).find(|&p| {
             &raw[p..p + 4] == WAL_MAGIC
-                && matches!(parse_frame(raw, p),
+                && matches!(parse_frame(raw, p, db.version),
                     RawFrame::Complete { base_generation, .. } if base_generation >= current_gen)
         });
         // Nothing here is replayed when the frames before the damage are stale.
@@ -606,6 +612,11 @@ pub struct WalFile {
     file: Option<File>,
     read_only: bool,
     scratch: Vec<u8>,
+    /// Length to cut the file back to before the next append. Set when a commit
+    /// failed and its bytes could not be removed.
+    rollback_to: Option<u64>,
+    /// The directory entry of a new WAL is not known to be durable.
+    dir_unsynced: bool,
 }
 
 impl WalFile {
@@ -624,14 +635,14 @@ impl WalFile {
             .create(true)
             .truncate(false)
             .open(&path)?;
-        if !existed {
-            crate::lock::sync_parent_dir(&path);
-        }
+        let dir_unsynced = !existed && crate::lock::try_sync_parent_dir(&path).is_err();
         Ok(WalFile {
             path,
             file: Some(file),
             read_only: false,
             scratch: Vec::new(),
+            rollback_to: None,
+            dir_unsynced,
         })
     }
 
@@ -647,20 +658,23 @@ impl WalFile {
             file,
             read_only: true,
             scratch: Vec::new(),
+            rollback_to: None,
+            dir_unsynced: false,
         })
     }
 
-    pub fn read_frames(&mut self, current_gen: u64) -> Result<Vec<WalFrame>> {
-        let (frames, _) = self.read_frames_from(current_gen, 0)?;
+    pub fn read_frames(&mut self, db: &Superblock) -> Result<Vec<WalFrame>> {
+        let (frames, _) = self.read_frames_from(db, 0)?;
         Ok(frames)
     }
 
     /// Reads valid WAL frames starting at byte offset `start_offset`, returning `(frames, new_offset)`.
     pub fn read_frames_from(
         &mut self,
-        current_gen: u64,
+        db: &Superblock,
         start_offset: u64,
     ) -> Result<(Vec<WalFrame>, u64)> {
+        let current_gen = db.generation;
         let f = match self.file.as_mut() {
             Some(f) => f,
             None => return Ok((Vec::new(), start_offset)),
@@ -679,7 +693,7 @@ impl WalFile {
             base_generation,
             payload,
             end,
-        } = parse_frame(&raw, pos)
+        } = parse_frame(&raw, pos, db.version)
         {
             if base_generation > current_gen {
                 return Err(generation_ahead(base_generation, current_gen));
@@ -695,6 +709,8 @@ impl WalFile {
         Ok((frames, start_offset + pos as u64))
     }
 
+    /// Appends one commit. After an error the frame is gone from the file, unless
+    /// `Error::is_commit_outcome_unknown` returns true.
     pub fn append_frame(&mut self, base_generation: u64, ops: &[WalOp], sync: bool) -> Result<()> {
         if self.read_only {
             return Err(Error::Sql("Cannot write to read-only database".into()));
@@ -727,18 +743,50 @@ impl WalFile {
                 "WAL file handle is closed",
             ))
         })?;
+        if sync && self.dir_unsynced {
+            crate::lock::try_sync_parent_dir(&self.path)?;
+            self.dir_unsynced = false;
+        }
+        if let Some(len) = self.rollback_to {
+            Self::cut_back(f, len, sync)?;
+            self.rollback_to = None;
+        }
         let pre_len = f.seek(SeekFrom::End(0))?;
-        if let Err(e) = f.write_all(&self.scratch) {
-            let _ = f.set_len(pre_len);
+        let mut res = fault::write_all(Point::WalAppend, f, &self.scratch);
+        if sync && res.is_ok() {
+            res = fault::sync(Point::WalSync, f);
+        }
+        if let Err(e) = res {
+            if Self::cut_back(f, pre_len, sync).is_err() {
+                self.rollback_to = Some(pre_len);
+                return Err(Error::commit_outcome_unknown(e));
+            }
             return Err(Error::Io(e));
         }
-        if sync {
-            if let Err(e) = f.sync_data() {
-                let _ = f.set_len(pre_len);
-                return Err(Error::Io(e));
-            }
-        }
         Ok(())
+    }
+
+    fn cut_back(f: &File, len: u64, sync: bool) -> std::io::Result<()> {
+        fault::step(Point::WalRollback, || {
+            if f.metadata()?.len() > len {
+                f.set_len(len)?;
+            }
+            // The failed frame may already be on disk, so the cut needs its own sync.
+            if sync {
+                f.sync_data()?;
+            }
+            Ok(())
+        })
+    }
+
+    pub(crate) fn has_failed_commit(&self) -> bool {
+        self.rollback_to.is_some()
+    }
+
+    /// Keeps the bytes of a failed commit. MVCC re-reads the WAL under the commit
+    /// lock instead, because another process may have appended after them.
+    pub(crate) fn cancel_rollback(&mut self) {
+        self.rollback_to = None;
     }
 
     pub fn truncate(&mut self) -> Result<()> {
@@ -752,7 +800,7 @@ impl WalFile {
         if let Some(f) = self.file.as_mut() {
             let cur = f.metadata()?.len();
             if cur > offset || offset == 0 {
-                f.set_len(offset)?;
+                fault::step(Point::WalTruncate, || f.set_len(offset))?;
                 f.seek(SeekFrom::Start(offset))?;
                 f.sync_data()?;
             }

@@ -1,9 +1,10 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::OpenOptions;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
+use crate::fault::{self, Point};
 use crate::lock::OsFileLock;
 use crate::sql::{execute_statement, parse_sql, parse_sql_with_params, Statement};
 use crate::storage::StorageFile;
@@ -246,6 +247,9 @@ struct MvccMeta {
     active_snapshots: usize,
     wal_offset: u64,
     mvcc_log_offset: u64,
+    /// Version of the first log record. `VACUUM` writes a new log, which may grow past
+    /// `mvcc_log_offset` before this process looks again. A changed version shows that.
+    mvcc_log_base: Option<u64>,
 }
 
 struct MvccCoordinator {
@@ -321,14 +325,23 @@ fn read_mvcc_log_from(
     Ok((entries, effective_start + pos as u64, saw_vacuum))
 }
 
-fn append_mvcc_log_record(
-    log_path: &Path,
-    truncate_to: u64,
-    version: u64,
-    flags: u8,
-    ws: &WriteSet,
-    sync: bool,
-) -> Result<u64> {
+/// Version of the first record in the MVCC log, if there is one.
+fn read_mvcc_log_base(log_path: &Path) -> Result<Option<u64>> {
+    let mut head = [0u8; 12];
+    match OpenOptions::new().read(true).open(log_path) {
+        Ok(mut f) => match f.read_exact(&mut head) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+            Err(e) => return Err(e.into()),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    }
+    Ok((&head[0..4] == MVCC_LOG_MAGIC)
+        .then(|| u64::from_le_bytes(head[4..12].try_into().unwrap())))
+}
+
+fn encode_mvcc_log_record(version: u64, flags: u8, ws: &WriteSet) -> Result<Vec<u8>> {
     let mut frame = Vec::with_capacity(64);
     frame.resize(21, 0);
     ws.write_binary(&mut frame);
@@ -341,7 +354,40 @@ fn append_mvcc_log_record(
     frame[12] = flags;
     frame[13..17].copy_from_slice(&payload_len_u32.to_le_bytes());
     frame[17..21].copy_from_slice(&crc.to_le_bytes());
+    Ok(frame)
+}
 
+/// Replaces the log with one `VACUUM` barrier record. The rename keeps the old log
+/// readable until the new one is complete.
+fn replace_mvcc_log(log_path: &Path, version: u64, sync: bool) -> Result<u64> {
+    let frame = encode_mvcc_log_record(version, MVCC_FLAG_VACUUM, &WriteSet::default())?;
+    let tmp = mvcc_sidecar_path(log_path, ".tmp");
+    let res = (|| {
+        let mut f = std::fs::File::create(&tmp)?;
+        fault::write_all(Point::MvccLogWrite, &mut f, &frame)?;
+        if sync {
+            fault::sync(Point::MvccLogSync, &f)?;
+        }
+        drop(f);
+        fault::step(Point::MvccLogReplace, || {
+            crate::lock::atomic_replace_file(&tmp, log_path)
+        })
+    })();
+    if let Err(e) = res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    Ok(frame.len() as u64)
+}
+
+fn append_mvcc_log_record(
+    log_path: &Path,
+    truncate_to: u64,
+    version: u64,
+    ws: &WriteSet,
+    sync: bool,
+) -> Result<u64> {
+    let frame = encode_mvcc_log_record(version, 0, ws)?;
     let mut f = OpenOptions::new()
         .read(true)
         .write(true)
@@ -355,12 +401,12 @@ fn append_mvcc_log_record(
         f.set_len(truncate_to)?;
     }
     let write_pos = f.seek(SeekFrom::Start(truncate_to.min(cur_len)))?;
-    if let Err(e) = f.write_all(&frame) {
+    if let Err(e) = fault::write_all(Point::MvccLogWrite, &mut f, &frame) {
         let _ = f.set_len(write_pos);
         return Err(e.into());
     }
     if sync {
-        f.sync_data()?;
+        fault::sync(Point::MvccLogSync, &f)?;
     }
     Ok(write_pos + frame.len() as u64)
 }
@@ -383,8 +429,10 @@ impl MvccCoordinator {
     ) -> Result<()> {
         let log_len = self.mvcc_log_len();
         let mut saw_vacuum = false;
-        if log_len != meta.mvcc_log_offset {
-            let reset = log_len < meta.mvcc_log_offset;
+        let log_base = read_mvcc_log_base(&self.mvcc_log_path)?;
+        let replaced = meta.mvcc_log_base.is_some() && log_base != meta.mvcc_log_base;
+        if log_len != meta.mvcc_log_offset || replaced {
+            let reset = replaced || log_len < meta.mvcc_log_offset;
             let start = if reset {
                 meta.history.clear();
                 meta.committed_version = 0;
@@ -414,6 +462,7 @@ impl MvccCoordinator {
                 meta.oldest_retained_version = 1;
             }
             meta.mvcc_log_offset = new_off;
+            meta.mvcc_log_base = log_base;
         }
         db.sync_from_disk_mvcc(&mut meta.wal_offset, saw_vacuum, allow_wal_truncate)?;
         #[cfg(windows)]
@@ -421,8 +470,27 @@ impl MvccCoordinator {
         Ok(())
     }
 
+    /// Compacts the database and then the MVCC log. The caller holds the exclusive commit and
+    /// snapshot locks, so no process has a snapshot that needs the old history.
+    fn vacuum_locked(&self, db: &mut Database, meta: &mut MvccMeta) -> Result<()> {
+        db.vacuum()?;
+        #[cfg(windows)]
+        db.close_idle_storage_handle();
+        meta.wal_offset = db.wal_file_len();
+        let new_ver = meta.committed_version + 1;
+        // The old log stays correct if this fails, and the next `VACUUM` compacts it.
+        if let Ok(off) = replace_mvcc_log(&self.mvcc_log_path, new_ver, db.sync_wal_enabled()) {
+            meta.history.clear();
+            meta.oldest_retained_version = new_ver;
+            meta.committed_version = new_ver;
+            meta.mvcc_log_offset = off;
+            meta.mvcc_log_base = Some(new_ver);
+        }
+        Ok(())
+    }
+
     fn needs_disk_sync(&self, db: &Database, meta: &MvccMeta) -> bool {
-        if self.mvcc_log_len() != meta.mvcc_log_offset {
+        if db.needs_reopen() || self.mvcc_log_len() != meta.mvcc_log_offset {
             return true;
         }
         if db.wal_file_len() != meta.wal_offset {
@@ -468,6 +536,7 @@ impl SharedDatabase {
         #[cfg(windows)]
         db.close_idle_storage_handle();
 
+        let mvcc_log_base = read_mvcc_log_base(&mvcc_log_path)?;
         let (entries, mvcc_log_offset, _) = read_mvcc_log_from(&mvcc_log_path, 0)?;
         let mut committed_version = 1u64;
         let mut oldest_retained_version = 1u64;
@@ -503,6 +572,7 @@ impl SharedDatabase {
                     active_snapshots: 0,
                     wal_offset,
                     mvcc_log_offset,
+                    mvcc_log_base,
                 }),
             }),
         })
@@ -569,26 +639,7 @@ impl SharedDatabase {
         };
 
         self.inner.sync_from_disk_locked(&mut db, &mut meta, true)?;
-        db.vacuum()?;
-        #[cfg(windows)]
-        db.close_idle_storage_handle();
-        meta.wal_offset = db.wal_file_len();
-        // Compact -mvcc.log at vacuum barrier (zero active snapshots across all processes)
-        // by truncating to 0 and writing a single vacuum barrier record with monotonic version.
-        let new_ver = meta.committed_version + 1;
-        let new_off = append_mvcc_log_record(
-            &self.inner.mvcc_log_path,
-            0,
-            new_ver,
-            MVCC_FLAG_VACUUM,
-            &WriteSet::default(),
-            db.sync_wal_enabled(),
-        )?;
-        meta.history.clear();
-        meta.oldest_retained_version = new_ver;
-        meta.committed_version = new_ver;
-        meta.mvcc_log_offset = new_off;
-        Ok(())
+        self.inner.vacuum_locked(&mut db, &mut meta)
     }
 
     pub fn stats(&self) -> Result<DbStats> {
@@ -802,7 +853,7 @@ impl MvccConnection {
         let write_set = WriteSet::from_wal_ops(&ops);
 
         // Short critical section across threads AND OS processes:
-        // sync disk state -> validate conflicts -> apply atomically + append WAL -> append MVCC log.
+        // sync disk state -> validate conflicts -> apply in memory -> append MVCC log -> append WAL.
         let _commit_guard = self.coord.commit_lock.lock().unwrap();
         let _os_commit_guard =
             OsFileLock::acquire_blocking_path(self.coord.commit_lock_path.clone(), true)?;
@@ -827,34 +878,32 @@ impl MvccConnection {
             }
         }
 
-        let applied_ops = db.apply_mvcc_commit_ops(ops)?;
-        let final_write_set = WriteSet::from_wal_ops(&applied_ops);
-        let new_ver = meta.committed_version + 1;
-        let new_log_off = append_mvcc_log_record(
-            &self.coord.mvcc_log_path,
-            meta.mvcc_log_offset,
-            new_ver,
-            0,
-            &final_write_set,
-            db.sync_wal_enabled(),
-        )?;
-
-        meta.committed_version = new_ver;
-        meta.wal_offset = db.wal_file_len();
-        meta.mvcc_log_offset = new_log_off;
-        meta.history.push_back(CommittedTx {
-            version: new_ver,
-            write_set: final_write_set,
-        });
-        while meta.history.len() > MAX_COMMIT_HISTORY {
-            if let Some(evicted) = meta.history.pop_front() {
-                meta.oldest_retained_version = evicted.version;
+        // The log record goes first. If the process dies or the WAL append fails after it, other
+        // writers see at worst a conflict with a commit that never happened. The reverse order
+        // would leave a commit in the WAL that conflict detection does not know about.
+        let sync = db.sync_wal_enabled();
+        db.apply_mvcc_commit_ops(ops, |applied| {
+            let write_set = WriteSet::from_wal_ops(applied);
+            let version = meta.committed_version + 1;
+            meta.mvcc_log_offset = append_mvcc_log_record(
+                &self.coord.mvcc_log_path,
+                meta.mvcc_log_offset,
+                version,
+                &write_set,
+                sync,
+            )?;
+            meta.mvcc_log_base.get_or_insert(version);
+            meta.committed_version = version;
+            meta.history.push_back(CommittedTx { version, write_set });
+            while meta.history.len() > MAX_COMMIT_HISTORY {
+                if let Some(evicted) = meta.history.pop_front() {
+                    meta.oldest_retained_version = evicted.version;
+                }
             }
-        }
-        // Run auto-checkpoint only AFTER meta & mvcc.log are updated so commit metadata stays accurate.
-        if db.maybe_auto_checkpoint_mvcc().is_ok() {
-            meta.wal_offset = db.wal_file_len();
-        }
+            Ok(())
+        })?;
+        db.maybe_auto_checkpoint_mvcc();
+        meta.wal_offset = db.wal_file_len();
         #[cfg(windows)]
         db.close_idle_storage_handle();
         Ok(())
@@ -969,23 +1018,7 @@ impl MvccConnection {
                     if let Some((tbl, cols)) = table_sort {
                         db.set_cluster_by(&tbl, cols)?;
                     }
-                    db.vacuum()?;
-                    #[cfg(windows)]
-                    db.close_idle_storage_handle();
-                    meta.wal_offset = db.wal_file_len();
-                    let new_ver = meta.committed_version + 1;
-                    let new_off = append_mvcc_log_record(
-                        &self.coord.mvcc_log_path,
-                        0,
-                        new_ver,
-                        MVCC_FLAG_VACUUM,
-                        &WriteSet::default(),
-                        db.sync_wal_enabled(),
-                    )?;
-                    meta.history.clear();
-                    meta.oldest_retained_version = new_ver;
-                    meta.committed_version = new_ver;
-                    meta.mvcc_log_offset = new_off;
+                    self.coord.vacuum_locked(&mut db, &mut meta)?;
                     results.push(QueryResult::Message("Database vacuumed.".into()));
                 }
                 Statement::Backup { path: dest_path } => {

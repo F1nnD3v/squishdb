@@ -490,6 +490,8 @@ impl Snapshot {
                     r.catalog = if newest == Some(sb.generation) { "ok" } else { "fallback" };
                     found = Some((*i, sb.clone(), cat));
                 }
+                // Creation writes an empty generation 0 to both slots before the first commit.
+                Ok(_) if sb.generation == 0 => r.superblock_slots[*i] = "unused",
                 Ok(_) => r.superblock_slots[*i] = "fallback",
                 Err(e) if found.is_none() => r.problem(object, e.to_string()),
                 Err(e) => r.note(
@@ -509,7 +511,7 @@ impl Snapshot {
         r.generation = Some(sb.generation);
         r.superblock = Some(NAMES[active]);
 
-        let wal = self.check_wal(sb.generation, r);
+        let wal = self.check_wal(&sb, r);
 
         let tail = self.file_len.saturating_sub(sb.data_end_offset);
         for (i, s) in slots.iter().enumerate() {
@@ -558,12 +560,12 @@ impl Snapshot {
         Ok(Some(catalog))
     }
 
-    fn check_wal(&self, generation: u64, r: &mut CheckReport) -> WalInspection {
+    fn check_wal(&self, sb: &Superblock, r: &mut CheckReport) -> WalInspection {
         let Some(raw) = &self.wal else {
             r.wal = "absent";
             return WalInspection::default();
         };
-        let w = inspect_wal(raw, generation);
+        let w = inspect_wal(raw, sb);
         r.wal_live_frames = w.live_frames;
         r.wal_stale_frames = w.stale_frames;
         r.wal_discarded_tail_bytes = w.discarded_tail_bytes;

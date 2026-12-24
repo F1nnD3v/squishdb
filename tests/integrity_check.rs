@@ -170,6 +170,17 @@ fn supported_legacy_format_passes_without_an_upgrade() {
 }
 
 #[test]
+fn wal_written_by_v04_passes() {
+    let path = dir("v04-wal").join("db.sqdb");
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/format/v0.4.0-alpha.1-wal.sqdb");
+    std::fs::copy(&fixture, &path).unwrap();
+    std::fs::copy(wal_of(&fixture), wal_of(&path)).unwrap();
+    let r = assert_clean(&path);
+    assert_eq!((r.format_version, r.wal), (Some(4), "live"));
+    assert!(r.wal_live_frames > 0);
+}
+
+#[test]
 fn damaged_unqueried_column_is_found_in_full_mode() {
     let path = built("column");
     let (mut sf, cat) = StorageFile::open_readonly(&path).unwrap();
