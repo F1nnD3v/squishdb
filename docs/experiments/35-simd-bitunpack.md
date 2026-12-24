@@ -6,6 +6,8 @@ The old decoder moved one byte at a time into a 128-bit accumulator. On one kind
 
 ## How we measured
 
+We took the measurements at commit `8f858b7` on 2026-12-22, except for the section "Repeat on a newer base".
+
 - Intel Core Ultra 7 265K, Windows 11, rustc 1.88.0, release profile. Other jobs kept the CPU saturated.
 - The test table has 524,288 telemetry rows in pages of 16,384. Its columns are a device id, a timestamp in milliseconds with jitter, a decimal temperature, a battery level, a status code with 8 values and a firmware string.
 - Each query run opened a new `Database` with one worker thread, so nothing came from the cache. The old, new and AVX2 decoders took turns in the same process for 25 rounds.
@@ -41,6 +43,23 @@ The other storage settings, as the range of medians over the same eight queries:
 | `None` | 0.505 to 0.836 | 0.254 to 0.592 |
 
 In the clustered table the timestamps use no packed codec, so the timestamp range query does not change. That is the 0.997.
+
+## Repeat on a newer base
+
+On 2026-12-24 we ported the change to `dc6a388` and compared the old and new decoders again. We generated a new table of the same shape, with 524,288 rows in pages of 16,384, default compression and one worker thread. The two decoders took turns for 25 rounds and returned the same rows. The ratios compare CPU cycles. The times are medians of wall time on a busy machine, so read the ratios first.
+
+| Query | New / old, core 0 | Old to new, core 0 | New / old, core 3 | Old to new, core 3 |
+|---|---|---|---|---|
+| Filter on battery | 0.842 (0.747 to 0.908) | 6.72 to 4.60 ms | 0.470 (0.457 to 0.504) | 6.94 to 3.11 ms |
+| Filter on status code | 0.872 (0.825 to 1.032) | 5.58 to 8.40 ms | 0.584 (0.555 to 0.631) | 9.19 to 3.80 ms |
+| Timestamp range | 0.942 (0.751 to 1.135) | 0.35 to 0.32 ms | 0.735 (0.701 to 0.856) | 0.40 to 0.30 ms |
+| `SUM(battery)` | 0.614 (0.539 to 0.680) | 2.02 to 1.24 ms | 0.276 (0.266 to 0.298) | 4.76 to 1.29 ms |
+| `AVG(temp)` | 0.668 (0.635 to 0.792) | 2.18 to 1.56 ms | 0.377 (0.358 to 0.394) | 6.03 to 2.14 ms |
+| `GROUP BY device_id` | 0.836 (0.756 to 0.938) | 13.13 to 9.02 ms | 0.579 (0.558 to 0.605) | 18.88 to 9.69 ms |
+| `GROUP BY` firmware text | 0.775 (0.735 to 0.848) | 8.50 to 4.85 ms | 0.437 (0.404 to 0.489) | 13.79 to 5.11 ms |
+| `GROUP BY TIME_BUCKET` | 0.862 (0.741 to 0.991) | 19.50 to 17.62 ms | 0.602 (0.559 to 0.631) | 30.28 to 16.72 ms |
+
+The status code filter on core 0 used fewer cycles but had a longer median wall time in this run. We did not repeat the AVX2 comparison inside whole queries.
 
 ## Every width
 
@@ -86,7 +105,7 @@ The prototype checks for AVX2 at run time, unpacks groups of eight values for wi
 - At 16,384 values per call it is 1.3 to 7 times as fast as the new scalar loop in the table above, and mostly 2.5 to 4.5 times. Whole queries gain far less, because unpacking is now a small part of them. AVX2 / new is 0.93 to 1.00 at the default compression and 0.81 to 0.97 with no compression.
 - `MAX(x)` got slower at width 2 (1.48 on core 0, 1.71 on core 3) and at width 3 (1.16 and 1.13). We did not look for the cause.
 - At 8 values per call it runs at 0.86 to 0.92 of the scalar speed, which is the cost of the CPU check and setup. At 64 values it runs at 0.26 to 0.98, because its setup and its separate tail buffer cost more than the few groups it unpacks.
-- The release binary was 3,644,416 bytes before this change and is 3,644,928 bytes now. AVX2 added 1,536 bytes to an earlier version of the scalar decoder.
+- The release binary was 3,644,416 bytes before this change and 3,644,928 bytes after it. At `dc6a388` both are 4,189,184 bytes. AVX2 added 1,536 bytes to an earlier version of the scalar decoder.
 - It needs `unsafe` code for one architecture, and ARM and WebAssembly would still run the scalar loop.
 
 Look at this again if queries over uncompressed files become the common case. That is where AVX2 saved the most, 19 percent of `SUM(battery)`.
