@@ -17,6 +17,7 @@ use std::rc::Rc;
 use crate::index::{cmp_key_tuple, BTreeLeafEntry, IndexEntry, INDEX_BLOCK_ENTRIES};
 use crate::parallel::ParallelPool;
 use crate::pax::{encode_pax_page, CompressionProfile};
+use crate::shared::HotRows;
 use crate::storage::{read_pax_page_from_file, Catalog, PageMeta, StorageFile, TableEntry};
 use crate::types::{
     read_uvarint, read_zigzag_varint, write_uvarint, write_zigzag_varint, Error, Result, Row,
@@ -56,7 +57,7 @@ use tests::{budget_bytes, step};
 pub(crate) struct Source<'a> {
     pub path: &'a Path,
     pub catalog: &'a Catalog,
-    pub hot: &'a HashMap<String, Vec<Row>>,
+    pub hot: &'a HashMap<String, HotRows>,
     pub pool: &'a ParallelPool,
     pub page_rows: usize,
     pub profile: CompressionProfile,
@@ -80,11 +81,8 @@ pub(crate) fn rebuild(src: &Source, out: &mut StorageFile, catalog: &mut Catalog
 
     for table in &src.catalog.tables {
         let schema = &table.schema;
-        let hot = src
-            .hot
-            .get(&schema.name.to_ascii_lowercase())
-            .map(Vec::as_slice)
-            .unwrap_or_default();
+        let hot = src.hot.get(&schema.name.to_ascii_lowercase());
+        let hot = hot.into_iter().flat_map(|h| h.iter());
         let mut pages = PageBuilder {
             src,
             schema,
@@ -103,9 +101,9 @@ pub(crate) fn rebuild(src: &Source, out: &mut StorageFile, catalog: &mut Catalog
             pages: Vec::new(),
         };
 
-        let live: Vec<&PageMeta> = table.pages.iter().filter(|p| p.live_rows() > 0).collect();
+        let live: Vec<&PageMeta> = table.pages.iter().map(|p| &**p).filter(|p| p.live_rows() > 0).collect();
         if let Some(ordered) = pages_in_rowid_order(schema, &live) {
-            let mut hot: Vec<&Row> = hot.iter().collect();
+            let mut hot: Vec<&Row> = hot.collect();
             hot.sort_by_key(|r| r.rowid);
             let mut hot = hot.into_iter().peekable();
             for_each_page(src, schema, &ordered, budget, |mut rows| {
@@ -137,12 +135,12 @@ pub(crate) fn rebuild(src: &Source, out: &mut StorageFile, catalog: &mut Catalog
         pages.flush()?;
         catalog.tables.push(TableEntry {
             schema: schema.clone(),
-            pages: pages.pages,
-        });
+            pages: pages.pages.into_iter().map(Into::into).collect(),
+        }.into());
     }
 
     for ix in indexes {
-        catalog.indexes.push(ix.finish(out, src.profile)?);
+        catalog.indexes.push(ix.finish(out, src.profile)?.into());
     }
     step(Step::Built)
 }

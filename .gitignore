@@ -7,7 +7,7 @@
 *.sqdb-wal
 *.sqdb.lock
 *.sqdb.vacuum
-*.sqdb.backup_tmp
+*.backup_tmp
 *.sqlite
 *.db
 *.sqdb.vacuum-sort-*
@@ -43,3 +43,7 @@ bindings/cpp/example.exe
 
 # WebAssembly demo build output
 demo/wasm/squishdb.wasm
+
+# File-format fixtures are committed
+!tests/fixtures/format/*.sqdb
+!tests/fixtures/format/*.sqdb-wal

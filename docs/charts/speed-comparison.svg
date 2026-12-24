@@ -33,25 +33,25 @@
   <line class="grid" x1="625.0" y1="50" x2="625.0" y2="148" />
 
   <text class="axis" x="205" y="162" text-anchor="middle">0 ms</text>
-  <text class="axis" x="373.0" y="162" text-anchor="middle">12 ms</text>
-  <text class="axis" x="541.0" y="162" text-anchor="middle">24 ms</text>
-  <text class="axis" x="625.0" y="162" text-anchor="middle">30 ms</text>
+  <text class="axis" x="373.0" y="162" text-anchor="middle">10 ms</text>
+  <text class="axis" x="541.0" y="162" text-anchor="middle">20 ms</text>
+  <text class="axis" x="625.0" y="162" text-anchor="middle">25 ms</text>
 
   <!-- GROUP BY -->
   <text class="label" x="24" y="70">GROUP BY + aggregates</text>
   <text class="sub" x="24" y="85">100k rows (parallel)</text>
-  <rect class="bar-sqlite" x="205" y="57" width="281.9" height="13" rx="2" />
-  <text class="val" x="493.4" y="68">20.14 ms</text>
-  <rect class="bar-squish" x="205" y="74" width="32.1" height="13" rx="2" />
-  <text class="val-sq" x="243.6" y="85">2.30 ms (8.77x faster)</text>
+  <rect class="bar-sqlite" x="205" y="57" width="332.4" height="13" rx="2" />
+  <text class="val" x="543.9" y="68">19.78 ms</text>
+  <rect class="bar-squish" x="205" y="74" width="28.3" height="13" rx="2" />
+  <text class="val-sq" x="239.8" y="85">1.68 ms (11.75x faster)</text>
 
   <!-- UUID lookups -->
   <text class="label" x="24" y="121">200 random UUID lookups</text>
   <text class="sub" x="24" y="136">40k rows, B-tree indexed</text>
-  <rect class="bar-sqlite" x="205" y="108" width="30.7" height="13" rx="2" />
-  <text class="val" x="242.2" y="119">2.19 ms</text>
-  <rect class="bar-squish" x="205" y="125" width="362.7" height="13" rx="2" />
-  <text class="val-sq" x="574.2" y="136">25.91 ms (11.82x slower)</text>
+  <rect class="bar-sqlite" x="205" y="108" width="32.8" height="13" rx="2" />
+  <text class="val" x="244.3" y="119">1.95 ms</text>
+  <rect class="bar-squish" x="205" y="125" width="316.4" height="13" rx="2" />
+  <text class="val-sq" x="527.9" y="136">18.83 ms (9.64x slower)</text>
 
   <line class="sep" x1="24" y1="178" x2="736" y2="178" />
 
@@ -73,18 +73,18 @@
   <text class="axis" x="625" y="342" text-anchor="middle">10M</text>
 
   <text class="label" x="24" y="238">Single-row fsync</text>
-  <rect class="bar-rate" x="205" y="226" width="165.9" height="14" rx="2" />
-  <text class="val-blue" x="377.4" y="237">9,443 rows/s</text>
+  <rect class="bar-rate" x="205" y="226" width="171.2" height="14" rx="2" />
+  <text class="val-blue" x="382.7" y="237">10,919 rows/s</text>
 
   <text class="label" x="24" y="264">Single-row buffered</text>
-  <rect class="bar-rate" x="205" y="252" width="312.3" height="14" rx="2" />
-  <text class="val-blue" x="523.8" y="263">521,942 rows/s</text>
+  <rect class="bar-rate" x="205" y="252" width="322.7" height="14" rx="2" />
+  <text class="val-blue" x="534.2" y="263">694,365 rows/s</text>
 
   <text class="label" x="24" y="290">Batched 1k/tx (fsync)</text>
-  <rect class="bar-rate" x="205" y="278" width="304.2" height="14" rx="2" />
-  <text class="val-blue" x="515.7" y="289">417,771 rows/s</text>
+  <rect class="bar-rate" x="205" y="278" width="302.0" height="14" rx="2" />
+  <text class="val-blue" x="513.5" y="289">394,090 rows/s</text>
 
   <text class="label" x="24" y="316">Bulk PAX-v4 + parallel cp</text>
-  <rect class="bar-squish" x="205" y="304" width="354.4" height="14" rx="2" />
-  <text class="val-sq" x="565.9" y="315">1,655,961 rows/s</text>
+  <rect class="bar-squish" x="205" y="304" width="366.2" height="14" rx="2" />
+  <text class="val-sq" x="577.7" y="315">2,285,597 rows/s</text>
 </svg>

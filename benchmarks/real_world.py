@@ -86,6 +86,7 @@ except ImportError:
 
 import squishdb  # noqa: E402  (bindings/python, loads target/release/libsquishdb)
 from compare_sqlite import COL_INT, COL_REAL, COL_TEXT, SQUISH_BIN, pack_stream  # noqa: E402
+from result_check import floats_close  # noqa: E402
 
 REQUIRED_ENGINES = ("sqlite", "duckdb", "squishdb")
 COMPARE_ENGINES = ("duckdb", "squishdb")
@@ -392,7 +393,7 @@ def results_match(a: list, b: list) -> bool:
                     y, (int, float, decimal.Decimal)
                 ):
                     return False
-                elif not math.isclose(float(x), float(y), rel_tol=1e-9, abs_tol=1e-6):
+                elif not floats_close(float(x), float(y)):
                     return False
             elif x != y:
                 return False

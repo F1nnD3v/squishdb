@@ -317,7 +317,7 @@ impl<'a> JsonParser<'a> {
     }
 }
 
-fn json_escape(s: &str, out: &mut String) {
+pub(crate) fn json_escape(s: &str, out: &mut String) {
     out.push('"');
     for ch in s.chars() {
         match ch {

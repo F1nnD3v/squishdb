@@ -178,16 +178,30 @@ fn corrupt(rng: &mut Rng, bytes: &mut Vec<u8>) -> String {
 }
 
 /// Opens and reads a corrupted copy. Returns Err(description) on a bug.
-fn check(path: &Path, expected: &[Vec<String>]) -> Result<&'static str, String> {
+/// `verified_states` are the row sets allowed when the integrity check verifies the copy.
+fn check(path: &Path, expected: &[Vec<String>], verified_states: &[Vec<String>]) -> Result<&'static str, String> {
     *PANIC_MSG.lock().unwrap() = None;
     let r = panic::catch_unwind(AssertUnwindSafe(|| -> Result<&'static str, String> {
+        // The integrity check must not panic, change the files, or verify a file that reads wrong.
+        let read_files = || [path.to_path_buf(), sidecar(path, "-wal")].map(|f| std::fs::read(f).unwrap());
+        let before = read_files();
+        let verified = squishdb::check_database(path, true)
+            .map_or(false, |r| r.outcome() == squishdb::CheckOutcome::Verified);
+        if read_files() != before {
+            return Err("the integrity check changed a file".into());
+        }
         let mut db = match Database::open_with_options(path, opts()) {
             Ok(d) => d,
+            Err(e) if verified => return Err(format!("verified file does not open: {}", e)),
             Err(_) => return Ok("open error"),
         };
         match render_all(&mut db) {
+            Err(e) if verified => Err(format!("verified file does not read: {}", e)),
             Err(_) => Ok("read error"),
             Ok(rows) => {
+                if verified && !verified_states.contains(&rows) {
+                    return Err("verified file lost committed rows".into());
+                }
                 if expected.iter().any(|e| *e == rows) {
                     Ok("intact")
                 } else {
@@ -253,7 +267,9 @@ fn run(target_wal: bool) {
         std::fs::write(&work, &db_copy).unwrap();
         std::fs::write(sidecar(&work, "-wal"), &wal_copy).unwrap();
         let _ = std::fs::remove_file(sidecar(&work, ".lock"));
-        match check(&work, &allowed) {
+        // Damage to the main file never hides rows from a verified copy. A cut WAL may end early.
+        let verified_states = if target_wal { &allowed[..] } else { &allowed[..1] };
+        match check(&work, &allowed, verified_states) {
             Ok(kind) => *tally.entry(kind).or_insert(0usize) += 1,
             Err(msg) => {
                 let key: String = msg.split(" at ").last().unwrap_or(&msg).to_string();
