@@ -80,3 +80,19 @@ Do not seed a campaign with a real database. Mutated copies end up in the cache 
 - `execute_sql` opens a new database for each input, uses one worker and skips inputs that contain `BACKUP`. It finds panics, not wrong query results. `tests/sql_fuzz.rs` compares results.
 - No target covers CSV, Arrow or Parquet import, JSON-RPC, the C ABI or concurrent connections.
 - Inputs are at most 64 KiB.
+
+## Campaign of 2026-12-24
+
+This run used rustc 1.103.0-nightly, cargo-fuzz 0.13.2, seed 49 and a corpus from an earlier 20-minute round. It had overflow checks on and found no failure.
+
+| Target | Result | Elapsed | Executions | Edges covered |
+|---|---|---:|---:|---:|
+| `execute_sql` | completed | 1201 s | 94,563 | 13,712 of 131,109 (10.5%) |
+| `sqlite_import` | completed | 1201 s | 324,291 | 11,341 of 110,350 (10.3%) |
+| `decode_blocks` | completed | 1201 s | 308,665 | 3,600 of 13,328 (27.0%) |
+| `open_file` | completed | 1202 s | 2,037,665 | 3,542 of 130,540 (2.7%) |
+| `parse_sql` | completed | 1202 s | 2,405,317 | 3,449 of 13,042 (26.4%) |
+| `catalog` | completed | 1201 s | 7,162,497 | 1,173 of 3,376 (34.7%) |
+| `decode_column` | completed | 1201 s | 8,098,679 | 909 of 2,937 (30.9%) |
+
+The edge total counts all instrumented code linked into the target, including code that the target cannot call.
