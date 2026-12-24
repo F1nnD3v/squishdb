@@ -9,6 +9,7 @@ pub mod lock;
 pub mod mvcc;
 pub mod parallel;
 pub mod pax;
+mod retention;
 pub mod rpc;
 pub mod sql;
 pub mod sqlite_import;
@@ -4427,6 +4428,9 @@ impl Database {
         let idx = self
             .find_table_idx(table)
             .ok_or_else(|| Error::Schema(format!("No such table: '{}'", table)))?;
+        if let Some(count) = self.delete_by_zone_maps(idx, where_clause)? {
+            return Ok(count);
+        }
         let canonical = self.catalog.tables[idx].schema.name.clone();
 
         let matched = self.scan_filtered(table, where_clause, None)?;

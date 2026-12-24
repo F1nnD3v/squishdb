@@ -20,6 +20,7 @@ All notable changes to SquishDB are listed here. The format follows Keep a Chang
 
 ### Changed
 
+- `DELETE` with a single `<`, `<=`, `>`, or `>=` against a constant uses page zone maps. Pages where every row matches decode only their rowids, and mixed pages decode only the compared column and their rowids. Tables that foreign keys reference keep the full-row path.
 - File locks on targets without `flock` or `LockFileEx` use a path-keyed table inside the process, so the library compiles for wasm.
 
 ## [0.5.0-alpha.3] - 2026-12-17

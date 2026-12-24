@@ -356,6 +356,20 @@ Units are `'s'`, `'ms'`, `'us'`, and `'ns'`. Duration strings take a whole numbe
 
 Grouping by `TIME_BUCKET` uses the hash aggregate path, not the vectorized `GROUP BY`. Empty buckets do not appear in the output.
 
+#### Retention deletes
+
+`DELETE FROM t WHERE ts < <constant>` compares the cutoff with the minimum and maximum of `ts` on each page. `<=`, `>`, and `>=` work the same way, and the constant can be an expression such as `NOW('ms') - 30 * 86400000`, which SquishDB evaluates once per statement.
+
+| Page | What the delete reads |
+|---|---|
+| No row matches | Nothing |
+| Every row matches and `ts` has no `NULL` | Rowids |
+| Some rows match, or the page has no exact bounds | `ts` and rowids |
+
+Rows with a `NULL` timestamp stay. Other predicates, including two conditions joined with `AND`, read every column of each page that may match. So does a delete from a table that a foreign key references. Load rows in time order, or use `CLUSTER BY (ts)`, so that most pages are entirely expired or entirely kept.
+
+A delete does not shrink the file. It appends the deleted rowids to the WAL. The next checkpoint drops fully deleted pages from the catalog, and `VACUUM` rewrites the file without them and returns the space.
+
 ### Transactions and maintenance
 
 ```sql
