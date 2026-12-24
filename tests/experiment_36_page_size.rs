@@ -450,17 +450,25 @@ fn mixed_page_sizes_survive_writes_rollback_reopen_and_vacuum() {
 #[test]
 fn released_files_accept_other_page_sizes() {
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/format");
-    for name in ["v4-0.4.0-alpha.1", "v5-0.5.0-alpha.1", "v5-0.5.0-alpha.2", "v5-0.5.0-alpha.3-page4"] {
+    for name in [
+        "v0.4.0-alpha.1-wal",
+        "v0.5.0-alpha.1-wal",
+        "v0.5.0-alpha.2-wal",
+        "v0.5.0-alpha.3-wal",
+        "v0.5.0-alpha.3-page64",
+    ] {
         for page_rows in [3, 65_536] {
             let dir = Dir::new();
             let path = dir.file("t.sqdb");
             std::fs::copy(fixtures.join(format!("{name}.sqdb")), &path).unwrap();
-            std::fs::copy(fixtures.join(format!("{name}.sqdb-wal")), dir.file("t.sqdb-wal")).unwrap();
+            if name.ends_with("-wal") {
+                std::fs::copy(fixtures.join(format!("{name}.sqdb-wal")), dir.file("t.sqdb-wal")).unwrap();
+            }
 
             let mut db = open(&path, page_rows);
-            let mut want = dump(&mut db, "vals");
+            let mut want = dump(&mut db, "events");
             assert!(want.len() > 30, "{name}: {} rows", want.len());
-            let last = db.scan_all("vals").unwrap().into_iter().max_by_key(|r| r.rowid).unwrap();
+            let last = db.scan_all("events").unwrap().into_iter().max_by_key(|r| r.rowid).unwrap();
             let copy: Vec<Vec<Value>> = (1..=10)
                 .map(|n| {
                     let mut values = last.values.clone();
@@ -472,20 +480,20 @@ fn released_files_accept_other_page_sizes() {
                 let Value::Integer(id) = values[0] else { unreachable!() };
                 want.push(format!("{id} {values:?}"));
             }
-            db.insert_batch("vals", copy).unwrap();
+            db.insert_batch("events", copy).unwrap();
             let gone = want.remove(0);
             let id = gone.split(' ').next().unwrap();
-            assert_eq!(affected(&mut db, &format!("DELETE FROM vals WHERE id = {id};")), 1);
+            assert_eq!(affected(&mut db, &format!("DELETE FROM events WHERE id = {id};")), 1);
             drop(db);
 
             let mut db = open(&path, page_rows);
-            assert_eq!(dump(&mut db, "vals"), want, "{name} at {page_rows}");
+            assert_eq!(dump(&mut db, "events"), want, "{name} at {page_rows}");
             db.vacuum().unwrap();
             drop(db);
             let mut db = open_cold(&path);
-            assert_eq!(dump(&mut db, "vals"), want, "{name} at {page_rows} after VACUUM");
-            let vals = db.stats().unwrap().tables.into_iter().find(|t| t.name == "vals").unwrap();
-            assert_eq!(vals.page_count, want.len().div_ceil(page_rows));
+            assert_eq!(dump(&mut db, "events"), want, "{name} at {page_rows} after VACUUM");
+            let events = db.stats().unwrap().tables.into_iter().find(|t| t.name == "events").unwrap();
+            assert_eq!(events.page_count, want.len().div_ceil(page_rows));
         }
     }
 }
@@ -642,7 +650,7 @@ fn measure_page_sizes() {
                 for (op, (sql, want_rows)) in queries.iter().enumerate() {
                     let mut db = open_cold(&paths[v]);
                     let mut rows = timed(&mut res[v][op], || query(&mut db, sql));
-                    assert!(want_rows.is_none_or(|n| rows.len() == n), "{sql}: {} rows", rows.len());
+                    assert!(want_rows.unwrap_or(rows.len()) == rows.len(), "{sql}: {} rows", rows.len());
                     rows.sort_by_key(|r| format!("{:?}", r[0]));
                     // AVG adds in page order, so compare it rounded.
                     if op == 1 {
