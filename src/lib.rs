@@ -4361,7 +4361,7 @@ impl Database {
                 && (i.kind == IndexKind::BTree || i.columns.len() == 1)
         }) {
             Some(i) => i,
-            None => return Ok(None),
+            None => return self.fast_pk_point_lookup(t_idx, filter_col_idx, target_val, proj_cols),
         };
 
         let total_pages = self.catalog.tables[t_idx].pages.len();
@@ -4423,6 +4423,87 @@ impl Database {
         metrics.pages_scanned = unique_pids.len();
         metrics.pruned_by_index = total_pages.saturating_sub(unique_pids.len());
 
+        self.read_point_rows(
+            t_idx,
+            filter_col_idx,
+            target_val,
+            proj_cols,
+            matched_locs,
+            needs_hash_recheck,
+            metrics,
+        )
+        .map(Some)
+    }
+
+    /// Point lookup on the `INTEGER PRIMARY KEY`: finds the slot in the rowid chunks of the pages
+    /// whose rowid range holds the key.
+    fn fast_pk_point_lookup(
+        &mut self,
+        t_idx: usize,
+        pk_col: usize,
+        target_val: &Value,
+        proj_cols: &[Option<usize>],
+    ) -> Result<Option<(Vec<Vec<Value>>, ScanMetrics)>> {
+        let table = &self.catalog.tables[t_idx];
+        let id = match target_val {
+            Value::Integer(id) if table.schema.integer_pk_col() == Some(pk_col) => *id,
+            _ => return Ok(None),
+        };
+        let candidates: Vec<usize> = (0..table.pages.len())
+            .filter(|&i| {
+                let p = &table.pages[i];
+                p.live_rows() > 0 && p.min_rowid <= id && id <= p.max_rowid
+            })
+            .collect();
+        // `CLUSTER BY` and random keys make page ranges overlap. The parallel scan is faster
+        // when their rowids do not fit in the cache.
+        if candidates.len() > self.options.cache_pages {
+            return Ok(None);
+        }
+
+        let metrics = ScanMetrics {
+            total_pages: table.pages.len(),
+            pruned_by_zonemap: table.pages.len() - candidates.len(),
+            pages_scanned: candidates.len(),
+            ..Default::default()
+        };
+        let prev_hits = self.cache.hits;
+        let mut matched_locs: Vec<(u64, u32)> = Vec::new();
+        for p_i in candidates {
+            let storage = &mut self.storage;
+            let table = &self.catalog.tables[t_idx];
+            let page_meta = &table.pages[p_i];
+            let pid = page_meta.page_id;
+            let rowids = self.cache.get_or_load_col(pid, u32::MAX, || {
+                storage.read_pax_column(&table.schema, page_meta, None)
+            })?;
+            if let ColumnVector::Int64 { data, .. } = rowids {
+                let slots = data.iter().enumerate().filter(|&(_, &r)| r == id);
+                matched_locs.extend(slots.map(|(slot, _)| (pid, slot as u32)));
+            }
+        }
+        let cache_hits = (self.cache.hits - prev_hits) as usize;
+
+        let (rows, mut metrics) =
+            self.read_point_rows(t_idx, pk_col, target_val, proj_cols, matched_locs, false, metrics)?;
+        // Count pages, not the columns read from them.
+        metrics.cache_hits = cache_hits;
+        Ok(Some((rows, metrics)))
+    }
+
+    /// Reads `proj_cols` of the matched slots through the column cache, then adds buffered rows.
+    #[allow(clippy::too_many_arguments)]
+    fn read_point_rows(
+        &mut self,
+        t_idx: usize,
+        filter_col_idx: usize,
+        target_val: &Value,
+        proj_cols: &[Option<usize>],
+        matched_locs: Vec<(u64, u32)>,
+        needs_hash_recheck: bool,
+        mut metrics: ScanMetrics,
+    ) -> Result<(Vec<Vec<Value>>, ScanMetrics)> {
+        let table_name = self.catalog.tables[t_idx].schema.name.clone();
         let int_pk_col = self.catalog.tables[t_idx].schema.integer_pk_col();
         let col_key_for = |opt_c: Option<usize>| -> u32 {
             match opt_c {
@@ -4433,7 +4514,7 @@ impl Database {
         };
 
         let mut held = self.memory.hold();
-        let what = format!("The rows of '{}'", table_name_matches);
+        let what = format!("The rows of '{}'", table_name);
         held.add(&what, || 2 * std::mem::size_of_val(matched_locs.as_slice()))?;
         let mut out_rows: Vec<Vec<Value>> = Vec::new();
         let filter_ck = col_key_for(Some(filter_col_idx));
@@ -4494,7 +4575,7 @@ impl Database {
             out_rows.push(row_vals);
         }
 
-        let key = table_name_matches.to_ascii_lowercase();
+        let key = table_name.to_ascii_lowercase();
         if let Some(hot) = self.hot_buffers.get(&key) {
             for r in hot.iter() {
                 if r.values[filter_col_idx].sql_cmp(target_val).is_eq() {
@@ -4510,7 +4591,7 @@ impl Database {
             }
         }
 
-        Ok(Some((out_rows, metrics)))
+        Ok((out_rows, metrics))
     }
 
     pub fn scan_filtered_with_metrics(
