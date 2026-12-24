@@ -1,3 +1,4 @@
+pub mod advise;
 pub mod analyze;
 #[cfg(feature = "arrow")]
 pub mod arrow_io;
@@ -31,8 +32,8 @@ pub mod wal;
 
 pub use check::{check_database, CheckCounts, CheckFinding, CheckOutcome, CheckReport};
 pub use analyze::{
-    analyze_database, AnalyzeProblem, AnalyzeReport, CodecUse, ColumnCost, IndexCost, LogicalBytes,
-    TableCost,
+    analyze_database, analyze_database_with_advice, AnalyzeProblem, AnalyzeReport, CodecUse,
+    ColumnCost, IndexCost, LogicalBytes, TableCost,
 };
 pub use csv_io::{export_csv, export_csv_file, import_csv, CsvOptions, ImportReport};
 pub use mvcc::{MvccConnection, SharedDatabase};
@@ -74,6 +75,7 @@ use crate::wal::{WalFile, WalFrame, WalOp};
 
 #[derive(Debug, Clone)]
 pub struct DbOptions {
+    /// Rows per page. 0 means the default, as in the C and Python bindings.
     pub page_rows: usize,
     pub compression: CompressionProfile,
     /// When true, fsyncs WAL on every commit (SQLite FULL synchronous mode).
@@ -86,6 +88,14 @@ pub struct DbOptions {
     pub index_cache_blocks: usize,
     /// Parallel worker threads (0 = auto-detect up to 8 cores, 1 = single-threaded).
     pub parallel_workers: usize,
+}
+
+impl DbOptions {
+    fn use_defaults_for_zero(&mut self) {
+        if self.page_rows == 0 {
+            self.page_rows = DEFAULT_PAGE_ROWS;
+        }
+    }
 }
 
 impl Default for DbOptions {
@@ -396,7 +406,8 @@ impl Database {
         Ok((db, wal_end))
     }
 
-    pub fn open_with_options<P: AsRef<Path>>(path: P, options: DbOptions) -> Result<Self> {
+    pub fn open_with_options<P: AsRef<Path>>(path: P, mut options: DbOptions) -> Result<Self> {
+        options.use_defaults_for_zero();
         let path_buf = path.as_ref().to_path_buf();
         let lock = OsFileLock::try_acquire(&path_buf, true)?;
         let (storage, catalog) = StorageFile::open(&path_buf)?;
@@ -453,8 +464,9 @@ impl Database {
     /// and skips unlocked checkpoint/WAL-removal in `Drop`.
     pub(crate) fn open_for_mvcc<P: AsRef<Path>>(
         path: P,
-        options: DbOptions,
+        mut options: DbOptions,
     ) -> Result<(Self, u64)> {
+        options.use_defaults_for_zero();
         let path_buf = path.as_ref().to_path_buf();
         let lock = OsFileLock::try_acquire(&path_buf, false)?;
         let (storage, catalog) = StorageFile::open(&path_buf)?;
