@@ -448,13 +448,16 @@ cargo test --release --test adversarial_bugs
 cargo test --release --test audit_regressions
 ```
 
-Benchmark scripts require Python 3, plus `pyarrow` if you want the Apache Parquet comparison:
+Benchmark scripts require Python 3, plus `pyarrow` 25 or newer if you want the Apache Parquet comparison:
 
 ```bash
 python3 benchmarks/compare_sqlite.py balanced
 python3 benchmarks/compare_industry.py
 python3 benchmarks/bench_v2.py
+python3 benchmarks/test_bench_verification.py
 ```
+
+`bench_v2.py` compares every query value with SQLite after the timed runs. It exits nonzero on a mismatch and names the query, key, column, and both values. It also writes Parquet and SquishDB files in original and clustered row order, and exits nonzero if a file holds different rows or a different order.
 
 ## Troubleshooting
 

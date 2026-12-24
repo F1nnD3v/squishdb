@@ -46,7 +46,7 @@ On our synthetic relational benchmark suite (1 MB = 1,048,576 bytes, balanced pr
 
 | Dataset | SQLite (vacuumed) | Parquet (Zstd L9) | SquishDB | vs SQLite |
 |---|---:|---:|---:|---:|
-| IoT sensors, clustered (150k rows) | 7.82 MB | 1.50 MB | 0.40 MB | 19.4x smaller |
+| IoT sensors, clustered (150k rows) | 7.82 MB | 1.57 MB | 0.40 MB | 19.4x smaller |
 | JSON telemetry logs (80k rows) | 14.81 MB | 1.47 MB | 1.05 MB | 14.1x smaller |
 | E-commerce orders (100k rows) | 9.21 MB | 1.90 MB | 1.29 MB | 7.1x smaller |
 | Article text (15k rows) | 13.31 MB | 2.46 MB | 2.47 MB | 5.4x smaller |
@@ -145,7 +145,7 @@ Nos benchmarks sintéticos do repositório (1 MB = 1,048,576 bytes, perfil balan
 
 | Dataset | SQLite (vacuumed) | Parquet (Zstd L9) | SquishDB | vs SQLite |
 |---|---:|---:|---:|---:|
-| Sensores IoT, clustered (150k linhas) | 7.82 MB | 1.50 MB | 0.40 MB | 19.4x menor |
+| Sensores IoT, clustered (150k linhas) | 7.82 MB | 1.57 MB | 0.40 MB | 19.4x menor |
 | Logs JSON de telemetria (80k linhas) | 14.81 MB | 1.47 MB | 1.05 MB | 14.1x menor |
 | Encomendas e-commerce (100k linhas) | 9.21 MB | 1.90 MB | 1.29 MB | 7.1x menor |
 | Artigos de texto (15k linhas) | 13.31 MB | 2.46 MB | 2.47 MB | 5.4x menor |
