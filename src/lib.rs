@@ -20,6 +20,7 @@ pub mod parallel;
 pub mod pax;
 mod retention;
 pub mod rpc;
+mod scan;
 pub mod shared;
 pub mod sql;
 pub mod sqlite_import;

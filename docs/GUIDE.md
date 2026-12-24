@@ -228,6 +228,14 @@ Export writes to a temporary `.squishdb-export-N.tmp` file in the destination di
 
 In Rust, `export_csv_file`, `arrow_io::export_arrow_file`, and `arrow_io::export_parquet_file` follow these rules. `export_csv`, `export_arrow`, and `export_parquet` accept any writer, and the caller must discard partial output after an error.
 
+Exports read the table page by page, so memory use does not grow with the row count. These buffers set the limit:
+
+- Decoded pages. Workers read ahead up to one page each while the estimated decoded size stays within 32 MiB. A page above that is decoded alone, whatever its size. Pages hold 16,384 rows by default, so wide `BLOB` or `TEXT` columns need a smaller `DbOptions.page_rows`. The estimate counts a `TEXT` value repeated within a page once.
+- Arrow and Parquet record batches of at most 65,536 rows and 16 MiB. A row above 16 MiB gets its own batch. A single value above 2 GiB fails with an error.
+- The Parquet row group. It stays in memory until it reaches 1,048,576 rows or about 64 MiB encoded.
+
+Page metadata loads when the database opens and still grows with the file.
+
 CSV and TSV work in the default build with no extra crates. Parquet and Arrow IPC require optional Cargo features:
 
 ```bash
