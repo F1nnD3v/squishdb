@@ -26,32 +26,21 @@ curl -fsSL https://f1nnd3v.github.io/squishdb/install.sh | sh
 irm https://f1nnd3v.github.io/squishdb/install.ps1 | iex
 ```
 
-You can also download release archives (CLI, `libsquishdb`, headers, Python `.whl`, npm `.tgz`, NuGet `.nupkg`, and Java `.jar`) directly from [GitHub Releases](https://github.com/F1nnD3v/squishdb/releases) with `SHA256SUMS.txt`.
+You can also download release archives and binding packages (Python `.whl`, npm `.tgz`, NuGet `.nupkg`, and Java `.jar`) from [GitHub Releases](https://github.com/F1nnD3v/squishdb/releases) with `SHA256SUMS.txt`. Each platform archive holds the `squishdb` CLI, the `libsquishdb` libraries, the C and C++ headers, the README, and the license. Release builds use the default Cargo features, so they have no Parquet or Arrow IPC support.
 
 ### Install with Cargo
 
-Install from [crates.io](https://crates.io/crates/squishdb) with Rust 1.75 or newer:
+Build the released version from its Git tag. crates.io does not have `0.5.0-alpha.3`.
 
 ```bash
-cargo install squishdb --version 0.5.0-alpha.3
+cargo install --git https://github.com/F1nnD3v/squishdb --tag v0.5.0-alpha.3 squishdb
 ```
 
-If you use `cargo-binstall`, download the prebuilt binary directly:
+### Run the released CLI
 
-```bash
-cargo binstall squishdb@0.5.0-alpha.3
-```
+These commands work in `v0.5.0-alpha.3`. The migration example expects your own SQLite file at `legacy.sqlite` with a `readings` table.
 
-Or build from source:
-
-```bash
-git clone https://github.com/F1nnD3v/squishdb.git
-cd squishdb
-cargo build --release
-```
-
-Run SQL from the command line:
-
+<!-- smoke: released -->
 ```bash
 squishdb sensors.sqdb -c "
   CREATE TABLE devices (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE);
@@ -70,10 +59,6 @@ squishdb sensors.sqdb -c "
 # Migrate an existing SQLite 3 database directly to .sqdb (pure Rust, no libsqlite3)
 squishdb migrate legacy.sqlite migrated.sqdb --cluster readings:device_id,ts
 
-# Load a CSV file into a new or existing table, and write a table back out
-squishdb import ticks.sqdb ticks.csv --table ticks --cluster ts
-squishdb export ticks.sqdb ticks ticks-copy.csv
-
 # Open the interactive REPL
 squishdb sensors.sqdb
 
@@ -81,32 +66,54 @@ squishdb sensors.sqdb
 squishdb stats sensors.sqdb
 ```
 
-### Import and export files
+### Try unreleased features from main
 
-`squishdb import` and `squishdb export` read and write CSV, TSV, Parquet, and Arrow IPC. The file extension picks the format. Pass `--format csv|tsv|parquet|arrow` to override it.
-
-```bash
-squishdb import market.sqdb quotes.parquet --table quotes --cluster symbol,ts
-squishdb import market.sqdb fills.tsv --table fills --no-header
-squishdb export market.sqdb quotes quotes.arrow
-```
-
-The default build reads and writes CSV and TSV with `std` only. Parquet and Arrow IPC need an optional Cargo feature, so the default binary keeps its 13-crate dependency tree:
+`v0.5.0-alpha.3` does not have `squishdb import`, `squishdb export`, `TIME_BUCKET`, `NOW`, `FIRST`, `LAST`, `CAST`, `INSERT ... SELECT`, or `GROUP BY` on a `SELECT` alias. That CLI treats `import` and `export` as database file names and opens the REPL. Build `main` to use them:
 
 ```bash
-cargo install squishdb --features parquet       # Parquet and Arrow IPC, pure Rust
-cargo install squishdb --features parquet-zstd  # adds Zstd Parquet pages, needs a C compiler
+git clone https://github.com/F1nnD3v/squishdb.git
+cd squishdb
+cargo build --release
 ```
+
+Cargo writes the CLI to `./target/release/squishdb`, or `.\target\release\squishdb.exe` on Windows. Use that path so your shell does not run an older `squishdb` from your `PATH`. The default build reads and writes CSV and TSV:
+
+<!-- smoke: main -->
+```bash
+printf 'ts,symbol,price\n1700000000,AAPL,189.5\n1700000060,AAPL,190.25\n' > ticks.csv
+./target/release/squishdb import ticks.sqdb ticks.csv --table ticks --cluster ts
+./target/release/squishdb export ticks.sqdb ticks ticks-copy.csv
+
+printf '1\tAAPL\t100\n2\tMSFT\t50\n' > fills.tsv
+./target/release/squishdb import ticks.sqdb fills.tsv --table fills --no-header
+./target/release/squishdb export ticks.sqdb fills fills-copy.tsv --no-header
+
+./target/release/squishdb ticks.sqdb -c "
+  SELECT TIME_BUCKET('1h', ts) AS hour, FIRST(price, ts) AS open, LAST(price, ts) AS close
+  FROM ticks GROUP BY hour;
+"
+```
+
+Parquet and Arrow IPC need an optional Cargo feature, so the default binary keeps its 13-crate dependency tree. Rebuild with `--features parquet` for both formats in pure Rust, or `--features parquet-zstd` to add Zstd Parquet pages with a C compiler:
+
+```bash
+cargo build --release --features parquet
+./target/release/squishdb export ticks.sqdb ticks ticks.parquet
+./target/release/squishdb import market.sqdb ticks.parquet --table quotes --cluster symbol,ts
+./target/release/squishdb export market.sqdb quotes quotes.arrow
+```
+
+The file extension picks the format. Pass `--format csv|tsv|parquet|arrow` to override it.
 
 Import into a new table infers INTEGER, REAL, or TEXT for each CSV column and keeps zero-padded codes such as `01234` as TEXT. Create the table first to fix the types yourself. An empty unquoted CSV field is NULL and `""` is an empty string. BLOB values use the `\x` hex form. Parquet and Arrow columns map by type, and timestamps and dates load as their raw stored integer. [src/arrow_io.rs](src/arrow_io.rs) lists the full type mapping. Nested Arrow types (lists, structs, maps) are not supported.
 
 ### Rust library
 
-Add the crate to `Cargo.toml`:
+Add the released crate to `Cargo.toml` from its Git tag:
 
 ```toml
 [dependencies]
-squishdb = "0.5.0-alpha.3"
+squishdb = { git = "https://github.com/F1nnD3v/squishdb", tag = "v0.5.0-alpha.3" }
 ```
 
 Single-handle usage:
@@ -230,8 +237,8 @@ Measured against vacuumed SQLite C and Apache Parquet with Zstd level 9 on the s
 
 | Benchmark | SQLite C | Parquet (Zstd L9) | SquishDB v0.5 | Comparison |
 |---|---:|---:|---:|---:|
-| GROUP BY + SUM/AVG/COUNT (100k rows) | 24.86 ms, 9.21 MB | n/a | 2.57 ms, 1.16 MB | 9.68x faster, 7.97x smaller |
-| 200 random UUID lookups (40k rows, B-tree) | 16.72 ms, 4.64 MB | n/a | 14.39 ms, 2.41 MB | 1.16x faster, 1.93x smaller |
+| GROUP BY + SUM/AVG/COUNT (100k rows) | 24.86 ms, 9.21 MB | n/a | 2.07 ms, 1.16 MB | 12.01x faster, 7.97x smaller |
+| 200 random UUID lookups (40k rows, B-tree) | 2.08 ms, 4.64 MB | n/a | 24.72 ms, 2.41 MB | 11.89x slower, 1.93x smaller |
 | UUID B-tree index disk overhead (40k rows) | +1,752 KB | n/a | +932 KB | 1.88x smaller B-tree index |
 | Multi-device IoT clustered (150k rows) | 7.82 MB | 1.50 MB | 0.49 MB | 16.02x smaller than SQLite, 3.08x smaller than Parquet |
 | JSON telemetry logs (80k rows) | 14.81 MB | 1.47 MB | 1.04 MB | 14.28x smaller than SQLite |
@@ -241,10 +248,10 @@ Measured against vacuumed SQLite C and Apache Parquet with Zstd level 9 on the s
 
 Measured in release mode:
 
-- Single-row auto-commit with `sync_wal = true` (fsync per row) measured 866 rows/sec.
-- Single-row auto-commit with `sync_wal = false` (buffered WAL) measured 121,734 rows/sec.
-- Batched WAL transaction at 1,000 rows per `COMMIT` with `sync_wal = true` measured 371,552 rows/sec.
-- Direct bulk PAX-v4 load plus parallel Brotli checkpoint over 50,000 rows measured 1,736,968 rows/sec.
+- Single-row auto-commit with `sync_wal = true` (fsync per row) measured 6,709 rows/sec.
+- Single-row auto-commit with `sync_wal = false` (buffered WAL) measured 525,743 rows/sec.
+- Batched WAL transaction at 1,000 rows per `COMMIT` with `sync_wal = true` measured 400,472 rows/sec.
+- Direct bulk PAX-v4 load plus parallel Brotli checkpoint over 50,000 rows measured 1,770,145 rows/sec.
 
 Single-row fsynced writes are bound by disk fsync latency, so wrap bulk writes in `BEGIN` / `COMMIT` or call `insert_batch` or `bulk_insert`.
 

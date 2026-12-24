@@ -95,7 +95,7 @@ SquishDB is not a drop-in replacement for SQLite or DuckDB.
 - Deep-dive article on the format and codecs: https://f1nnd3v.github.io/squishdb/how-it-works.html
 - Project page and quick start: https://f1nnd3v.github.io/squishdb/
 - Source code and benchmarks (MIT): https://github.com/F1nnD3v/squishdb
-- Crates.io package (`cargo install squishdb --version 0.5.0-alpha.3`): https://crates.io/crates/squishdb
+- Build the release with Cargo: `cargo install --git https://github.com/F1nnD3v/squishdb --tag v0.5.0-alpha.3 squishdb`
 - Prebuilt binaries: https://github.com/F1nnD3v/squishdb/releases
 
 If you test `squishdb migrate` on a real dataset and hit a weak ratio or a bug, let me know what schema you ran it on.
@@ -191,7 +191,7 @@ Também existem binários pré-compilados para Linux, macOS e Windows nas GitHub
 - Artigo técnico sobre o formato e os codecs: https://f1nnd3v.github.io/squishdb/how-it-works.html
 - Site do projeto: https://f1nnd3v.github.io/squishdb/
 - Repositório GitHub (MIT): https://github.com/F1nnD3v/squishdb
-- Pacote crates.io (`cargo install squishdb --version 0.5.0-alpha.3`): https://crates.io/crates/squishdb
+- Compilar a versão com Cargo: `cargo install --git https://github.com/F1nnD3v/squishdb --tag v0.5.0-alpha.3 squishdb`
 - Binários pré-compilados: https://github.com/F1nnD3v/squishdb/releases
 
 Feedback técnico e testes em datasets reais são bem-vindos.

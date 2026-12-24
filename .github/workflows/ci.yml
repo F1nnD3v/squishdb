@@ -55,6 +55,10 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Run the README quick start
+        shell: bash
+        run: bash scripts/quickstart_smoke.sh target/release/squishdb${{ runner.os == 'Windows' && '.exe' || '' }}
+
       - name: Set up Node.js (cross-platform bindings)
         uses: actions/setup-node@v4
         with:

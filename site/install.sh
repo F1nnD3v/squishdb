@@ -2,7 +2,7 @@
 # Install or upgrade the SquishDB CLI from GitHub Releases with SHA-256 verification.
 # Usage:
 #   curl -fsSL https://f1nnd3v.github.io/squishdb/install.sh | sh
-#   SQUISHDB_VERSION=v0.5.0-alpha.2 curl -fsSL https://f1nnd3v.github.io/squishdb/install.sh | sh
+#   curl -fsSL https://f1nnd3v.github.io/squishdb/install.sh | SQUISHDB_VERSION=v0.5.0-alpha.2 sh
 set -eu
 
 REPO="F1nnD3v/squishdb"
