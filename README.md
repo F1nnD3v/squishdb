@@ -4,7 +4,7 @@
 [![Crates.io](https://img.shields.io/crates/v/squishdb?include_prereleases)](https://crates.io/crates/squishdb)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-SquishDB is a single-file embedded SQL database written in Rust. It stores rows in 16,384-row columnar pages and picks the smallest lossless codec for each column on each page. On our benchmark suite, relational database files come out 5.4x to 18.6x smaller than vacuumed SQLite files (7.3x overall), and smaller than Parquet at Zstd level 9, with bit-exact round-trips for integers, IEEE-754 floats, text, and blobs.
+SquishDB is a single-file embedded SQL database written in Rust. It stores rows in 16,384-row columnar pages and picks the smallest lossless codec for each column on each page. On our five synthetic relational datasets, in original row order with the balanced profile, files come out 7.3x smaller overall than vacuumed SQLite files. Four datasets shrink by 5.4x to 18.7x and the UUID dataset by 1.96x. Each file is also smaller than Parquet at Zstd level 9 in the same row order, by 0.2% for article text and 1.3x to 3.8x for the rest. SquishDB has bit-exact round-trips for integers, IEEE-754 floats, text, and blobs.
 
 This release is `v0.5.0-alpha.3` (`SQSHDB05`). Existing `SQSHDB04` databases migrate forward automatically on open. Keep separate backups if you put production data in an alpha release. Read the [documentation](https://f1nnd3v.github.io/squishdb/) and [CHANGELOG.md](CHANGELOG.md).
 
@@ -230,21 +230,54 @@ Measured against vacuumed SQLite C and Apache Parquet with Zstd level 9 on the s
 
 | Benchmark | SQLite C | Parquet (Zstd L9) | SquishDB v0.5 | Comparison |
 |---|---:|---:|---:|---:|
-| GROUP BY + SUM/AVG/COUNT (100k rows) | 30.01 ms, 9.21 MB | n/a | 3.26 ms, 1.16 MB | 9.21x faster, 7.97x smaller |
-| 200 random UUID lookups (40k rows, B-tree) | 2.81 ms, 4.64 MB | n/a | 25.33 ms, 2.41 MB | 9.03x slower, 1.93x smaller |
+| GROUP BY + SUM/AVG/COUNT (100k rows) | 19.78 ms, 9.21 MB | n/a | 1.68 ms, 1.16 MB | 11.75x faster, 7.97x smaller |
+| 200 random UUID lookups (40k rows, B-tree) | 1.95 ms, 4.64 MB | n/a | 18.83 ms, 2.41 MB | 9.64x slower, 1.93x smaller |
 | UUID B-tree index disk overhead (40k rows) | +1,752 KB | n/a | +932 KB | 1.88x smaller B-tree index |
-| Multi-device IoT clustered (150k rows) | 7.82 MB | 1.50 MB | 0.49 MB | 16.02x smaller than SQLite, 3.08x smaller than Parquet |
-| JSON telemetry logs (80k rows) | 14.81 MB | 1.47 MB | 1.04 MB | 14.28x smaller than SQLite |
 | Random 4 KB blobs (incompressible) | 8.80 MB | 7.85 MB | 7.81 MB | +0.58 B/row overhead |
+
+### File size by row order
+
+`benchmarks/bench_v2.py` writes each dataset to Parquet and SquishDB twice, once in original order and once in clustered order. Clustered order is ascending by the listed keys with NULLs first, then by rowid.
+
+<!-- row-order-tables:start -->
+File sizes in bytes:
+
+| Dataset | Row order | SQLite C | Parquet (Zstd L9) | SquishDB (balanced) | SquishDB vs SQLite | SquishDB vs Parquet |
+|---|---|---:|---:|---:|---:|---:|
+| Multi-Device IoT (150k) | original | 8,204,288 | 1,577,696 | 998,111 | 8.22x smaller | 1.58x smaller |
+| Multi-Device IoT (150k) | clustered by `device_id, ts_sec` | 8,204,288 | 1,643,102 | 512,184 | 16.02x smaller | 3.21x smaller |
+| JSON Logs (80k) | original | 15,532,032 | 1,541,297 | 1,087,535 | 14.28x smaller | 1.42x smaller |
+| JSON Logs (80k) | clustered by `service, endpoint, level, ts_ms` | 15,532,032 | 1,515,805 | 1,125,304 | 13.80x smaller | 1.35x smaller |
+| E-Commerce (100k) | original | 9,658,368 | 1,989,778 | 1,211,970 | 7.97x smaller | 1.64x smaller |
+| E-Commerce (100k) | clustered by `country, status, category, created_ts` | 9,658,368 | 2,084,757 | 1,380,711 | 7.00x smaller | 1.51x smaller |
+
+Load time, median of three runs:
+
+| Dataset | Parquet write | Parquet sort and write | SquishDB load | SquishDB load with clustering |
+|---|---:|---:|---:|---:|
+| Multi-Device IoT (150k) | 97 ms | 120 ms | 142 ms | 237 ms |
+| JSON Logs (80k) | 152 ms | 176 ms | 203 ms | 354 ms |
+| E-Commerce (100k) | 139 ms | 181 ms | 222 ms | 407 ms |
+<!-- row-order-tables:end -->
+
+Clustering cut the SquishDB IoT file by 49%. It made the SquishDB files for logs and orders 3% and 14% larger, because those rows arrive in ID and timestamp order and another sort order breaks up both columns.
+
+The script reads every Parquet and SquishDB file back and requires the same rows, bit for bit, in the expected order. All files hold the same columns. These tables have no secondary index, so the sizes compare storage only. The UUID row above includes an index in both files. SQLite stores rows by primary key, so it has one size per dataset.
+
+The two formats still differ in layout. SquishDB compresses 16,384-row pages with the balanced profile and adds zone maps and Bloom filters. PyArrow 27.0.0 writes one row group per file with dictionary encoding, Zstd level 9, and its default page size. SquishDB load times include process startup and parsing the input stream, and clustering adds a sort and a `VACUUM`. Parquet times start from an Arrow table in memory, so compare the cost of clustering within each format.
+
+### Query checks
+
+Query timings are single runs on a 4-core Linux VM. After timing, `benchmarks/bench_v2.py` runs the same SQL on the same files and compares every value with SQLite. UUID lookups, group keys, and counts must be equal. `SUM` and `AVG` may differ by a relative 1e-9 or an absolute 1e-6, because the engines add floats in different orders. A mismatch exits nonzero and writes no results, and `benchmarks/update_charts.py` refuses results without this check.
 
 ### Insert throughput
 
-Measured in release mode:
+Measured in release mode on a 4-vCPU Linux cloud VM:
 
-- Single-row auto-commit with `sync_wal = true` (fsync per row) measured 5,894 rows/sec.
-- Single-row auto-commit with `sync_wal = false` (buffered WAL) measured 459,618 rows/sec.
-- Batched WAL transaction at 1,000 rows per `COMMIT` with `sync_wal = true` measured 311,733 rows/sec.
-- Direct bulk PAX-v4 load plus parallel Brotli checkpoint over 50,000 rows measured 807,166 rows/sec.
+- Single-row auto-commit with `sync_wal = true` (fsync per row) measured 10,919 rows/sec.
+- Single-row auto-commit with `sync_wal = false` (buffered WAL) measured 694,365 rows/sec.
+- Batched WAL transaction at 1,000 rows per `COMMIT` with `sync_wal = true` measured 394,090 rows/sec.
+- Direct bulk PAX-v4 load plus parallel Brotli checkpoint over 50,000 rows measured 2,285,597 rows/sec.
 
 Single-row fsynced writes are bound by disk fsync latency, so wrap bulk writes in `BEGIN` / `COMMIT` or call `insert_batch` or `bulk_insert`.
 
@@ -280,7 +313,7 @@ Run an online atomic backup from SQL:
 BACKUP TO 'backup.sqdb';
 ```
 
-This checkpoints the WAL, writes a temporary copy, calls `sync_all`, and atomically replaces the target file. You can also run `CHECKPOINT;`, close the writer, and copy the `.sqdb` file directly.
+This checkpoints the WAL, writes and syncs a temporary copy, and atomically replaces the target file. It returns an error if a transaction is active, or if a read-only handle sees rows that are only in the WAL. The [guide](docs/GUIDE.md#backups-and-recovery) lists each case and how to retry. You can also run `CHECKPOINT;`, close the writer, and copy the `.sqdb` file directly.
 
 ## Running tests and benchmarks
 
@@ -292,7 +325,10 @@ python3 benchmarks/compare_sqlite.py balanced
 python3 benchmarks/compare_industry.py
 python3 benchmarks/bench_v2.py
 
-# Regenerate the README SVG charts from the benchmark JSON output
+# Check that bench_v2.py rejects wrong results (needs pyarrow)
+python3 benchmarks/test_bench_verification.py
+
+# Regenerate the README SVG charts and row order tables from the benchmark JSON output
 python3 benchmarks/update_charts.py --measure-throughput
 ```
 

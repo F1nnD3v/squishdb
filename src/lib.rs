@@ -1,5 +1,6 @@
 #[cfg(feature = "arrow")]
 pub mod arrow_io;
+mod backup;
 pub mod cache;
 pub mod csv_io;
 pub mod encoding;
@@ -34,7 +35,7 @@ use crate::index::{
     cmp_key_tuple, hash_key_tuple, hash_value, BTreeLeafEntry, BTreeScanSpec, IndexBlockCache,
     IndexEntry, IndexKind, RangeBound, INDEX_BLOCK_ENTRIES,
 };
-use crate::lock::{atomic_replace_file, OsFileLock};
+use crate::lock::OsFileLock;
 use crate::parallel::ParallelPool;
 use crate::pax::{encode_pax_page, CompressionProfile, DEFAULT_PAGE_ROWS};
 use crate::sql::{
@@ -354,7 +355,8 @@ impl Database {
             foreign_keys_enabled: true,
             active_tx: None,
             next_internal_sp: 0,
-            dirty: false,
+            // The base file lacks the replayed WAL frames, so `backup_to` must refuse.
+            dirty: !frames.is_empty(),
             stmt_now: None,
             _mvcc_snap_lock: mvcc_snap_lock,
             _lock: Some(lock),
@@ -1460,7 +1462,7 @@ impl Database {
     }
 
     pub fn is_dirty(&self) -> bool {
-        self.dirty
+        self.dirty && !self.read_only
     }
 
     pub fn in_transaction(&self) -> bool {
@@ -4752,28 +4754,36 @@ impl Database {
         Ok(count)
     }
 
+    /// Writes the committed state this handle sees to `dest` as one standalone file.
+    ///
+    /// A writable handle checkpoints first. The call fails and leaves `dest` unchanged when:
+    /// - a transaction is active. Commit or roll back, then retry.
+    /// - the handle is read-only and replayed WAL rows that the base file lacks. Run
+    ///   `CHECKPOINT` on a writable handle, reopen the read-only handle, then retry.
+    /// - another process checkpointed after this read-only handle opened. Reopen and retry.
+    /// - the copy, flush, file sync, or rename fails.
+    ///
+    /// On Unix the directory sync runs after the rename. If it fails, the error says
+    /// that the new backup is already visible.
     pub fn backup_to<P: AsRef<Path>>(&mut self, dest: P) -> Result<()> {
-        if !self.read_only && !self.mvcc_sandbox && self.active_tx.is_none() && self.dirty {
+        if self.active_tx.is_some() {
+            return Err(Error::Sql(
+                "Cannot back up while a transaction is active".into(),
+            ));
+        }
+        if self.read_only {
+            if self.dirty {
+                return Err(Error::Sql(
+                    "Cannot back up from a read-only handle while committed rows are only in the WAL. \
+                     Run CHECKPOINT on a writable handle, reopen, and retry"
+                        .into(),
+                ));
+            }
+        } else if self.dirty || self.wal.file_len() > 0 {
+            // `dirty` misses deletes and DDL that MVCC replayed from another process.
             self.checkpoint()?;
         }
-        let dest_path = dest.as_ref();
-        let tmp_path = {
-            let mut os = dest_path.as_os_str().to_os_string();
-            os.push(".backup_tmp");
-            PathBuf::from(os)
-        };
-        if let Err(e) = std::fs::copy(&self.path, &tmp_path) {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(Error::Io(e));
-        }
-        if let Ok(f) = std::fs::OpenOptions::new().read(true).open(&tmp_path) {
-            let _ = f.sync_all();
-        }
-        if let Err(e) = atomic_replace_file(&tmp_path, dest_path) {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(Error::Io(e));
-        }
-        Ok(())
+        backup::copy_and_publish(&self.path, dest.as_ref(), self.storage.superblock.generation)
     }
 
     // ========================================================================
