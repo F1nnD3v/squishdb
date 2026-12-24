@@ -27,6 +27,9 @@ All notable changes to SquishDB are listed here. The format follows Keep a Chang
 - `squishdb migrate --verify` and `migrate_sqlite_verified` compare every row and index entry of the reopened destination with the SQLite source, and replace the destination only if they match. The report lists lossy conversions and source objects that were not migrated.
 - `scripts/quickstart_smoke.sh` runs the README quick start against one CLI binary. CI runs it on each build, and the release workflow runs it on each packaged archive it can execute.
 - Scheduled and manual fuzz workflow, `fuzz/campaign.py`, versioned seeds, and a stable-Rust replay test for saved fuzz inputs.
+- `squishdb analyze --advise [--seed N] [--where EXPR]`, `Database::advise_cluster`, and `analyze_database_with_advice` estimate from a held-out sample which `CLUSTER BY` key makes a table smaller. They give no recommendation if the low end of the predicted saving is below 2%.
+- `squishdb optimize --target size|speed|balanced` plans a smaller or faster layout without changing the file. `--apply PLAN` rewrites the planned tables after it checks that the plan is current. In Rust, use `squishdb::optimize`.
+- `memory_limit` in `DbOptions` and `SET memory_limit` end a statement with `Error::MemoryLimit` instead of using more working memory. `Database::scan_batches` is public.
 
 ### Changed
 
@@ -42,6 +45,14 @@ All notable changes to SquishDB are listed here. The format follows Keep a Chang
 - `VACUUM`, and the clustered `squishdb import` that calls it, sorts rows and index entries in at most 64 MiB each and spills the rest to `.vacuum-sort-<n>` files next to the database. It used to hold every decoded row of a table in memory. `benchmarks/vacuum_memory.py` measures peak RSS and temporary bytes.
 - `DELETE` with a single `<`, `<=`, `>`, or `>=` against a constant uses page zone maps. Pages where every row matches decode only their rowids, and mixed pages decode only the compared column and their rowids. Tables that foreign keys reference keep the full-row path.
 - `squishdb migrate` returns an error for a table whose root is an index page. It used to import the table without rows.
+- CSV, TSV, Arrow, and Parquet exports read the table page by page, so memory use no longer grows with the row count. Parquet row groups also close at about 64 MiB.
+- Imports and `export-bin` no longer hold whole tables of wide rows in memory.
+- INTEGER and REAL columns choose their codec by size after Brotli or Deflate. In the measured datasets, files with the Balanced profile are up to 18% smaller in original row order. Released v0.5 builds can read them. Loads can use more CPU time.
+- INTEGER, TIMESTAMP, DECIMAL, and dictionary columns unpack faster. Eight uncached telemetry queries used 6% to 72% fewer CPU cycles at the default compression, depending on the query and the CPU core. The file format is unchanged.
+- `import-bin` with cluster keys encodes buffered rows once instead of twice. Median load times drop by 22% to 25% on the three benchmark datasets.
+- The guide explains when to set `DbOptions.page_rows`. Measurements on five tables keep the default of 16,384 rows.
+- `benchmarks/bench_v2.py` runs each engine in its own process and records raw latency samples, percentiles, peak memory, durable insert and checkpoint times, and the run settings. `benchmarks/update_charts.py` publishes the raw reports in `docs/benchmarks/`.
+- `benchmarks/real_world.py` downloads its pinned sources and compares SquishDB with SQLite, DuckDB, and Parquet on flights, NYC taxi, GitHub Archive, ClickBench, and TPC-H data. It checks every result against SQLite.
 
 ### Fixed
 
@@ -71,6 +82,11 @@ All notable changes to SquishDB are listed here. The format follows Keep a Chang
 - An import that fails inside a transaction rolls back only its own rows.
 - A checkpoint that reached the main file no longer returns an error when the WAL truncate after it fails.
 - The README, guide, and website separate commands in `v0.5.0-alpha.3` from commands that need a build of `main`, and install the release from its Git tag because crates.io does not have it.
+- `LIKE` ignores the case of ASCII letters only, as in SQLite, and `_` matches exactly one character. This changes query results for text with accented or other non-ASCII letters: `'Émile' LIKE 'é%'` was true and is now false.
+- `LIKE` missed rows when the text contained a literal `%`, such as a URL-encoded string.
+- The join planner estimates row counts from the distinct join keys, so joins on keys with few values no longer exhaust memory.
+- A user column named `rowid` returned NULL after a checkpoint, and filters on it could miss rows.
+- `DbOptions.page_rows = 0` panicked in `bulk_insert`. It now means the default.
 
 ## [0.5.0-alpha.3] - 2026-12-17
 
