@@ -17,10 +17,21 @@ All notable changes to SquishDB are listed here. The format follows Keep a Chang
 - WebAssembly build for `wasm32-wasip1` and a browser demo in `demo/wasm/` that loads a CSV into a `.sqdb` file and compares its size with the CSV, the gzipped CSV, and SQLite.
 - `squishdb_wasm_alloc` and `squishdb_wasm_free` in the C ABI on wasm targets.
 - CI job that builds the wasm module, checks `wasm32-unknown-unknown`, and runs the Node smoke test.
+- `docs/FILE_FORMAT.md` with the byte layout and the proposed 1.0 compatibility policy, and `docs/RELEASE_CHECKLIST.md`.
+- Upgrade tests on files written by each earlier release, and a CI job that runs the published releases against new files.
 
 ### Changed
 
 - File locks on targets without `flock` or `LockFileEx` use a path-keyed table inside the process, so the library compiles for wasm.
+
+- Upgrading a `SQSHDB04` file replaces its old superblock, so `v0.4` reports an error instead of opening the state before the upgrade.
+- `WalFile::read_frames` and `read_frames_from` take the superblock instead of its generation.
+
+### Fixed
+
+- Fixed lost commits when opening a `SQSHDB04` file with a WAL. The reader rejected `v0.4` frames, and a writable open then deleted them.
+- Fixed the first checkpoint of a `SQSHDB04` file, which overwrote the old catalog before the new one was active. A crash at that point made the file unreadable.
+- An unknown tag in the newest superblock or catalog is now an error. Before, the open could use the previous generation and hide the last checkpoint.
 
 ## [0.5.0-alpha.3] - 2026-12-17
 

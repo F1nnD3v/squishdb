@@ -42,3 +42,7 @@ bindings/cpp/example.exe
 
 # WebAssembly demo build output
 demo/wasm/squishdb.wasm
+
+# File-format fixtures are committed
+!tests/fixtures/format/*.sqdb
+!tests/fixtures/format/*.sqdb-wal

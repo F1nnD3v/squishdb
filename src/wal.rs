@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use crate::index::IndexKind;
 use crate::storage::{
     read_check_constraint, read_col_def, read_foreign_key, write_check_constraint, write_col_def,
-    write_foreign_key,
+    write_foreign_key, Superblock, FORMAT_VERSION_V4,
 };
 use crate::types::{
     read_str, read_u8, read_uvarint, read_zigzag_varint, write_str, write_uvarint,
@@ -518,17 +518,18 @@ impl WalFile {
         })
     }
 
-    pub fn read_frames(&mut self, current_gen: u64) -> Result<Vec<WalFrame>> {
-        let (frames, _) = self.read_frames_from(current_gen, 0)?;
+    pub fn read_frames(&mut self, db: &Superblock) -> Result<Vec<WalFrame>> {
+        let (frames, _) = self.read_frames_from(db, 0)?;
         Ok(frames)
     }
 
     /// Reads valid WAL frames starting at byte offset `start_offset`, returning `(frames, new_offset)`.
     pub fn read_frames_from(
         &mut self,
-        current_gen: u64,
+        db: &Superblock,
         start_offset: u64,
     ) -> Result<(Vec<WalFrame>, u64)> {
+        let current_gen = db.generation;
         let f = match self.file.as_mut() {
             Some(f) => f,
             None => return Ok((Vec::new(), start_offset)),
@@ -560,7 +561,11 @@ impl WalFile {
             let mut hasher = crc32fast::Hasher::new();
             hasher.update(&raw[pos..pos + 16]);
             hasher.update(payload);
-            if hasher.finalize() != expected_crc {
+            // v0.4 checksummed the payload only. A v4 file can hold frames of both kinds, because
+            // commits before the upgrade checkpoint append to the same WAL.
+            let v4_frame =
+                db.version == FORMAT_VERSION_V4 && crc32fast::hash(payload) == expected_crc;
+            if hasher.finalize() != expected_crc && !v4_frame {
                 break;
             }
             if base_gen > current_gen {

@@ -404,6 +404,10 @@ Multiple processes can open a database concurrently with `Database::open_readonl
 
 Set `DbOptions { sync_wal: true, .. }` to fsync the WAL on every commit. Every superblock, PAX-v4 page, column chunk, and WAL frame carries a CRC32 checksum. After a crash, SquishDB replays every valid WAL frame and drops any torn tail frame.
 
+[FILE_FORMAT.md](FILE_FORMAT.md) describes the byte layout, which releases read which files, and how upgrades work.
+
+Opening a `SQSHDB04` file for writing upgrades it at the first checkpoint or on close, and older releases cannot read it afterwards. Back it up with the old release first. A read-only open leaves it unchanged.
+
 ## Backups and recovery
 
 Run `BACKUP TO` while the database is open:

@@ -331,7 +331,7 @@ impl Database {
         };
         let (storage, catalog) = StorageFile::open_readonly(&path_buf)?;
         let mut wal = WalFile::open_readonly(&path_buf)?;
-        let frames = wal.read_frames(storage.superblock.generation)?;
+        let frames = wal.read_frames(&storage.superblock)?;
         let options = DbOptions::default();
         let pool = ParallelPool::new(options.parallel_workers);
 
@@ -372,7 +372,7 @@ impl Database {
         let lock = OsFileLock::try_acquire(&path_buf, true)?;
         let (storage, catalog) = StorageFile::open(&path_buf)?;
         let mut wal = WalFile::open(&path_buf)?;
-        let (frames, wal_offset) = wal.read_frames_from(storage.superblock.generation, 0)?;
+        let (frames, wal_offset) = wal.read_frames_from(&storage.superblock, 0)?;
         if frames.is_empty() && wal.file_len() > 0 {
             // All WAL frames were strictly older than current_gen (or corrupt); reset stale WAL.
             wal.truncate_to(0)?;
@@ -430,7 +430,7 @@ impl Database {
         let lock = OsFileLock::try_acquire(&path_buf, false)?;
         let (storage, catalog) = StorageFile::open(&path_buf)?;
         let mut wal = WalFile::open(&path_buf)?;
-        let (frames, mut wal_offset) = wal.read_frames_from(storage.superblock.generation, 0)?;
+        let (frames, mut wal_offset) = wal.read_frames_from(&storage.superblock, 0)?;
         if frames.is_empty() && wal.file_len() > 0 {
             wal.truncate_to(0)?;
             wal_offset = 0;
@@ -503,7 +503,7 @@ impl Database {
             self.index_cache.clear();
             let (frames, new_off) = self
                 .wal
-                .read_frames_from(self.storage.superblock.generation, 0)?;
+                .read_frames_from(&self.storage.superblock, 0)?;
             for frame in frames {
                 for op in frame.ops {
                     self.apply_wal_op_in_memory(op)?;
@@ -514,7 +514,7 @@ impl Database {
         } else if cur_wal_len > *wal_offset {
             let (frames, new_off) = self
                 .wal
-                .read_frames_from(self.storage.superblock.generation, *wal_offset)?;
+                .read_frames_from(&self.storage.superblock, *wal_offset)?;
             for frame in frames {
                 for op in frame.ops {
                     self.apply_wal_op_in_memory(op)?;

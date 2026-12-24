@@ -48,7 +48,6 @@ pub struct Superblock {
 enum SuperblockSlot {
     Valid(Superblock),
     Unsupported {
-        version: u32,
         generation: u64,
         err: Error,
     },
@@ -69,8 +68,7 @@ impl Superblock {
         let generation = u64::from_le_bytes(buf[12..20].try_into().unwrap());
         if version > FORMAT_VERSION {
             return SuperblockSlot::Unsupported {
-                version,
-                generation,
+                                generation,
                 err: Error::Schema(format!(
                     "Database on-disk format v{} is newer than supported format v{}; upgrade SquishDB",
                     version, FORMAT_VERSION
@@ -79,8 +77,7 @@ impl Superblock {
         }
         if version < MIN_SUPPORTED_FORMAT_VERSION {
             return SuperblockSlot::Unsupported {
-                version,
-                generation,
+                                generation,
                 err: Error::Schema(format!(
                     "Database on-disk format v{} is below minimum supported v{}",
                     version, MIN_SUPPORTED_FORMAT_VERSION
@@ -90,11 +87,7 @@ impl Superblock {
         match Self::deserialize_checked(buf) {
             Ok(Some(sb)) => SuperblockSlot::Valid(sb),
             Ok(None) => SuperblockSlot::Invalid,
-            Err(err) => SuperblockSlot::Unsupported {
-                version,
-                generation,
-                err,
-            },
+            Err(err) => SuperblockSlot::Unsupported { generation, err },
         }
     }
 
@@ -195,14 +188,14 @@ impl Superblock {
         let catalog_offset = u64::from_le_bytes(buf[20..28].try_into().unwrap());
         let catalog_stored_len = u32::from_le_bytes(buf[28..32].try_into().unwrap());
         let catalog_raw_len = u32::from_le_bytes(buf[32..36].try_into().unwrap());
-        let catalog_algo = match CompressionAlgo::from_u8(buf[36]) {
-            Ok(a) => a,
-            Err(_) => return Ok(None),
-        };
+        let catalog_algo = CompressionAlgo::from_u8(buf[36])?;
         let catalog_crc32 = u32::from_le_bytes(buf[40..44].try_into().unwrap());
         let next_table_id = u32::from_le_bytes(buf[44..48].try_into().unwrap());
         let next_page_id = u64::from_le_bytes(buf[48..56].try_into().unwrap());
-        let data_end_offset = u64::from_le_bytes(buf[56..64].try_into().unwrap());
+        // The v0.4 writer left `data_end_offset` at the start of its catalog. Appending there
+        // would destroy the only catalog before the upgraded one is active.
+        let data_end_offset = u64::from_le_bytes(buf[56..64].try_into().unwrap())
+            .max(catalog_offset.saturating_add(catalog_stored_len as u64));
 
         Ok(Some(Superblock {
             version,
@@ -1043,26 +1036,18 @@ impl StorageFile {
             (SuperblockSlot::Invalid, SuperblockSlot::Valid(b)) => Ok(b.generation),
             (
                 SuperblockSlot::Valid(a),
-                SuperblockSlot::Unsupported {
-                    version,
-                    generation,
-                    err,
-                },
+                SuperblockSlot::Unsupported { generation, err },
             ) => {
-                if version > FORMAT_VERSION && generation > a.generation {
+                if generation > a.generation {
                     return Err(err);
                 }
                 Ok(a.generation)
             }
             (
-                SuperblockSlot::Unsupported {
-                    version,
-                    generation,
-                    err,
-                },
+                SuperblockSlot::Unsupported { generation, err },
                 SuperblockSlot::Valid(b),
             ) => {
-                if version > FORMAT_VERSION && generation > b.generation {
+                if generation > b.generation {
                     return Err(err);
                 }
                 Ok(b.generation)
@@ -1155,26 +1140,18 @@ impl StorageFile {
             (SuperblockSlot::Invalid, SuperblockSlot::Valid(b)) => candidates.push((b, 1u8)),
             (
                 SuperblockSlot::Valid(a),
-                SuperblockSlot::Unsupported {
-                    version,
-                    generation,
-                    err,
-                },
+                SuperblockSlot::Unsupported { generation, err },
             ) => {
-                if version > FORMAT_VERSION && generation > a.generation {
+                if generation > a.generation {
                     return Err(err);
                 }
                 candidates.push((a, 0u8));
             }
             (
-                SuperblockSlot::Unsupported {
-                    version,
-                    generation,
-                    err,
-                },
+                SuperblockSlot::Unsupported { generation, err },
                 SuperblockSlot::Valid(b),
             ) => {
-                if version > FORMAT_VERSION && generation > b.generation {
+                if generation > b.generation {
                     return Err(err);
                 }
                 candidates.push((b, 1u8));
@@ -1207,6 +1184,9 @@ impl StorageFile {
             };
             match cat_res {
                 Ok(catalog) => return Ok((sf, catalog)),
+                // The bytes match their CRC32, so this catalog is intact and holds a tag this
+                // version does not know. The older generation would hide committed rows.
+                Err(e) if sf.read_stored_catalog().is_ok() => return Err(e),
                 Err(e) => last_err = Some(e),
             }
         }
@@ -1217,6 +1197,13 @@ impl StorageFile {
     }
 
     fn read_catalog_versioned(&mut self, format_version: u32) -> Result<Catalog> {
+        let stored = self.read_stored_catalog()?;
+        let sb = &self.superblock;
+        let raw = decompress_bytes(&stored, sb.catalog_algo, sb.catalog_raw_len as usize)?;
+        Catalog::deserialize_versioned(&raw, format_version)
+    }
+
+    fn read_stored_catalog(&mut self) -> Result<Vec<u8>> {
         let sb = self.superblock.clone();
         let f = self.ensure_file_mut()?;
         f.seek(SeekFrom::Start(sb.catalog_offset))?;
@@ -1229,8 +1216,7 @@ impl StorageFile {
                 sb.catalog_crc32, actual_crc
             )));
         }
-        let raw = decompress_bytes(&stored, sb.catalog_algo, sb.catalog_raw_len as usize)?;
-        Catalog::deserialize_versioned(&raw, format_version)
+        Ok(stored)
     }
 
     pub fn write_encoded_pax_page(&mut self, encoded: EncodedPaxPage) -> Result<PageMeta> {
@@ -1535,7 +1521,11 @@ impl StorageFile {
             f.sync_data()?;
         }
         self.active_slot = next_slot;
-        self.migrated_from_version = None;
+        if self.migrated_from_version.take().is_some() {
+            // v0.4 skips superblocks it does not know and would open the old one, so replace it.
+            // The upgrade is already durable, and the next checkpoint rewrites this slot.
+            let _ = self.mirror_superblock_both_slots();
+        }
         Ok(())
     }
 
