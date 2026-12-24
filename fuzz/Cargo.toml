@@ -63,6 +63,13 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "fixture"
+path = "fuzz_targets/fixture.rs"
+test = false
+doc = false
+bench = false
+
 # Keep this crate out of the main package so `cargo test` never builds libFuzzer.
 [workspace]
 members = ["."]

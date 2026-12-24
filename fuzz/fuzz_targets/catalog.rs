@@ -1,8 +1,6 @@
 #![no_main]
-use libfuzzer_sys::fuzz_target;
-use squishdb::storage::Catalog;
+#[path = "../../tests/fuzz_targets/mod.rs"]
+#[allow(dead_code)]
+mod fuzz_targets;
 
-fuzz_target!(|data: &[u8]| {
-    let _ = Catalog::deserialize(data);
-    let _ = Catalog::deserialize_v4(data);
-});
+libfuzzer_sys::fuzz_target!(|data: &[u8]| fuzz_targets::catalog(data));

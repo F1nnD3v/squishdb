@@ -1,0 +1,89 @@
+name: Fuzz
+
+on:
+  # Twice a week keeps the corpus cache alive. GitHub drops caches unused for 7 days.
+  schedule:
+    - cron: "17 3 * * 1,4"
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: Fuzzing time per target in seconds (at most 3600)
+        default: "60"
+      targets:
+        description: Space-separated targets, empty for all seven
+        default: ""
+
+permissions:
+  contents: read
+
+# Two campaigns at once would each save a corpus without the other's inputs.
+concurrency:
+  group: fuzz
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  campaign:
+    name: Fuzz campaign
+    runs-on: ubuntu-latest
+    # 7 targets, 2 at a time, 1 hour each, plus builds, merges and minimizing.
+    timeout-minutes: 330
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust nightly
+        uses: dtolnay/rust-toolchain@nightly
+
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --version 0.13.2 --locked
+
+      - name: Check failure reporting with the fixture target
+        run: python3 fuzz/campaign.py self-test
+
+      - name: Restore corpus
+        uses: actions/cache/restore@v4
+        with:
+          path: fuzz/corpus
+          key: fuzz-corpus-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: fuzz-corpus-
+
+      - name: Run campaign
+        env:
+          SECONDS_PER_TARGET: ${{ inputs.seconds || '1800' }}
+          TARGETS: ${{ inputs.targets }}
+        run: |
+          if ! [[ "$SECONDS_PER_TARGET" =~ ^[0-9]+$ ]] || (( SECONDS_PER_TARGET < 1 || SECONDS_PER_TARGET > 3600 )); then
+            echo "seconds must be 1 to 3600" >&2
+            exit 2
+          fi
+          read -ra targets <<< "$TARGETS"
+          python3 fuzz/campaign.py run --seconds "$SECONDS_PER_TARGET" --jobs 2 "${targets[@]}"
+
+      - name: Publish summary
+        if: always()
+        run: |
+          if [ -f fuzz/artifacts/campaign/summary.md ]; then
+            cat fuzz/artifacts/campaign/summary.md >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Infrastructure failure. The campaign did not write a summary." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Save corpus
+        if: always() && hashFiles('fuzz/corpus/**') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: fuzz/corpus
+          key: fuzz-corpus-${{ github.run_id }}-${{ github.run_attempt }}
+
+      # Inputs derive from the seeds in this repository, so they hold no user data.
+      - name: Upload logs, failures and fixture output
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-campaign-${{ github.run_id }}-${{ github.run_attempt }}
+          path: fuzz/artifacts/
+          retention-days: 30
+          if-no-files-found: warn

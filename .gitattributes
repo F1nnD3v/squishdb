@@ -1,0 +1,3 @@
+# Fuzz inputs are exact bytes.
+fuzz/seeds/** -text
+tests/fuzz_regressions/** -text

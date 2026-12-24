@@ -5,7 +5,8 @@ This crate holds libFuzzer targets for `cargo fuzz`. It is a separate crate, so 
 ```bash
 rustup toolchain install nightly
 cargo install cargo-fuzz
-cargo +nightly fuzz run -O parse_sql -- -max_total_time=600
+python3 fuzz/campaign.py run --seconds 60          # all seven targets
+python3 fuzz/campaign.py run --seconds 3600 open_file
 ```
 
 | Target | Input |
@@ -22,6 +23,60 @@ cargo +nightly fuzz run -O parse_sql -- -max_total_time=600
 
 `parse_sql` and `execute_sql` run on a 256 MiB stack. Deep nesting overflows the default stack, and `tests/sql_fuzz.rs` covers that case.
 
-Seed corpora help the file targets. Copy a few small `.sqdb` files into `fuzz/corpus/open_file/` and SQLite files into `fuzz/corpus/sqlite_import/`. Crashes land in `fuzz/artifacts/<target>/`.
+The target bodies are in `tests/fuzz_targets/mod.rs`. `tests/fuzz_regressions.rs` replays the seeds and the saved regression inputs through the same code on stable Rust, as part of `cargo test`.
 
-Use `-rss_limit_mb=2048 -malloc_limit_mb=1024` to report allocations driven by length fields in the input.
+## Campaigns
+
+`.github/workflows/fuzz.yml` runs all seven targets for 30 minutes each on Monday and Thursday. Start it by hand from the Actions tab for a short run. It is separate from CI, so pull requests do not install nightly or wait for it.
+
+`campaign.py run` prints a table with the elapsed time, execution count, stop reason and covered edges of each target. It writes the table, a JSON report with versions, seed and invocation, the logs, and the failing inputs to `fuzz/artifacts/campaign/`. The workflow uploads that directory for 30 days.
+
+| Budget | Value |
+|---|---|
+| CPU | one process per target, two targets at a time |
+| Memory | 2048 MiB resident per process, 1024 MiB per allocation |
+| Time per input | 10 s |
+| Time per target | `--seconds`, then up to 60 s to minimize a failure or 300 s to merge the corpus |
+| Workflow | 330 minutes |
+
+| Result | Meaning |
+|---|---|
+| `completed` | no failure within the time budget |
+| `correctness` | a panic, a sanitizer report or another crash |
+| `timeout` | one input ran longer than 10 s |
+| `resource` | one input exceeded a memory limit |
+| `infrastructure` | the target did not run, exited without a libFuzzer report or hit the wall-clock limit |
+
+A target stops at its first failure. The exit status is 1 for a target failure and 2 for an infrastructure failure.
+
+## Corpora
+
+`fuzz/seeds/<target>/` holds the versioned seeds. `cargo test --test fuzz_regressions -- --ignored write_seeds` writes the codec, catalog and `.sqdb` seeds. `python3 fuzz/make_sqlite_seeds.py` writes the SQLite seeds. The SQL seeds are plain text.
+
+New inputs go to `fuzz/corpus/<target>/`, which git ignores. The next run starts from them. After a run without a failure, the campaign merges that directory down to the inputs that add coverage. The workflow keeps it in the Actions cache between runs.
+
+Do not seed a campaign with a real database. Mutated copies end up in the cache and in public artifacts.
+
+## Replay, minimize and promote a failure
+
+1. Download the `fuzz-campaign-*` artifact. `campaign/summary.md` names the input and the replay command. Files that start with `minimized-` are already minimized.
+2. Replay it with libFuzzer, or on stable Rust without it.
+
+   ```bash
+   python3 fuzz/campaign.py replay parse_sql path/to/input
+   SQUISHDB_FUZZ_INPUT=parse_sql:path/to/input cargo test --test fuzz_regressions -- --nocapture
+   ```
+
+3. Minimize it further if needed with `cargo +nightly fuzz tmin -O parse_sql path/to/input`.
+4. Copy it to `tests/fuzz_regressions/<target>/<what-failed>`. `cargo test --test fuzz_regressions` must fail.
+5. Fix the bug. Add a named test with an assertion on the result when the input alone does not show what the correct behavior is.
+
+`python3 fuzz/campaign.py self-test` checks this path. It feeds the `fixture` target inputs that panic, hang, allocate 2 GiB or exit, then checks the reported result, the saved input and its replay. `fixture` does not call SquishDB. The workflow runs the self-test before each campaign.
+
+## Coverage limits
+
+- `open_file` mutations rarely pass the superblock, catalog and page CRC checks, so most inputs stop at the superblock. `catalog`, `decode_column` and `decode_blocks` reach the decoders behind those checks.
+- `open_file` and `sqlite_import` do not fuzz `-wal` files. `tests/file_corruption.rs` corrupts SquishDB WAL files.
+- `execute_sql` opens a new database for each input, uses one worker and skips inputs that contain `BACKUP`. It finds panics, not wrong query results. `tests/sql_fuzz.rs` compares results.
+- No target covers CSV, Arrow or Parquet import, JSON-RPC, the C ABI or concurrent connections.
+- Inputs are at most 64 KiB.

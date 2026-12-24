@@ -1,0 +1,1 @@
+UPDATE t SET a = a + 1, c = c || '!' WHERE b IS NOT NULL AND NOT (c IN ('a', 'zz')); SELECT DISTINCT c FROM t;

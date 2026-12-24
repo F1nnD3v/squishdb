@@ -1,0 +1,1 @@
+SELECT -9223372036854775808, 1e-3, X'00ff', 'it''s', "id", NULL, 5 % 0, 7 / 2, 1 + 2 * 3 || 'x' FROM t LIMIT 1; -- comment
