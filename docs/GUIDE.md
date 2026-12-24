@@ -45,6 +45,10 @@ squishdb check <file.sqdb> [--full] [--json]          Verify a database or backu
 squishdb analyze <file.sqdb> [--table T] [--sample N] [--json]
                  [--advise [--seed N] [--where EXPR]] Suggest a CLUSTER BY key
                                                       Report storage bytes per column without changing the file
+squishdb optimize <file.sqdb> --target size|speed|balanced [--table T] [--query SQL]
+                  [--sample N] [--seed N] [--out PLAN] [--json]
+                                                      Plan a smaller or faster layout, change nothing
+squishdb optimize <file.sqdb> --apply PLAN [--json]   Rewrite the file as the reviewed plan says
 squishdb migrate <src.sqlite> <dst.sqdb> [--profile P] [--cluster tbl:c1,c2] [--threads N]
                  [--verify]                           Migrate SQLite 3 database directly to .sqdb
 squishdb import <file.sqdb> <src> --table T [--format F] [--delimiter C] [--no-header]
@@ -58,7 +62,7 @@ squishdb rpc <file.sqdb> [--readonly] [--profile P] [--sync-wal]
                                                       Persistent JSON-RPC over stdio
 ```
 
-`import`, `export`, `check`, `analyze`, and `migrate --verify` are unreleased. `v0.5.0-alpha.3` treats the first four words as database file names and opens the REPL.
+`import`, `export`, `check`, `analyze`, `optimize`, and `migrate --verify` are unreleased. `v0.5.0-alpha.3` treats the first five words as database file names and opens the REPL.
 
 Compression profiles are `fast`, `balanced` (default), `max`, and `none`.
 
@@ -267,6 +271,60 @@ After the `ALTER TABLE` and `VACUUM` lines from the plan, the file went from 905
 `--json` adds the same plan as `cluster_plan` to each table, or `null` without `--advise`. If the command cannot read a sampled page, the table gets no plan, `problems` names the page, and the exit code is 2. `source` has the generation, WAL size and live rows that the plan was made from, so run the command again if one of them has changed. `recommended_key` is `null` unless `decision` is `recommend`. The other decisions are `not_enough_rows`, `no_candidate`, `current_key_is_best`, `saving_too_small` and `saving_uncertain`. `baseline` and `selected` are positions in `layouts`. `vacuum_temp_bytes` is the estimated size of the second file that `VACUUM` writes with the selected key.
 
 Planning writes no temporary files and does not change the database. On a table with 1,000,000 rows it took a median of 2.7 seconds and at most 144 MiB of memory on a busy desktop, or 6.9 seconds and 324 MiB with `--sample 64`. The [comparison with real rewrites](experiments/42-cluster-advice.md) lists the errors, including the poor predictions.
+
+### Change a table's layout
+
+Unreleased. [Build from source](#build-from-source) first.
+
+`squishdb optimize` picks a `CLUSTER BY` key and a compression profile for each table. It plans first and changes nothing. `--out` saves the plan, and only `--apply` with that file rewrites the database. This example uses `plant.sqdb` from the previous section:
+
+```bash
+./target/release/squishdb optimize plant.sqdb --target size --table readings --out plan.json \
+  --query "SELECT AVG(temp) FROM readings WHERE device = 'dev-07'" \
+  --query "SELECT device, MAX(humidity) FROM readings WHERE ts >= 1700150000 GROUP BY device"
+./target/release/squishdb optimize plant.sqdb --apply plan.json
+```
+
+| Target | Picks | Rewrites only if |
+|---|---|---|
+| `size` | The fewest bytes of pages and index blocks | The table gets at least 2% smaller |
+| `speed` | The shortest total time of the `--query` workload, and the smallest layout within 5% of it | The workload takes at least 10% less time |
+| `balanced` | With a workload, the fewest bytes among layouts that take at most 10% more time. Without one, the fewest bytes with the `balanced` profile | The table gets at least 2% smaller |
+
+`speed` needs at least one `--query`. A query must be a single `SELECT` that reads only the `--table` table. The time of a workload is the sum over its queries, so repeat a query to give it weight. `size` reports the times but does not use them.
+
+The planner encodes up to 24 pages' worth of rows per table in temporary databases in the system's temporary directory, and `--sample PAGES` changes that limit. It tries the current key, the key from `analyze --advise`, and for `speed` and `balanced` also the filtered columns of the queries. It compares the keys with one profile and then tries other profiles with the best key. Every time is the median of 5 runs that start with empty page caches.
+
+#### Measured example
+
+These are the results for the 200,000 readings, one run per target on a busy desktop. The first query filters by device, the second by time.
+
+| Target | Layout | Table bytes before | Predicted | Achieved | First query, before and after | Second query, before and after |
+|---|---|---|---|---|---|---|
+| `size` | `(device)`, `balanced` | 903,384 | 585,456 | 585,456 | 1.97 ms, 0.28 ms | 1.35 ms, 2.26 ms |
+| `speed` | `(device)`, `none` | 903,384 | 910,248 | 910,249 | 2.13 ms, 0.22 ms | 1.40 ms, 1.44 ms |
+| `balanced` | `(device)`, `balanced` | 903,384 | 585,456 | 585,456 | 2.13 ms, 0.26 ms | 1.48 ms, 1.92 ms |
+
+The rows were in time order. Sorting by device makes the first query faster and the second one slower. The predictions for the second query were too low, 0.74 to 1.62 ms, and times this short vary between runs. Planning took 19 to 35 seconds and each rewrite less than a second. `max` was not the smallest profile here. It took 592,008 bytes.
+
+This planner encoded the whole table, so its byte predictions match. On 1,000,000 rows of the same kind it sampled 393,216, predicted 2,932,503 bytes and got 2,940,125.
+
+#### What a rewrite does
+
+1. It opens the database with the exclusive lock. Any other connection or snapshot makes it stop with `Database busy`.
+2. It stops if a table already has its planned layout, because there is nothing to do. It refuses the plan if the generation, the catalog checksum or the WAL size changed since planning, if the plan has an unknown column, profile or version, or if the volume has less free space than the plan needs. Linux, macOS and Windows on 64-bit processors report free space. On other platforms a full disk stops the rewrite later, with the same result for your data.
+3. It runs a checkpoint and writes a second file through the same path as [`VACUUM`](#vacuum-memory-and-disk-space). Only the planned tables are encoded again. The pages and index blocks of all other tables are copied byte for byte.
+4. It syncs the second file, reads it back with a full `check`, and compares the schemas, the indexes, and the rowid and values of every row in the rewritten tables with the original.
+5. It replaces the original file and reports predicted and achieved bytes and times.
+
+The file does not store a profile. Rows that you insert later use the profile of their own connection, and `VACUUM` encodes every table with the profile of the connection that runs it.
+
+#### If a rewrite fails or you want the old layout
+
+- After an error or a killed process, the database has either its old layout or the complete new one. Open it as usual. `squishdb check <file> --full` confirms that every object is readable.
+- A killed process can leave `mydb.sqdb.vacuum` and `mydb.sqdb.vacuum-sort-<n>` behind. The next rewrite or `VACUUM` removes them.
+- If the error says that the plan is stale, make a new plan.
+- To go back, run `VACUUM readings SORT BY old_key;`. SQL has no statement that removes a key. In Rust, call `db.set_cluster_by("readings", vec![])` and then `db.vacuum()`. A backup from `BACKUP TO 'before.sqdb'` keeps the old file exactly.
 
 ### Query latency
 

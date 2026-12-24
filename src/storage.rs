@@ -990,6 +990,29 @@ impl StorageFile {
         Ok(buf)
     }
 
+    /// Copies `len` stored bytes of `from` to the end of this file and returns their new offset.
+    /// The bytes must match `crc32`, so a copy never spreads damage.
+    pub(crate) fn append_copy(
+        &mut self,
+        from: &mut File,
+        offset: u64,
+        len: u32,
+        crc32: u32,
+    ) -> Result<u64> {
+        from.seek(SeekFrom::Start(offset))?;
+        let mut stored = vec![0u8; len as usize];
+        from.read_exact(&mut stored)?;
+        if crc32fast::hash(&stored) != crc32 {
+            return Err(Error::Corruption(format!("CRC32 mismatch at offset {}", offset)));
+        }
+        let to = self.superblock.data_end_offset.max(DATA_START_OFFSET);
+        let f = self.ensure_file_mut()?;
+        f.seek(SeekFrom::Start(to))?;
+        fault::write_all(Point::PageWrite, f, &stored)?;
+        self.superblock.data_end_offset = to + len as u64;
+        Ok(to)
+    }
+
     /// Reads one stored chunk of a page. `data_base` comes from `read_pax_header`.
     pub(crate) fn read_chunk(
         &mut self,
