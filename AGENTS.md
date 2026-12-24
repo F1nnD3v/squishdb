@@ -12,7 +12,7 @@ Every merge request or pull request must update the README benchmark charts befo
    - `python3 benchmarks/compare_sqlite.py balanced`
    - `python3 benchmarks/compare_industry.py`
    - `python3 benchmarks/bench_v2.py`
-4. Regenerate [docs/charts/storage-comparison.svg](docs/charts/storage-comparison.svg) and [docs/charts/speed-comparison.svg](docs/charts/speed-comparison.svg) via `python3 benchmarks/update_charts.py`, and update the benchmark table and throughput numbers in [README.md](README.md) so the prose and SVG charts match the latest measured numbers.
+4. Regenerate [docs/charts/storage-comparison.svg](docs/charts/storage-comparison.svg) and [docs/charts/speed-comparison.svg](docs/charts/speed-comparison.svg) via `python3 benchmarks/update_charts.py --measure-throughput`. The script also writes the numbers in [README.md](README.md) between `<!-- NAME:start -->` and `<!-- NAME:end -->`, and copies the raw reports to `docs/benchmarks/`. Commit them with the charts, and update the prose around them to match.
 5. Never submit stale charts or hand-edited numbers that do not match the JSON benchmark output.
 
 ## Engineering rules

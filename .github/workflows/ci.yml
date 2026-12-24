@@ -125,6 +125,7 @@ jobs:
         run: |
           python3 -m pip install pyarrow
           python3 benchmarks/test_bench_verification.py
+          python3 benchmarks/test_latency.py
 
   format-compat:
     name: File format against published releases (Linux)

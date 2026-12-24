@@ -266,18 +266,20 @@ A database lives in one `.sqdb` file with double-buffered A/B CRC32 superblocks,
 
 ## Benchmarks
 
-Measured against vacuumed SQLite C and Apache Parquet with Zstd level 9 on the same synthetic relational datasets. The timings come from one run on a 4 vCPU Linux cloud VM:
+Measured against vacuumed SQLite C and Apache Parquet with Zstd level 9 on the same synthetic relational datasets:
 
 ![Disk size comparison on identical rows](docs/charts/storage-comparison.svg)
 
 ![Query latency and insert throughput comparison](docs/charts/speed-comparison.svg)
 
+<!-- headline-table:start -->
 | Benchmark | SQLite C | Parquet (Zstd L9) | SquishDB v0.5 | Comparison |
 |---|---:|---:|---:|---:|
 | GROUP BY + SUM/AVG/COUNT (100k rows) | 19.78 ms, 9.21 MB | n/a | 1.68 ms, 1.16 MB | 11.75x faster, 7.97x smaller |
 | 200 random UUID lookups (40k rows, B-tree) | 1.95 ms, 4.64 MB | n/a | 18.83 ms, 2.41 MB | 9.64x slower, 1.93x smaller |
 | UUID B-tree index disk overhead (40k rows) | +1,752 KB | n/a | +932 KB | 1.88x smaller B-tree index |
 | Random 4 KB blobs (incompressible) | 8.80 MB | 7.85 MB | 7.81 MB | +0.58 B/row overhead |
+<!-- headline-table:end -->
 
 ### File size by row order
 
@@ -310,18 +312,28 @@ The script reads every Parquet and SquishDB file back and requires the same rows
 
 The two formats still differ in layout. SquishDB compresses 16,384-row pages with the balanced profile and adds zone maps and Bloom filters. PyArrow 27.0.0 writes one row group per file with dictionary encoding, Zstd level 9, and its default page size. SquishDB load times include process startup and parsing the input stream, and clustering adds a sort and a `VACUUM`. Parquet times start from an Arrow table in memory, so compare the cost of clustering within each format.
 
+### Query latency
+
+<!-- latency-table:start -->
+The published timings come from one run on a 4 vCPU Linux cloud VM. Each query timing is a single measurement.
+<!-- latency-table:end -->
+
+`benchmarks/bench_v2.py` starts a new process per engine and round and keeps every sample. It reports p95 from 200 samples and p99 from 1,000. [docs/BENCHMARKS.md](docs/BENCHMARKS.md) lists what each time includes, the cache conditions, and how to repeat a short or full run.
+
 ### Query checks
 
-Query timings are single runs on a 4-core Linux VM. After timing, `benchmarks/bench_v2.py` runs the same SQL on the same files and compares every value with SQLite. UUID lookups, group keys, and counts must be equal. `SUM` and `AVG` may differ by a relative 1e-9 or an absolute 1e-6, because the engines add floats in different orders. A mismatch exits nonzero and writes no results, and `benchmarks/update_charts.py` refuses results without this check.
+After timing, `benchmarks/bench_v2.py` runs the same SQL on the same files and compares every value with SQLite. UUID lookups, group keys, and counts must be equal. `SUM` and `AVG` may differ by a relative 1e-9 or an absolute 1e-6, because the engines add floats in different orders. A mismatch exits nonzero and writes no results, and `benchmarks/update_charts.py` refuses results without this check.
 
 ### Insert throughput
 
+<!-- throughput-list:start -->
 Measured in release mode on a 4-vCPU Linux cloud VM:
 
 - Single-row auto-commit with `sync_wal = true` (fsync per row) measured 10,919 rows/sec.
 - Single-row auto-commit with `sync_wal = false` (buffered WAL) measured 694,365 rows/sec.
 - Batched WAL transaction at 1,000 rows per `COMMIT` with `sync_wal = true` measured 394,090 rows/sec.
 - Direct bulk PAX-v4 load plus parallel Brotli checkpoint over 50,000 rows measured 2,285,597 rows/sec.
+<!-- throughput-list:end -->
 
 Single-row fsynced writes are bound by disk fsync latency, so wrap bulk writes in `BEGIN` / `COMMIT` or call `insert_batch` or `bulk_insert`.
 
@@ -375,12 +387,13 @@ cargo test --release
 # Head-to-head SQLite and Parquet benchmarks (Python 3; optional pyarrow for Parquet)
 python3 benchmarks/compare_sqlite.py balanced
 python3 benchmarks/compare_industry.py
-python3 benchmarks/bench_v2.py
+python3 benchmarks/bench_v2.py          # --smoke for a short run that is never published
 
 # Check that bench_v2.py rejects wrong results (needs pyarrow)
 python3 benchmarks/test_bench_verification.py
+python3 benchmarks/test_latency.py
 
-# Regenerate the README SVG charts and row order tables from the benchmark JSON output
+# Regenerate the SVG charts and README numbers from the JSON reports, and copy the reports to docs/benchmarks
 python3 benchmarks/update_charts.py --measure-throughput
 ```
 

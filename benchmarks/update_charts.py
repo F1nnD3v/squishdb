@@ -1,31 +1,48 @@
 """
 Regenerates docs/charts/storage-comparison.svg, docs/charts/speed-comparison.svg, and the
-row order tables in README.md directly from measured benchmark JSON files:
+README.md text between `<!-- NAME:start -->` and `<!-- NAME:end -->` from measured benchmark JSON files:
   - benchmarks/v2_results.json
   - benchmarks/industry_results.json
   - benchmarks/throughput_results.json
+
+Copies the three reports to docs/benchmarks, so commit them with the charts.
+
+    python3 benchmarks/update_charts.py --measure-throughput
+    python3 benchmarks/update_charts.py --reports docs/benchmarks   render the published reports again
 """
 
+import argparse
 import json
 import math
 import os
 import re
+import shutil
+import statistics
 import subprocess
-import sys
 
+from latency import PERCENTILES, require, run_settings
 from result_check import require_verified
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BENCH_DIR = os.path.join(ROOT, "benchmarks")
 CHARTS_DIR = os.path.join(ROOT, "docs", "charts")
+README_PATH = os.path.join(ROOT, "README.md")
+PUBLISHED_DIR = os.path.join(ROOT, "docs", "benchmarks")
+REPORTS = ("v2_results.json", "industry_results.json", "throughput_results.json")
+THROUGHPUT_ROUNDS = 5
 
 
 def mb(b: int) -> float:
     return b / (1024.0 * 1024.0)
 
 
-def measure_throughput():
-    """Runs release throughput benchmark test and parses measured rows/sec."""
+def warm(section, engine):
+    """Summary of the warm-connection query times in milliseconds."""
+    return section["latency"]["engines"][engine]["warm_query_ms"]["summary"]
+
+
+def measure_throughput(path):
+    """Runs the release throughput test several times and reports the median rows/sec of each rate."""
     cmd = [
         "cargo",
         "test",
@@ -36,24 +53,47 @@ def measure_throughput():
         "--",
         "--nocapture",
     ]
-    proc = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, check=True)
-    out = proc.stdout + "\n" + proc.stderr
-
-    def grab(pattern: str) -> int:
-        m = re.search(pattern, out)
-        if not m:
-            raise RuntimeError(f"Could not find '{pattern}' in cargo test output:\n{out}")
-        return int(m.group(1))
-
-    data = {
-        "single_row_fsync_rps": grab(r"sync_wal=true, fsync every row\): .* = (\d+) rows/sec"),
-        "single_row_buffered_rps": grab(r"sync_wal=false\): .* = (\d+) rows/sec"),
-        "batched_1k_fsync_rps": grab(r"Batched WAL tx .* = (\d+) rows/sec"),
-        "bulk_pax_checkpoint_rps": grab(r"Bulk PAX-v4 insert .* = (\d+) rows/sec"),
+    patterns = {
+        "single_row_fsync_rps": r"sync_wal=true, fsync every row\): .* = (\d+) rows/sec",
+        "single_row_buffered_rps": r"sync_wal=false\): .* = (\d+) rows/sec",
+        "batched_1k_fsync_rps": r"Batched WAL tx .* = (\d+) rows/sec",
+        "bulk_pax_checkpoint_rps": r"Bulk PAX-v4 insert .* = (\d+) rows/sec",
     }
-    with open(os.path.join(BENCH_DIR, "throughput_results.json"), "w", encoding="utf-8") as f:
+    run = run_settings("full")
+    samples = {field: [] for field in patterns}
+    for _ in range(THROUGHPUT_ROUNDS):
+        proc = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, check=True)
+        out = proc.stdout + "\n" + proc.stderr
+        for field, pattern in patterns.items():
+            m = re.search(pattern, out)
+            if not m:
+                raise RuntimeError(f"Could not find '{pattern}' in cargo test output:\n{out}")
+            samples[field].append(int(m.group(1)))
+    data = {"run": run, "samples": samples,
+            **{field: statistics.median(values) for field, values in samples.items()}}
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
         json.dump(data, f, indent=2)
-    return data
+
+
+def load_throughput(path):
+    with open(path, "r", encoding="utf-8") as f:
+        tp = json.load(f)
+    require(tp.get("samples"), f"{path} has no raw samples. Run update_charts.py --measure-throughput.")
+    for field, values in tp["samples"].items():
+        require(tp[field] == statistics.median(values), f"{path}: {field} is not the median of its samples")
+    return tp
+
+
+def speed_ratio(sqlite_ms: float, squish_ms: float) -> str:
+    if squish_ms > sqlite_ms:
+        return f"{squish_ms/sqlite_ms:.2f}x slower"
+    return f"{sqlite_ms/squish_ms:.2f}x faster"
+
+
+def random_blobs(industry):
+    """The incompressible workload and the bytes per row that SquishDB adds to it."""
+    blobs = next(x for x in industry["workloads"] if "Random Blobs" in x["label"])
+    return blobs, (blobs["squish_balanced"] - 2000 * 4096) / 2000.0
 
 
 def size_ratio(other: int, squish: int) -> str:
@@ -61,9 +101,8 @@ def size_ratio(other: int, squish: int) -> str:
 
 
 def generate_storage_svg(v2, industry):
-    blobs = next(x for x in industry["workloads"] if "Random Blobs" in x["label"])
+    blobs, blob_overhead_per_row = random_blobs(industry)
     pt = v2["point_lookups"]
-    blob_overhead_per_row = (blobs["squish_balanced"] - 2000 * 4096) / 2000.0
 
     # Scale: x=195 (0 MB) to x=595 (15 MB) -> 400 / 15 = 26.6667 px/MB
     px_per_mb = 400.0 / 15.0
@@ -176,40 +215,102 @@ def row_order_tables(v2) -> str:
                 f"| {c['label']} | {order_text} | {sq:,} | {pq:,} | {sh:,} "
                 f"| {size_ratio(sq, sh)} | {size_ratio(pq, sh)} |"
             )
-        ms = [c[f"{e}_{o}_ms"] for e in ("parquet", "squish") for o in ("original", "clustered")]
+        ms = [c[f"{e}_{o}_ms"]["summary"]["median"] for e in ("parquet", "squish") for o in ("original", "clustered")]
         costs.append(f"| {c['label']} | " + " | ".join(f"{m:.0f} ms" for m in ms) + " |")
     return (
         "File sizes in bytes:\n\n" + "\n".join(sizes)
-        + "\n\nLoad time, median of three runs:\n\n" + "\n".join(costs)
+        + f"\n\nLoad time, median of {v2['run']['sizes']['load_runs']} runs:\n\n" + "\n".join(costs)
     )
 
 
-def update_readme(v2):
-    path = os.path.join(ROOT, "README.md")
-    with open(path, "r", encoding="utf-8") as f:
+def fmt_ms(ms):
+    """Milliseconds with three digits after the point below 1 ms, or n/a for a missing percentile."""
+    return "n/a" if ms is None else f"{ms:,.3f} ms" if ms < 1 else f"{ms:,.2f} ms"
+
+
+def headline_table(v2, industry) -> str:
+    pt, olap = v2["point_lookups"], v2["analytics"]
+    orders = next(c for c in v2["clustering"] if "E-Commerce" in c["label"])
+    blobs, blob_overhead = random_blobs(industry)
+    lines = [
+        "| Benchmark | SQLite C | Parquet (Zstd L9) | SquishDB v0.5 | Comparison |",
+        "|---|---:|---:|---:|---:|",
+    ]
+    for name, section, engines, sq, sh in (
+        ("GROUP BY + SUM/AVG/COUNT, median (100k rows)", olap, ("sqlite", "squish"),
+         orders["sqlite_bytes"], orders["squish_original_bytes"]),
+        ("UUID lookup, median (40k rows, B-tree)", pt, ("sqlite_idx", "squish_idx"),
+         pt["sqlite_with_idx_bytes"], pt["squish_idx_bytes"]),
+    ):
+        sq_ms, sh_ms = (warm(section, e)["median"] for e in engines)
+        lines.append(f"| {name} | {fmt_ms(sq_ms)}, {mb(sq):.2f} MB | n/a | {fmt_ms(sh_ms)}, {mb(sh):.2f} MB "
+                     f"| {speed_ratio(sq_ms, sh_ms)}, {size_ratio(sq, sh)} |")
+    sq, sh = pt["sqlite_idx_overhead_bytes"], pt["squish_idx_overhead_bytes"]
+    lines.append(f"| UUID B-tree index disk overhead (40k rows) | +{sq / 1024:,.0f} KB | n/a "
+                 f"| +{sh / 1024:,.0f} KB | {size_ratio(sq, sh)} B-tree index |")
+    lines.append(f"| Random 4 KB blobs (incompressible) | {mb(blobs['sqlite']):.2f} MB | {mb(blobs['parquet_zstd9']):.2f} MB "
+                 f"| {mb(blobs['squish_balanced']):.2f} MB | {blob_overhead:+.2f} B/row overhead |")
+    return "\n".join(lines)
+
+
+def machine(run) -> str:
+    hw = run["hardware"]
+    ram = f", {hw['ram_bytes'] / 2**30:.0f} GiB RAM" if hw["ram_bytes"] else ""
+    return f"{hw['cpu']}, {hw['logical_cores']} logical cores{ram}, {run['os']}"
+
+
+def latency_table(v2) -> str:
+    lines = [
+        "| Query | Engine | Samples | Median | " + " | ".join(f"p{p}" for p in PERCENTILES)
+        + " | Open and first query, new process | Peak process memory |",
+        "|---|---|---:|---:|" + "---:|" * len(PERCENTILES) + "---:|---:|",
+    ]
+    for name, section, engines in (
+        ("GROUP BY + SUM/AVG/COUNT (100k rows)", v2["analytics"], ("sqlite", "squish")),
+        ("UUID lookup (40k rows, B-tree)", v2["point_lookups"], ("sqlite_idx", "squish_idx")),
+    ):
+        for label, engine in zip(("SQLite C", "SquishDB"), engines):
+            record, s = section["latency"]["engines"][engine], warm(section, engine)
+            cells = [name, label, f"{s['n']:,}", fmt_ms(s["median"]), *(fmt_ms(s[f"p{p}"]) for p in PERCENTILES),
+                     fmt_ms(record["open_and_first_query_ms"]["summary"]["median"]),
+                     f"{mb(record['peak_rss_bytes']['summary']['median']):.1f} MiB"]
+            lines.append("| " + " | ".join(cells) + " |")
+    return "\n".join(lines) + (
+        f"\n\nMeasured on {machine(v2['run'])}. [The raw report](docs/benchmarks/v2_results.json) has every sample."
+    )
+
+
+def throughput_list(tp) -> str:
+    return f"""Medians of {len(tp['samples']['single_row_fsync_rps'])} runs in release mode on {machine(tp['run'])}:
+
+- Single-row auto-commit with `sync_wal = true` (fsync per row) measured {tp['single_row_fsync_rps']:,} rows/sec.
+- Single-row auto-commit with `sync_wal = false` (buffered WAL) measured {tp['single_row_buffered_rps']:,} rows/sec.
+- Batched WAL transaction at 1,000 rows per `COMMIT` with `sync_wal = true` measured {tp['batched_1k_fsync_rps']:,} rows/sec.
+- Direct bulk PAX-v4 load plus parallel Brotli checkpoint over 50,000 rows measured {tp['bulk_pax_checkpoint_rps']:,} rows/sec."""
+
+
+def update_readme(blocks):
+    with open(README_PATH, "r", encoding="utf-8") as f:
         text = f.read()
-    start, end = "<!-- row-order-tables:start -->\n", "\n<!-- row-order-tables:end -->"
-    head, rest = text.split(start)
-    _, tail = rest.split(end)
-    with open(path, "w", encoding="utf-8", newline="\n") as f:
-        f.write(head + start + row_order_tables(v2) + end + tail)
+    for name, block in blocks.items():
+        start, end = f"<!-- {name}:start -->\n", f"\n<!-- {name}:end -->"
+        head, rest = text.split(start)
+        _, tail = rest.split(end)
+        text = head + start + block + end + tail
+    with open(README_PATH, "w", encoding="utf-8", newline="\n") as f:
+        f.write(text)
 
 
 def generate_speed_svg(v2, tp):
-    gb_sq = v2["analytics"]["sqlite_ms"]
-    gb_sh = v2["analytics"]["squish_ms"]
-    pt_sq = v2["point_lookups"]["sqlite_idx_ms"]
-    pt_sh = v2["point_lookups"]["squish_idx_ms"]
+    gb_sq, gb_sh = (warm(v2["analytics"], e)["median"] for e in ("sqlite", "squish"))
+    pt_sq, pt_sh = (warm(v2["point_lookups"], e)["median"] for e in ("sqlite_idx", "squish_idx"))
 
-    max_ms = max(gb_sq, gb_sh, pt_sq, pt_sh, 25.0)
-    axis_max = math.ceil(max_ms / 5.0) * 5.0
-    px_per_ms = 420.0 / axis_max
+    # A lookup takes microseconds and a GROUP BY milliseconds, so each pair has its own scale.
+    def wm(ms: float, other: float) -> float:
+        return round(ms / max(ms, other) * 300.0, 1)
 
-    def wm(ms: float) -> float:
-        return round(ms * px_per_ms, 1)
-
-    def xm(ms: float) -> float:
-        return round(205.0 + ms * px_per_ms + 6.5, 1)
+    def xm(ms: float, other: float) -> float:
+        return round(205.0 + wm(ms, other) + 6.5, 1)
 
     # Log10 scale for throughput: 10^2 to 10^7 across 420 px -> 84 px/decade
     def wt(rps: int) -> float:
@@ -224,22 +325,8 @@ def generate_speed_svg(v2, tp):
     r3 = tp["batched_1k_fsync_rps"]
     r4 = tp["bulk_pax_checkpoint_rps"]
 
-    t1 = round(axis_max * 0.4)
-    t2 = round(axis_max * 0.8)
-    t3 = round(axis_max)
-    x_t1 = round(205.0 + t1 * px_per_ms, 1)
-    x_t2 = round(205.0 + t2 * px_per_ms, 1)
-    x_t3 = round(205.0 + t3 * px_per_ms, 1)
-
-    def ratio(sqlite_ms: float, squish_ms: float) -> str:
-        if sqlite_ms <= 0 or squish_ms <= 0:
-            return "n/a"
-        if squish_ms > sqlite_ms:
-            return f"{squish_ms/sqlite_ms:.2f}x slower"
-        return f"{sqlite_ms/squish_ms:.2f}x faster"
-
-    gb_ratio = ratio(gb_sq, gb_sh)
-    pt_ratio = ratio(pt_sq, pt_sh)
+    gb_ratio = speed_ratio(gb_sq, gb_sh)
+    pt_ratio = speed_ratio(pt_sq, pt_sh)
 
     svg = f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 355" width="760" height="355" role="img" aria-label="Query latency and insert throughput comparison for SquishDB and SQLite">
   <defs>
@@ -263,38 +350,31 @@ def generate_speed_svg(v2, tp):
 
   <rect class="bg" x="0.5" y="0.5" width="759" height="354" rx="10" />
 
-  <!-- Top section: Query latency -->
-  <text class="title" x="24" y="34">Query latency (ms, lower is better)</text>
+  <!-- Top section: Median query latency -->
+  <text class="title" x="24" y="34">Median query latency</text>
   <rect class="bar-sqlite" x="310" y="24" width="10" height="10" rx="2" />
   <text class="legend" x="326" y="33">SQLite C</text>
   <rect class="bar-squish" x="402" y="24" width="10" height="10" rx="2" />
   <text class="legend" x="418" y="33">SquishDB v0.5</text>
 
   <line class="grid" x1="205" y1="50" x2="205" y2="148" />
-  <line class="grid" x1="{x_t1}" y1="50" x2="{x_t1}" y2="148" />
-  <line class="grid" x1="{x_t2}" y1="50" x2="{x_t2}" y2="148" />
-  <line class="grid" x1="{x_t3}" y1="50" x2="{x_t3}" y2="148" />
-
-  <text class="axis" x="205" y="162" text-anchor="middle">0 ms</text>
-  <text class="axis" x="{x_t1}" y="162" text-anchor="middle">{t1} ms</text>
-  <text class="axis" x="{x_t2}" y="162" text-anchor="middle">{t2} ms</text>
-  <text class="axis" x="{x_t3}" y="162" text-anchor="middle">{t3} ms</text>
+  <text class="axis" x="205" y="162">Warm connection, lower is better. Each pair of bars has its own scale.</text>
 
   <!-- GROUP BY -->
   <text class="label" x="24" y="70">GROUP BY + aggregates</text>
   <text class="sub" x="24" y="85">100k rows (parallel)</text>
-  <rect class="bar-sqlite" x="205" y="57" width="{wm(gb_sq)}" height="13" rx="2" />
-  <text class="val" x="{xm(gb_sq)}" y="68">{gb_sq:.2f} ms</text>
-  <rect class="bar-squish" x="205" y="74" width="{wm(gb_sh)}" height="13" rx="2" />
-  <text class="val-sq" x="{xm(gb_sh)}" y="85">{gb_sh:.2f} ms ({gb_ratio})</text>
+  <rect class="bar-sqlite" x="205" y="57" width="{wm(gb_sq, gb_sh)}" height="13" rx="2" />
+  <text class="val" x="{xm(gb_sq, gb_sh)}" y="68">{fmt_ms(gb_sq)}</text>
+  <rect class="bar-squish" x="205" y="74" width="{wm(gb_sh, gb_sq)}" height="13" rx="2" />
+  <text class="val-sq" x="{xm(gb_sh, gb_sq)}" y="85">{fmt_ms(gb_sh)} ({gb_ratio})</text>
 
   <!-- UUID lookups -->
-  <text class="label" x="24" y="121">200 random UUID lookups</text>
+  <text class="label" x="24" y="121">Random UUID lookup</text>
   <text class="sub" x="24" y="136">40k rows, B-tree indexed</text>
-  <rect class="bar-sqlite" x="205" y="108" width="{wm(pt_sq)}" height="13" rx="2" />
-  <text class="val" x="{xm(pt_sq)}" y="119">{pt_sq:.2f} ms</text>
-  <rect class="bar-squish" x="205" y="125" width="{wm(pt_sh)}" height="13" rx="2" />
-  <text class="val-sq" x="{xm(pt_sh)}" y="136">{pt_sh:.2f} ms ({pt_ratio})</text>
+  <rect class="bar-sqlite" x="205" y="108" width="{wm(pt_sq, pt_sh)}" height="13" rx="2" />
+  <text class="val" x="{xm(pt_sq, pt_sh)}" y="119">{fmt_ms(pt_sq)}</text>
+  <rect class="bar-squish" x="205" y="125" width="{wm(pt_sh, pt_sq)}" height="13" rx="2" />
+  <text class="val-sq" x="{xm(pt_sh, pt_sq)}" y="136">{fmt_ms(pt_sh)} ({pt_ratio})</text>
 
   <line class="sep" x1="24" y1="178" x2="736" y2="178" />
 
@@ -337,10 +417,13 @@ def generate_speed_svg(v2, tp):
         f.write(svg)
 
 
-def main():
-    v2_path = os.path.join(BENCH_DIR, "v2_results.json")
-    ind_path = os.path.join(BENCH_DIR, "industry_results.json")
-    tp_path = os.path.join(BENCH_DIR, "throughput_results.json")
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--reports", default=BENCH_DIR, help="directory that holds the three reports")
+    parser.add_argument("--measure-throughput", action="store_true",
+                        help="run the insert throughput test first, also done if its report is missing")
+    args = parser.parse_args(argv)
+    v2_path, ind_path, tp_path = (os.path.join(args.reports, name) for name in REPORTS)
 
     with open(v2_path, "r", encoding="utf-8") as f:
         v2 = json.load(f)
@@ -348,15 +431,23 @@ def main():
     with open(ind_path, "r", encoding="utf-8") as f:
         industry = json.load(f)
 
-    if "--measure-throughput" in sys.argv or not os.path.exists(tp_path):
-        tp = measure_throughput()
-    else:
-        with open(tp_path, "r", encoding="utf-8") as f:
-            tp = json.load(f)
+    if args.measure_throughput or not os.path.exists(tp_path):
+        measure_throughput(tp_path)
+    tp = load_throughput(tp_path)
 
     generate_storage_svg(v2, industry)
     generate_speed_svg(v2, tp)
-    update_readme(v2)
+    update_readme({
+        "headline-table": headline_table(v2, industry),
+        "row-order-tables": row_order_tables(v2),
+        "latency-table": latency_table(v2),
+        "throughput-list": throughput_list(tp),
+    })
+    if os.path.abspath(args.reports) != PUBLISHED_DIR:
+        os.makedirs(PUBLISHED_DIR, exist_ok=True)
+        for name in REPORTS:
+            shutil.copyfile(os.path.join(args.reports, name), os.path.join(PUBLISHED_DIR, name))
+        print(f"Copied the raw reports to {PUBLISHED_DIR}")
     print("Updated docs/charts/storage-comparison.svg, docs/charts/speed-comparison.svg, and README.md")
 
 
