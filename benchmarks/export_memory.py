@@ -20,10 +20,10 @@ ROUNDS = 2
 FORMATS = ("csv", "arrow", "parquet")  # TSV uses the CSV writer
 
 
-def run_peak_rss(cmd: list[str]) -> tuple[float, int]:
-    """Runs `cmd` and returns (seconds, peak RSS in bytes)."""
+def run_measured(cmd: list[str], **popen) -> tuple[int, float, int]:
+    """Runs `cmd` and returns (exit code, seconds, peak RSS in bytes)."""
     t0 = time.perf_counter()
-    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL)
+    proc = subprocess.Popen(cmd, **popen)
     if os.name == "nt":
         import ctypes
         from ctypes import wintypes
@@ -47,8 +47,14 @@ def run_peak_rss(cmd: list[str]) -> tuple[float, int]:
         secs = time.perf_counter() - t0
         proc.returncode = os.waitstatus_to_exitcode(status)
         peak = usage.ru_maxrss * (1 if sys.platform == "darwin" else 1024)
-    if proc.returncode:
-        raise SystemExit(f"{cmd} exited with {proc.returncode}")
+    return proc.returncode, secs, peak
+
+
+def run_peak_rss(cmd: list[str]) -> tuple[float, int]:
+    """Runs `cmd`, which must succeed, and returns (seconds, peak RSS in bytes)."""
+    code, secs, peak = run_measured(cmd, stdout=subprocess.DEVNULL)
+    if code:
+        raise SystemExit(f"{cmd} exited with {code}")
     return secs, peak
 
 

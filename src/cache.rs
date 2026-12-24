@@ -138,6 +138,17 @@ impl<K: Eq + Hash + Copy, V> LruMap<K, V> {
         evicted_key
     }
 
+    /// True if values of `bytes` each would pass `max_bytes` with one more. Never for an empty map.
+    pub(crate) fn is_full_for(&self, bytes: usize, max_bytes: usize) -> bool {
+        !self.map.is_empty() && self.map.len() >= max_bytes / bytes.max(1)
+    }
+
+    pub(crate) fn pop_oldest(&mut self) -> Option<K> {
+        let key = self.nodes[self.head?].as_ref()?.key;
+        self.remove(&key);
+        Some(key)
+    }
+
     pub fn remove(&mut self, key: &K) -> Option<V> {
         let idx = self.map.remove(key)?;
         self.detach(idx);
@@ -161,6 +172,7 @@ pub struct PageCache {
     pages: LruMap<u64, Vec<Row>>,
     cols: LruMap<(u64, u32), ColumnVector>,
     page_col_keys: HashMap<u64, Vec<u32>>,
+    max_bytes: Option<usize>,
     pub hits: u64,
     pub misses: u64,
 }
@@ -173,6 +185,7 @@ impl PageCache {
             pages: LruMap::new(max_pages),
             cols: LruMap::new(max_cols),
             page_col_keys: HashMap::new(),
+            max_bytes: None,
             hits: 0,
             misses: 0,
         }
@@ -188,7 +201,25 @@ impl PageCache {
         }
     }
 
+    /// Limits the decoded pages and the decoded columns to about `max_bytes` each.
+    ///
+    /// shortcut: assumes that the values in the cache have the size of the new one, so a mix of
+    /// sizes can take twice as much. Store a size per entry if that matters.
+    pub(crate) fn set_max_bytes(&mut self, max_bytes: Option<usize>) {
+        self.clear();
+        self.max_bytes = max_bytes;
+    }
+
     pub fn insert(&mut self, page_id: u64, rows: Vec<Row>) {
+        if let Some(max) = self.max_bytes {
+            let bytes = rows.iter().map(crate::memory::row_bytes).sum();
+            if bytes > max {
+                return;
+            }
+            while self.pages.is_full_for(bytes, max) {
+                self.pages.pop_oldest();
+            }
+        }
         self.pages.insert(page_id, rows);
     }
 
@@ -226,19 +257,28 @@ impl PageCache {
 
     pub fn insert_col(&mut self, page_id: u64, col_key: u32, vec: ColumnVector) {
         let key = (page_id, col_key);
-        let existed = self.cols.contains_key(&key);
-        if let Some((ev_pid, ev_ck)) = self.cols.insert(key, vec) {
-            if let Some(v) = self.page_col_keys.get_mut(&ev_pid) {
-                if let Some(pos) = v.iter().position(|&c| c == ev_ck) {
-                    v.swap_remove(pos);
-                }
-                if v.is_empty() {
-                    self.page_col_keys.remove(&ev_pid);
-                }
+        if let Some(max) = self.max_bytes {
+            let bytes = vec.mem_bytes();
+            while self.cols.is_full_for(bytes, max) {
+                let evicted = self.cols.pop_oldest();
+                self.forget_col(evicted);
             }
         }
+        let existed = self.cols.contains_key(&key);
+        let evicted = self.cols.insert(key, vec);
+        self.forget_col(evicted);
         if !existed {
             self.page_col_keys.entry(page_id).or_default().push(col_key);
+        }
+    }
+
+    fn forget_col(&mut self, evicted: Option<(u64, u32)>) {
+        let Some((page_id, col_key)) = evicted else { return };
+        if let Some(keys) = self.page_col_keys.get_mut(&page_id) {
+            keys.retain(|&c| c != col_key);
+            if keys.is_empty() {
+                self.page_col_keys.remove(&page_id);
+            }
         }
     }
 

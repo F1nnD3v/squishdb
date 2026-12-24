@@ -17,6 +17,7 @@ pub mod ffi;
 mod import_tests;
 pub mod index;
 pub mod lock;
+mod memory;
 pub mod mvcc;
 pub mod optimize;
 pub mod parallel;
@@ -56,6 +57,7 @@ use crate::index::{
     IndexEntry, IndexKind, RangeBound, INDEX_BLOCK_ENTRIES,
 };
 use crate::lock::OsFileLock;
+use crate::memory::{Held, MemoryBudget};
 use crate::parallel::ParallelPool;
 use crate::pax::{encode_pax_page, CompressionProfile, DEFAULT_PAGE_ROWS};
 use crate::shared::{HotRows, Shared};
@@ -91,6 +93,9 @@ pub struct DbOptions {
     pub index_cache_blocks: usize,
     /// Parallel worker threads (0 = auto-detect up to 8 cores, 1 = single-threaded).
     pub parallel_workers: usize,
+    /// Estimated bytes of working memory that the statements of one handle may use. A statement
+    /// that needs more fails with `Error::MemoryLimit`. The process uses more than this.
+    pub memory_limit: Option<usize>,
 }
 
 impl DbOptions {
@@ -111,6 +116,7 @@ impl Default for DbOptions {
             cache_pages: 64,
             index_cache_blocks: 64,
             parallel_workers: 0,
+            memory_limit: None,
         }
     }
 }
@@ -286,6 +292,10 @@ struct SavepointState {
     snapshot_catalog: Shared<Catalog>,
     snapshot_hot: HotBuffers,
     wal_ops_len: usize,
+    /// `TxState::memory` when the savepoint began.
+    tx_bytes: usize,
+    /// The copy in `snapshot_hot`.
+    _memory: Held,
 }
 
 struct TxState {
@@ -296,6 +306,8 @@ struct TxState {
     implicit_savepoint_tx: bool,
     /// `bulk_insert` writes pages that only the closing checkpoint publishes.
     staged_import: bool,
+    /// Rows and row ids that wait for COMMIT.
+    memory: Held,
 }
 
 pub struct Database {
@@ -310,6 +322,9 @@ pub struct Database {
     cache: PageCache,
     index_cache: IndexBlockCache,
     options: DbOptions,
+    memory: MemoryBudget,
+    /// Estimated bytes that `bulk_insert` added to the hot buffers since it last wrote pages.
+    bulk_bytes: usize,
     pool: ParallelPool,
     foreign_keys_enabled: bool,
     active_tx: Option<TxState>,
@@ -388,6 +403,8 @@ impl Database {
             cache: PageCache::new(options.cache_pages),
             index_cache: IndexBlockCache::new(options.index_cache_blocks),
             options,
+            memory: MemoryBudget::default(),
+            bulk_bytes: 0,
             pool,
             foreign_keys_enabled: true,
             active_tx: None,
@@ -439,6 +456,8 @@ impl Database {
             cache: PageCache::new(cache_cap),
             index_cache: IndexBlockCache::new(idx_cap),
             options,
+            memory: MemoryBudget::default(),
+            bulk_bytes: 0,
             pool,
             foreign_keys_enabled: true,
             active_tx: None,
@@ -457,6 +476,8 @@ impl Database {
             }
             db.dirty = true;
         }
+        // The replay above must not fail for lack of budget, because it restores committed rows.
+        db.set_memory_limit(db.options.memory_limit);
 
         Ok(db)
     }
@@ -497,6 +518,8 @@ impl Database {
             cache: PageCache::new(cache_cap),
             index_cache: IndexBlockCache::new(idx_cap),
             options,
+            memory: MemoryBudget::default(),
+            bulk_bytes: 0,
             pool,
             foreign_keys_enabled: true,
             active_tx: None,
@@ -515,6 +538,8 @@ impl Database {
             }
             db.dirty = true;
         }
+        // The replay above must not fail for lack of budget, because it restores committed rows.
+        db.set_memory_limit(db.options.memory_limit);
 
         Ok((db, wal_offset))
     }
@@ -527,6 +552,19 @@ impl Database {
     /// checkpoints, or vacuums. Uses O(delta) WAL tail replay when superblock generation is unchanged.
     /// Only truncates a torn WAL tail when `allow_wal_truncate` is true (caller holds exclusive commit lock).
     pub(crate) fn sync_from_disk_mvcc(
+        &mut self,
+        wal_offset: &mut u64,
+        force_reload: bool,
+        allow_wal_truncate: bool,
+    ) -> Result<()> {
+        // Other connections already committed these changes, so no limit applies.
+        let limit = self.memory.limit.take();
+        let res = self.sync_from_disk_inner(wal_offset, force_reload, allow_wal_truncate);
+        self.memory.limit = limit;
+        res
+    }
+
+    fn sync_from_disk_inner(
         &mut self,
         wal_offset: &mut u64,
         force_reload: bool,
@@ -636,7 +674,7 @@ impl Database {
         // Keep per-connection sandbox single-threaded by default to avoid oversubscribing CPU
         // when many MVCC client threads run concurrently.
         let pool = ParallelPool::new(1);
-        Ok(Database {
+        let mut db = Database {
             path,
             read_only,
             mvcc_sandbox: true,
@@ -648,6 +686,8 @@ impl Database {
             cache: PageCache::new(cache_cap),
             index_cache: IndexBlockCache::new(idx_cap),
             options,
+            memory: MemoryBudget::default(),
+            bulk_bytes: 0,
             pool,
             foreign_keys_enabled,
             active_tx: None,
@@ -656,7 +696,9 @@ impl Database {
             stmt_now: None,
             _mvcc_snap_lock: None,
             _lock: None,
-        })
+        };
+        db.set_memory_limit(db.options.memory_limit);
+        Ok(db)
     }
 
     fn alloc_internal_savepoint(&mut self, tag: &str) -> String {
@@ -673,6 +715,10 @@ impl Database {
         now: Option<std::time::SystemTime>,
     ) -> Option<std::time::SystemTime> {
         std::mem::replace(&mut self.stmt_now, now)
+    }
+
+    pub(crate) fn memory(&mut self) -> &mut MemoryBudget {
+        &mut self.memory
     }
 
     pub(crate) fn take_tx_wal_ops(&mut self) -> Vec<WalOp> {
@@ -1149,6 +1195,36 @@ impl Database {
         self.storage.stopped
     }
 
+    /// Changes `DbOptions.memory_limit` for the next statements. SQL has `SET memory_limit`.
+    pub fn set_memory_limit(&mut self, limit: Option<usize>) {
+        self.options.memory_limit = limit;
+        self.memory.limit = limit;
+        self.cache.set_max_bytes(limit.map(|l| l / 16));
+        self.index_cache.set_max_bytes(limit.map(|l| l / 16));
+    }
+
+    pub fn memory_limit(&self) -> Option<usize> {
+        self.options.memory_limit
+    }
+
+    /// Memory for rows on their way to the file. They are in the hot buffer, in a WAL operation,
+    /// in the encoded WAL frame and in the copy that a checkpoint can go back to. The rows that
+    /// the WAL already holds are in a hot buffer too, and in that copy.
+    fn hold_write(&self, rows: &[Row]) -> Result<Held> {
+        let mut held = self.memory.hold();
+        held.add("Writing rows", || {
+            4 * rows.iter().map(memory::row_bytes).sum::<usize>() + 2 * self.wal.file_len() as usize
+        })?;
+        Ok(held)
+    }
+
+    /// An open transaction holds `held` until it ends.
+    fn keep_for_transaction(&mut self, held: Held) {
+        if let Some(tx) = self.active_tx.as_mut() {
+            tx.memory.absorb(held);
+        }
+    }
+
     fn require_writable(&self) -> Result<()> {
         if self.read_only {
             Err(Error::Sql("Database is opened read-only".into()))
@@ -1391,6 +1467,7 @@ impl Database {
             savepoints: Vec::new(),
             implicit_savepoint_tx: false,
             staged_import: false,
+            memory: self.memory.hold(),
         });
         Ok(())
     }
@@ -1438,7 +1515,18 @@ impl Database {
                 savepoints: Vec::new(),
                 implicit_savepoint_tx: true,
                 staged_import: false,
+                memory: self.memory.hold(),
             });
+        }
+        let mut memory = self.memory.hold();
+        let res = memory.add("The savepoint", || {
+            self.hot_buffers.values().flat_map(|h| h.iter()).map(memory::row_bytes).sum()
+        });
+        if let Err(e) = res {
+            if self.active_tx.as_ref().is_some_and(|t| t.implicit_savepoint_tx && t.savepoints.is_empty()) {
+                self.active_tx = None;
+            }
+            return Err(e);
         }
         let cat_snap = self.catalog.clone();
         let hot_snap = self.hot_buffers.clone();
@@ -1449,6 +1537,8 @@ impl Database {
             snapshot_catalog: cat_snap,
             snapshot_hot: hot_snap,
             wal_ops_len,
+            tx_bytes: tx.memory.bytes(),
+            _memory: memory,
         });
         Ok(())
     }
@@ -1488,6 +1578,7 @@ impl Database {
             tx.savepoints.truncate(pos + 1);
             let sp = &tx.savepoints[pos];
             tx.pending_wal_ops.truncate(sp.wal_ops_len);
+            tx.memory.shrink_to(sp.tx_bytes);
             (sp.snapshot_catalog.clone(), sp.snapshot_hot.clone())
         };
         self.catalog = cat_snap;
@@ -1542,6 +1633,7 @@ impl Database {
         }
 
         let was_dirty = self.dirty;
+        let saved_bulk_bytes = self.bulk_bytes;
         let saved_sb = self.storage.superblock.clone();
         self.begin()?;
         if let Some(tx) = self.active_tx.as_mut() {
@@ -1554,6 +1646,7 @@ impl Database {
                 // Nothing references the staged pages, so the next write can reuse their space.
                 self.storage.superblock = saved_sb;
                 self.dirty = was_dirty;
+                self.bulk_bytes = saved_bulk_bytes;
                 return Err(e);
             }
         };
@@ -1574,6 +1667,7 @@ impl Database {
                 self.hot_buffers = tx.snapshot_hot;
             }
             self.dirty = was_dirty;
+            self.bulk_bytes = saved_bulk_bytes;
             return Err(e);
         }
         Ok((out, vacuum_error))
@@ -1647,8 +1741,11 @@ impl Database {
     fn maybe_auto_checkpoint(&mut self) {
         if !self.mvcc_sandbox
             && self.active_tx.is_none()
-            && self.total_hot_rows() >= self.options.auto_checkpoint_rows
+            && (self.total_hot_rows() >= self.options.auto_checkpoint_rows
+                || self.memory.limit.is_some_and(|l| self.wal.file_len() >= l as u64 / 8))
         {
+            // `Error::MemoryLimit` included: writes fail once the WAL is too large to buffer, and an
+            // explicit CHECKPOINT reports the error.
             let _ = self.checkpoint();
         }
     }
@@ -2339,7 +2436,14 @@ impl Database {
         // Parallel page scan for index build when >= 4 pages or >= 2 pages with >= 16,384 rows
         // (1 File handle per shard, not per page!).
         let total_index_rows: usize = pages.iter().map(|p| p.row_count as usize).sum();
-        let extracted: Vec<Result<Vec<(Vec<Value>, u64, u32)>>> =
+        let what = format!("Building index '{}'", index_name);
+        let memory = &self.memory;
+        // The checkpoint copies the entries twice, and a UNIQUE check copies every key.
+        let keys_bytes = |keys: &[BTreeLeafEntry]| {
+            (3 + usize::from(unique)) * keys.iter().map(index::btree_entry_bytes).sum::<usize>()
+        };
+        type Keys = (Vec<BTreeLeafEntry>, Held);
+        let extracted: Vec<Result<Keys>> =
             if (pages.len() >= 4 || (pages.len() >= 2 && total_index_rows >= 16_384))
                 && self.pool.worker_count() > 1
             {
@@ -2356,6 +2460,7 @@ impl Database {
                     let end = start + base + usize::from(shard < rem);
                     let mut f = File::open(&path)?;
                     let mut local = Vec::new();
+                    let mut held = memory.hold();
                     for p in &pages_ref[start..end] {
                         if p.live_rows() == 0 {
                             continue;
@@ -2371,14 +2476,14 @@ impl Database {
                                 .collect();
                             local.push((key, p.page_id, slot as u32));
                         }
+                        held.set(&what, || keys_bytes(&local))?;
                     }
-                    Ok(local)
+                    Ok((local, held))
                 })
             } else {
                 let mut out = Vec::with_capacity(pages.len());
                 for p in &pages {
                     if p.live_rows() == 0 {
-                        out.push(Ok(Vec::new()));
                         continue;
                     }
                     let rows = self.storage.read_pax_page(&schema, p, Some(&needed))?;
@@ -2391,14 +2496,19 @@ impl Database {
                             col_idxs.iter().map(|&ci| row.values[ci].clone()).collect();
                         local.push((key, p.page_id, slot as u32));
                     }
-                    out.push(Ok(local));
+                    let mut held = memory.hold();
+                    held.add(&what, || keys_bytes(&local))?;
+                    out.push(Ok((local, held)));
                 }
                 out
             };
 
         let mut all_tuples: Vec<BTreeLeafEntry> = Vec::new();
+        let mut held = self.memory.hold();
         for res in extracted {
-            all_tuples.extend(res?);
+            let (keys, keys_held) = res?;
+            all_tuples.extend(keys);
+            held.absorb(keys_held);
         }
 
         // If UNIQUE index, validate existing persisted + hot rows have no duplicate non-NULL keys
@@ -2575,6 +2685,22 @@ impl Database {
         }
     }
 
+    /// Index entries of `schema` that wait for the next checkpoint, at the average key size of
+    /// `rows`.
+    fn pending_index_bytes(&self, schema: &TableSchema, rows: &[Row]) -> usize {
+        let on_table = |ix: &&Shared<IndexEntry>| ix.table_name.eq_ignore_ascii_case(&schema.name);
+        self.catalog.indexes.iter().filter(on_table).fold(0, |sum, ix| {
+            let cols = ix.columns.iter().filter_map(|c| schema.col_index(c));
+            let heap: usize = cols
+                .map(|ci| rows.iter().map(|r| memory::value_heap_bytes(&r.values[ci])).sum::<usize>())
+                .sum();
+            let key = ix.columns.len() * std::mem::size_of::<Value>() + heap / rows.len().max(1);
+            let entry = std::mem::size_of::<BTreeLeafEntry>() + memory::ALLOC_BYTES + key;
+            sum + ix.pending_btree.len() * entry
+                + std::mem::size_of_val(ix.pending_entries.as_slice())
+        })
+    }
+
     fn sort_pending_indexes_for_table(&mut self, table_name: &str) {
         for idx in &mut self.catalog.indexes {
             if idx.table_name.eq_ignore_ascii_case(table_name) {
@@ -2596,6 +2722,7 @@ impl Database {
         let ix = &self.catalog.indexes[ix_idx];
         let storage = &mut self.storage;
         let index_cache = &mut self.index_cache;
+        let mut held = self.memory.hold();
 
         for tuple in key_tuples {
             let target = match hash_key_tuple(tuple) {
@@ -2613,6 +2740,7 @@ impl Database {
             let cand_blocks = ix.candidate_blocks(target);
             for b_i in cand_blocks {
                 let bmeta = &ix.blocks[b_i];
+                held.add("The index lookup", || 4 * bmeta.entry_count as usize)?;
                 if let Some(cached) = index_cache.get(bmeta.offset) {
                     IndexEntry::search_sorted_slice(
                         cached,
@@ -2653,6 +2781,7 @@ impl Database {
         let ix = &self.catalog.indexes[ix_idx];
         let storage = &mut self.storage;
         let index_cache = &mut self.index_cache;
+        let mut held = self.memory.hold();
 
         for spec in specs {
             if !ix.pending_btree.is_empty() {
@@ -2667,6 +2796,7 @@ impl Database {
             let cand_blocks = ix.candidate_btree_blocks(spec);
             for b_i in cand_blocks {
                 let bmeta = &ix.btree_blocks[b_i];
+                held.add("The index lookup", || 4 * bmeta.entry_count as usize)?;
                 if let Some(cached) = index_cache.get_btree(bmeta.offset) {
                     IndexEntry::search_btree_slice(
                         cached,
@@ -2819,6 +2949,14 @@ impl Database {
                 continue;
             }
             let kind = self.catalog.indexes[i].kind;
+            let mut held = self.memory.hold();
+            let what = format!("Writing index '{}'", self.catalog.indexes[i].name);
+            held.add(&what, || {
+                let ix = &self.catalog.indexes[i];
+                let keys: usize = ix.pending_btree.iter().map(index::btree_entry_bytes).sum();
+                // Once in the catalog and once in the copy that a failed checkpoint goes back to.
+                2 * (keys + std::mem::size_of_val(ix.pending_entries.as_slice()))
+            })?;
             match kind {
                 IndexKind::Hash => {
                     let old_blocks = std::mem::take(&mut self.catalog.indexes[i].blocks);
@@ -2828,6 +2966,7 @@ impl Database {
                     let mut all_entries = Vec::new();
                     for bmeta in &old_blocks {
                         let decoded = self.storage.read_index_block(bmeta)?;
+                        held.add(&what, || std::mem::size_of_val(decoded.as_slice()))?;
                         for e in decoded {
                             if !removed.contains(&e.1) {
                                 all_entries.push(e);
@@ -2859,6 +2998,7 @@ impl Database {
                     let mut all_entries = Vec::new();
                     for bmeta in &old_blocks {
                         let decoded = self.storage.read_btree_index_block(bmeta)?;
+                        held.add(&what, || decoded.iter().map(index::btree_entry_bytes).sum())?;
                         for e in decoded {
                             if !removed.contains(&e.1) {
                                 all_entries.push(e);
@@ -3828,6 +3968,8 @@ impl Database {
         self.check_row_constraints(&schema, &rows)?;
         self.check_unique_constraints(table, &schema, &rows, None)?;
         self.check_foreign_keys_on_write(&schema, &rows)?;
+        let held = self.hold_write(&rows)?;
+        self.keep_for_transaction(held);
 
         self.catalog.tables[idx].schema.next_rowid = next_rowid;
         let canonical = self.catalog.tables[idx].schema.name.clone();
@@ -3910,6 +4052,13 @@ impl Database {
             });
         }
 
+        let new_bytes: usize = rows.iter().map(memory::row_bytes).sum();
+        let mut held = self.memory.hold();
+        held.add(&format!("Loading rows into '{}'", schema.name), || {
+            // The rows are in memory once as values and once in encoded pages.
+            2 * (self.bulk_bytes + new_bytes) + self.pending_index_bytes(&schema, &rows)
+        })?;
+
         if !schema.check_constraints.is_empty() {
             self.check_row_constraints(&schema, &rows)?;
         }
@@ -3931,8 +4080,11 @@ impl Database {
         let page_rows = self.options.page_rows;
         let profile = self.options.compression;
 
+        let page_bytes = self.memory.share(memory::PAGE_BYTES);
+        self.bulk_bytes += new_bytes;
+
         let combined_len = self.hot_buffers.get(&key).map(|b| b.len()).unwrap_or(0) + rows.len();
-        if combined_len >= flush_thresh {
+        if combined_len >= flush_thresh || self.bulk_bytes >= page_bytes {
             let mut to_flush = self
                 .hot_buffers
                 .remove(&key)
@@ -3943,10 +4095,14 @@ impl Database {
             if !schema.cluster_by.is_empty() {
                 sort_rows_by_cluster(&schema, &mut to_flush);
             }
-            let full_len = (to_flush.len() / page_rows) * page_rows;
+            // Rows that reach the byte limit before they fill a page go to disk as short pages.
+            let full_len = match to_flush.len() / page_rows {
+                0 => to_flush.len(),
+                n => n * page_rows,
+            };
             let remainder = to_flush.split_off(full_len);
 
-            let chunks: Vec<&[Row]> = to_flush.chunks(page_rows).collect();
+            let chunks = memory::page_chunks(&to_flush, page_rows, page_bytes);
             let write_res: Result<()> = (|| {
                 if chunks.len() >= 2 && self.pool.worker_count() > 1 {
                     let encoded_pages: Vec<Result<_>> = self
@@ -3983,6 +4139,7 @@ impl Database {
                     }
                 }
                 self.catalog.tables[idx].schema.next_rowid = saved_next_rowid;
+                self.bulk_bytes -= new_bytes;
                 to_flush.extend(remainder);
                 // The cluster sort mixed the old hot rows with the rejected ones.
                 to_flush.retain(|r| prev_hot_ids.contains(&r.rowid));
@@ -3991,6 +4148,7 @@ impl Database {
                 }
                 return Err(e);
             }
+            self.bulk_bytes = remainder.iter().map(memory::row_bytes).sum();
             if !remainder.is_empty() {
                 self.hot_buffers.insert(key, remainder.into());
             }
@@ -4080,6 +4238,9 @@ impl Database {
 
         metrics.pages_scanned = candidate_indices.len();
         let mut group_table = VectorGroupTable::new(group_keys.to_vec(), agg_kinds.to_vec());
+        let what = format!("GROUP BY on '{}'", schema.name);
+        let batch_bytes = |p_i: usize| scan::decoded_bytes(&pages[p_i], &schema, Some(needed_cols));
+        let mut groups_held = self.memory.hold();
 
         // Parallel vectorized scan + partial aggregation across worker pool!
         let num_workers = self.pool.worker_count();
@@ -4090,25 +4251,30 @@ impl Database {
         if (candidate_indices.len() >= 4 || (candidate_indices.len() >= 2 && cand_rows >= 16_384))
             && num_workers > 1
         {
-            let eff_workers = num_workers.min(candidate_indices.len());
+            let eff_workers = self.memory.workers(num_workers.min(candidate_indices.len()), || {
+                candidate_indices.iter().map(|&p_i| batch_bytes(p_i)).max().unwrap_or(0)
+            });
             metrics.parallel_workers = eff_workers;
             let path = self.path.clone();
             let pages_ref = &pages;
             let cand_ref = &candidate_indices;
             let schema_ref = &schema;
+            let memory = &self.memory;
 
-            let partials: Vec<Result<VectorGroupTable>> =
+            let partials: Vec<Result<(VectorGroupTable, Held)>> =
                 self.pool.execute_shards(eff_workers, |shard_id, total_shards| {
                     let mut local = VectorGroupTable::new(group_keys.to_vec(), agg_kinds.to_vec());
+                    let (mut page_held, mut held) = (memory.hold(), memory.hold());
                     let chunk = (cand_ref.len() + total_shards - 1) / total_shards;
                     let start = shard_id * chunk;
                     if start >= cand_ref.len() {
-                        return Ok(local);
+                        return Ok((local, held));
                     }
                     let end = (start + chunk).min(cand_ref.len());
                     let mut f = File::open(&path)?;
                     for &p_i in &cand_ref[start..end] {
                         let page_meta = &pages_ref[p_i];
+                        page_held.set(&what, || batch_bytes(p_i))?;
                         let batch = read_pax_batch_from_file(
                             &mut f,
                             schema_ref,
@@ -4117,23 +4283,29 @@ impl Database {
                             false,
                         )?;
                         local.ingest_batch(&batch, &page_meta.deleted_slots, vec_filter)?;
+                        held.set(&what, || local.mem_bytes())?;
                     }
-                    Ok(local)
+                    Ok((local, held))
                 });
             let mut partials_iter = partials.into_iter();
             if let Some(first_res) = partials_iter.next() {
-                group_table = first_res?;
+                (group_table, groups_held) = first_res?;
             }
             for part_res in partials_iter {
-                group_table.merge_from(part_res?);
+                let (part, held) = part_res?;
+                group_table.merge_from(part);
+                groups_held.absorb(held);
             }
         } else {
             for &p_i in &candidate_indices {
                 let page_meta = &pages[p_i];
+                let mut page_held = self.memory.hold();
+                page_held.add(&what, || batch_bytes(p_i))?;
                 let batch = self
                     .storage
                     .read_pax_batch(&schema, page_meta, needed_cols, false)?;
                 group_table.ingest_batch(&batch, &page_meta.deleted_slots, vec_filter)?;
+                groups_held.set(&what, || group_table.mem_bytes())?;
             }
         }
 
@@ -4154,6 +4326,7 @@ impl Database {
                     columns: cols,
                 };
                 group_table.ingest_batch(&hot_batch, &[], vec_filter)?;
+                groups_held.set(&what, || group_table.mem_bytes())?;
             }
         }
 
@@ -4258,6 +4431,9 @@ impl Database {
             }
         };
 
+        let mut held = self.memory.hold();
+        let what = format!("The rows of '{}'", table_name_matches);
+        held.add(&what, || 2 * std::mem::size_of_val(matched_locs.as_slice()))?;
         let mut out_rows: Vec<Vec<Value>> = Vec::new();
         let filter_ck = col_key_for(Some(filter_col_idx));
 
@@ -4313,6 +4489,7 @@ impl Database {
                 }
                 row_vals.push(v);
             }
+            held.add(&what, || memory::values_bytes(&row_vals))?;
             out_rows.push(row_vals);
         }
 
@@ -4425,7 +4602,14 @@ impl Database {
                 || candidate_pages.len() * 2 < pages.len().max(1)
                 || pages.len() <= 4);
 
-        let mut results = Vec::new();
+        let what = format!("The rows of '{}'", schema.name);
+        let page_bytes = |p_i: usize| scan::decoded_bytes(&pages[p_i], &schema, needed_cols);
+        let mut results: Vec<Row> = Vec::new();
+        let mut results_held = self.memory.hold();
+        results_held.add(&what, || {
+            let slots = allowed_locs.iter().flat_map(|locs| locs.values()).map(|s| s.len());
+            slots.sum::<usize>() * std::mem::size_of::<u32>()
+        })?;
 
         // Parallel Sequential Scan & Filter when scanning >= 4 pages (or >= 2 pages totaling >= 16,384 rows) without cache-fill!
         let num_workers = self.pool.worker_count();
@@ -4438,7 +4622,9 @@ impl Database {
             && !use_cache_fill
             && allowed_locs.is_none()
         {
-            let eff_workers = num_workers.min(candidate_pages.len());
+            let eff_workers = self.memory.workers(num_workers.min(candidate_pages.len()), || {
+                candidate_pages.iter().map(|&(p_i, _)| page_bytes(p_i)).max().unwrap_or(0)
+            });
             metrics.parallel_workers = eff_workers;
             metrics.pages_scanned = candidate_pages.len();
             let path = self.path.clone();
@@ -4446,19 +4632,23 @@ impl Database {
             let cand_ref = &candidate_pages;
             let schema_ref = &schema;
             let es_ref = &eval_schema;
+            let memory = &self.memory;
 
-            let shard_results: Vec<Result<Vec<Row>>> =
+            let shard_results: Vec<Result<(Vec<Row>, Held)>> =
                 self.pool.execute_shards(eff_workers, |shard_id, total_shards| {
+                    let (mut page_held, mut held) = (memory.hold(), memory.hold());
                     let chunk = (cand_ref.len() + total_shards - 1) / total_shards;
                     let start = shard_id * chunk;
                     if start >= cand_ref.len() {
-                        return Ok(Vec::new());
+                        return Ok((Vec::new(), held));
                     }
                     let end = (start + chunk).min(cand_ref.len());
                     let mut f = File::open(&path)?;
                     let mut local = Vec::new();
                     for &(p_i, _) in &cand_ref[start..end] {
                         let page_meta = &pages_ref[p_i];
+                        let kept = local.len();
+                        page_held.set(&what, || page_bytes(p_i))?;
                         let page_rows =
                             read_pax_page_from_file(&mut f, schema_ref, page_meta, needed_cols)?;
                         for (slot, row) in page_rows.into_iter().enumerate() {
@@ -4472,16 +4662,24 @@ impl Database {
                             }
                             local.push(row);
                         }
+                        held.add(&what, || local[kept..].iter().map(memory::row_bytes).sum())?;
                     }
-                    Ok(local)
+                    Ok((local, held))
                 });
             for sr in shard_results {
-                results.extend(sr?);
+                let (rows, held) = sr?;
+                results.extend(rows);
+                results_held.absorb(held);
             }
         } else {
+            let mut counted = 0;
             for (p_i, slot_filter) in candidate_pages {
                 let page_meta = &pages[p_i];
                 metrics.pages_scanned += 1;
+                results_held.add(&what, || results[counted..].iter().map(memory::row_bytes).sum())?;
+                counted = results.len();
+                let mut page_held = self.memory.hold();
+                page_held.add(&what, || page_bytes(p_i))?;
 
                 if let Some(cached_rows) = self.cache.get(page_meta.page_id) {
                     metrics.cache_hits += 1;
@@ -4563,6 +4761,7 @@ impl Database {
                 results.push(row.clone());
             }
         }
+        results_held.set(&what, || results.iter().map(memory::row_bytes).sum())?;
 
         Ok((results, metrics))
     }
@@ -4672,6 +4871,13 @@ impl Database {
         if matched.is_empty() {
             return Ok(0);
         }
+        let mut held = self.memory.hold();
+        held.add("DELETE", || {
+            matched.iter().map(|r| memory::row_bytes(r) + memory::DELETED_ROW_BYTES).sum()
+        })?;
+        let mut ids_held = self.memory.hold();
+        ids_held.add("DELETE", || matched.len() * memory::DELETED_ROW_BYTES)?;
+        self.keep_for_transaction(ids_held);
 
         let has_refs = self.foreign_keys_enabled && !self.find_referencing_fks(&canonical).is_empty();
         if has_refs {
@@ -4751,6 +4957,9 @@ impl Database {
         if matched.is_empty() {
             return Ok(0);
         }
+        // The old row, the new row and one copy of each.
+        let mut held = self.memory.hold();
+        held.add("UPDATE", || 4 * matched.iter().map(memory::row_bytes).sum::<usize>())?;
 
         let pk_col = schema.integer_pk_col();
         let mut next_rowid = schema.next_rowid;
@@ -4794,6 +5003,8 @@ impl Database {
         self.check_row_constraints(&schema, &updated_rows)?;
         self.check_unique_constraints(&canonical, &schema, &updated_rows, Some(&old_ids))?;
         self.check_foreign_keys_on_write(&schema, &updated_rows)?;
+        let write_held = self.hold_write(&updated_rows)?;
+        self.keep_for_transaction(write_held);
 
         let ref_fks = if self.foreign_keys_enabled {
             self.find_referencing_fks(&canonical)
@@ -5001,7 +5212,8 @@ impl Database {
                 if !schema.cluster_by.is_empty() {
                     sort_rows_by_cluster(&schema, &mut pending);
                 }
-                let chunks: Vec<&[Row]> = pending.chunks(page_rows).collect();
+                let page_bytes = self.memory.share(memory::PAGE_BYTES);
+                let chunks = memory::page_chunks(&pending, page_rows, page_bytes);
                 if chunks.len() >= 2 && self.pool.worker_count() > 1 {
                     let encoded: Vec<Result<_>> = self
                         .pool
@@ -5031,6 +5243,7 @@ impl Database {
         // failed truncate only costs space until the next checkpoint.
         let _ = self.wal.truncate();
         self.dirty = false;
+        self.bulk_bytes = 0;
         Ok(())
     }
 
@@ -5079,6 +5292,7 @@ impl Database {
         // A failed truncate leaves frames that recovery skips, as in `checkpoint_inner`.
         let _ = self.wal.truncate();
         self.dirty = false;
+        self.bulk_bytes = 0;
         Ok(())
     }
 
@@ -5112,6 +5326,7 @@ impl Database {
             catalog: &catalog,
             hot: &self.hot_buffers,
             pool: &self.pool,
+            memory: &self.memory,
             page_rows: self.options.page_rows,
             profile,
             changes,

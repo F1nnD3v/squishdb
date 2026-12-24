@@ -323,6 +323,42 @@ fn a_damaged_copy_never_replaces_the_original() {
     assert!(!is_new(&db));
 }
 
+/// The limit of a handle also holds for the rewrite, wherever it stops.
+#[test]
+fn a_memory_limit_that_stops_the_rewrite_keeps_the_original() {
+    let dir = build();
+    let mut db = open(&dir.db());
+    let before = contents(&mut db);
+    db.checkpoint().unwrap();
+    let plan = plan(&mut db);
+    let file = std::fs::read(dir.db()).unwrap();
+    let mut stopped = 0;
+    for shift in 8..24 {
+        db.set_memory_limit(Some(1 << shift));
+        let result = db.apply_optimize(&plan);
+        dir.assert_no_temporary_files(&format!("limit 2^{shift}"));
+        if result.is_err() {
+            assert!(matches!(result, Err(Error::MemoryLimit(_))), "2^{shift}: {result:?}");
+            assert!(std::fs::read(dir.db()).unwrap() == file, "2^{shift}: the file changed");
+            assert!(!is_new(&db));
+            stopped += 1;
+            continue;
+        }
+        assert!(stopped > 0 && result.unwrap().rewritten);
+        assert!(is_new(&db));
+        let pages = db.catalog.tables[db.find_table_idx("readings").unwrap()].pages.clone();
+        assert!(pages[0].row_count < 32, "the limit ends pages early");
+        // Pages that ended at the byte limit count as full, so there is nothing left to do.
+        assert!(!db.apply_optimize(&plan).unwrap().rewritten);
+        db.set_memory_limit(None);
+        assert_eq!(contents(&mut db), before);
+        drop(db);
+        assert_verified(&dir.db(), "applied with a limit");
+        return;
+    }
+    panic!("no limit was large enough");
+}
+
 #[test]
 fn verification_compares_rows_schemas_and_indexes() {
     let dir = build();
@@ -337,6 +373,7 @@ fn verification_compares_rows_schemas_and_indexes() {
             catalog,
             hot: &db.hot_buffers,
             pool: &db.pool,
+            memory: &db.memory,
             page_rows: 32,
             profile: CompressionProfile::Balanced,
             changes: Some(&changes),
@@ -363,7 +400,7 @@ fn sort_files_are_predicted_only_above_the_budget() {
     let row = |i| Row { rowid: i, values: vec![Value::Integer(i), Value::Text("x".repeat(100))] };
     let sample: Vec<Row> = (0..1000).map(row).collect();
     let indexes = [(vec![0], crate::index::IndexKind::BTree)];
-    let bytes = |rows, sorts| vacuum::sort_file_bytes(&sample, rows, sorts, &indexes, 1);
+    let bytes = |rows, sorts| vacuum::sort_file_bytes(&Default::default(), &sample, rows, sorts, &indexes, 1);
     assert_eq!(bytes(1000, true), 0);
     // 10 million rows of about 105 bytes, and index entries of about 10.
     let (all, index) = (bytes(10_000_000, true), bytes(10_000_000, false));

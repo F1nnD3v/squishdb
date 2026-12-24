@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use crate::index::IndexKind;
 use crate::pax::CompressionProfile;
+use crate::memory::{values_bytes, LOAD_BATCH_BYTES};
 use crate::types::{
     CheckConstraint, ColumnDef, ColumnType, Error, FkAction, ForeignKeyDef, Result, Value,
 };
@@ -2345,15 +2346,18 @@ fn write_sqdb(
 
         let batch_limit = crate::pax::DEFAULT_PAGE_ROWS * 4;
         let mut batch: Vec<Vec<Value>> = Vec::with_capacity(batch_limit);
+        let mut batch_bytes = 0;
         reader.stream_table_rows(tbl, |vals, _| {
-            batch.push(
-                vals.into_iter()
-                    .zip(&tbl.columns)
-                    .map(|(v, col)| coerce_sqlite_value(v, col.col_type))
-                    .collect(),
-            );
+            let row: Vec<Value> = vals
+                .into_iter()
+                .zip(&tbl.columns)
+                .map(|(v, col)| coerce_sqlite_value(v, col.col_type))
+                .collect();
+            batch_bytes += values_bytes(&row);
+            batch.push(row);
             total_rows += 1;
-            if batch.len() >= batch_limit {
+            if batch.len() >= batch_limit || batch_bytes >= LOAD_BATCH_BYTES {
+                batch_bytes = 0;
                 db.bulk_insert(&tbl.name, std::mem::take(&mut batch))?;
             }
             Ok(())

@@ -28,6 +28,7 @@ extern "C" {
 #define SQUISHDB_ERR_BUSY       6
 #define SQUISHDB_ERR_PANIC      7
 #define SQUISHDB_ERR_NULL       8
+#define SQUISHDB_ERR_MEMORY     9
 
 /* ========================================================================= */
 /* Compression Profiles                                                      */

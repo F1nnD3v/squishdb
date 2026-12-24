@@ -766,10 +766,15 @@ pub fn decode_btree_block(
     Ok(entries)
 }
 
+pub(crate) fn btree_entry_bytes(entry: &BTreeLeafEntry) -> usize {
+    std::mem::size_of::<BTreeLeafEntry>() + crate::memory::values_bytes(&entry.0)
+}
+
 /// Bounded O(1) LRU cache for demand-paged on-disk index leaf blocks (both Hash and B-Tree).
 pub struct IndexBlockCache {
     entries: LruMap<u64, Vec<(u64, u64, u32)>>,
     btree_entries: LruMap<u64, Vec<BTreeLeafEntry>>,
+    max_bytes: Option<usize>,
     pub hits: u64,
     pub misses: u64,
 }
@@ -780,6 +785,7 @@ impl IndexBlockCache {
         IndexBlockCache {
             entries: LruMap::new(cap),
             btree_entries: LruMap::new(cap),
+            max_bytes: None,
             hits: 0,
             misses: 0,
         }
@@ -809,7 +815,19 @@ impl IndexBlockCache {
         }
     }
 
+    /// Limits the B-tree blocks. Hash blocks have a fixed size of about 100 KiB.
+    pub(crate) fn set_max_bytes(&mut self, max_bytes: Option<usize>) {
+        self.clear();
+        self.max_bytes = max_bytes;
+    }
+
     pub fn insert_btree(&mut self, offset: u64, block: Vec<BTreeLeafEntry>) {
+        if let Some(max) = self.max_bytes {
+            let bytes = block.iter().map(btree_entry_bytes).sum();
+            while self.btree_entries.is_full_for(bytes, max) {
+                self.btree_entries.pop_oldest();
+            }
+        }
         self.btree_entries.insert(offset, block);
     }
 
