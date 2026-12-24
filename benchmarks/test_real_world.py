@@ -118,6 +118,8 @@ class RealWorldTests(unittest.TestCase):
         for engine in real_world.ENGINES:
             self.assertGreater(report["sizes_bytes"][engine], 0)
             self.assertGreater(report["load"][engine]["load_ms"]["summary"]["median"], 0)
+        # On Linux this would include the memory of the test process if it started the import itself.
+        self.assertLess(report["load"]["squishdb"]["peak_rss_bytes"]["summary"]["max"], 64 * 2**20)
         self.assertEqual({q["kind"] for q in report["queries"]}, {"full scan", "filter", "grouped aggregate", "time bucket"})
         for q in report["queries"]:
             self.assertEqual(q["status"], dict.fromkeys(real_world.ENGINES, "verified"))

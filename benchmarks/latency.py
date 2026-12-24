@@ -328,6 +328,26 @@ def load_worker(engine, path, tables):
     return {"load_ms": load_ns / 1e6, "peak_rss_bytes": own_peak_rss()}
 
 
+def command_worker(engine, cmd, stdin):
+    """Run a command. Linux starts its peak memory at the size of the parent process, so the parent
+    is this small worker and not the benchmark process with its Arrow tables."""
+    with open(stdin, "rb") as f:
+        t0 = time.perf_counter()
+        proc = subprocess.Popen(cmd, stdin=f, stdout=subprocess.DEVNULL)
+        if os.name == "nt":
+            proc.wait()
+            seconds = time.perf_counter() - t0
+            # The handle stays readable after exit, and the peak counter survives with it.
+            peak = windows_peak_rss(int(proc._handle))
+        else:
+            _, status, usage = os.wait4(proc.pid, 0)
+            seconds = time.perf_counter() - t0
+            proc.returncode = os.waitstatus_to_exitcode(status)
+            peak = usage.ru_maxrss * (1 if sys.platform == "darwin" else 1024)
+    require(proc.returncode == 0, f"{cmd} exited with {proc.returncode}")
+    return {"seconds": seconds, "peak_rss_bytes": peak}
+
+
 def ingest_worker(engine, path, table, rows, batch_rows):
     """Insert generated orders in durable transactions, then run one checkpoint. Automatic
     checkpoints are off, so the WAL holds every row until then."""
@@ -486,5 +506,5 @@ def measure_ingest(tmp, table, rows, batch_rows, rounds, check):
 
 if __name__ == "__main__":
     worker = {"query": query_worker, "result": result_worker, "load": load_worker,
-              "ingest": ingest_worker}[sys.argv[1]]
+              "command": command_worker, "ingest": ingest_worker}[sys.argv[1]]
     json.dump(worker(**json.load(sys.stdin)), sys.stdout)

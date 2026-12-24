@@ -30,7 +30,6 @@ import hashlib
 import io
 import json
 import math
-import os
 import re
 import struct
 import subprocess
@@ -43,7 +42,7 @@ import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, BinaryIO, Iterator, Optional
+from typing import Any, Iterator, Optional
 
 try:
     import duckdb
@@ -64,7 +63,6 @@ from latency import (
     run_settings,
     run_worker,
     series,
-    windows_peak_rss,
 )
 from real_fixtures import write_fixture
 from real_presets import (
@@ -359,24 +357,6 @@ def write_stream(table: dict, path: Path) -> None:
 # Engines
 # ---------------------------------------------------------------------------
 
-def run_peak_rss(cmd: list[str], stdin: BinaryIO) -> tuple[float, int]:
-    """Run `cmd` and return (seconds, peak RSS in bytes)."""
-    t0 = time.perf_counter()
-    proc = subprocess.Popen(cmd, stdin=stdin, stdout=subprocess.DEVNULL)
-    if os.name == "nt":
-        proc.wait()
-        seconds = time.perf_counter() - t0
-        # The handle stays readable after exit, and the peak counter survives with it.
-        peak = windows_peak_rss(int(proc._handle))
-    else:
-        _, status, usage = os.wait4(proc.pid, 0)
-        seconds = time.perf_counter() - t0
-        proc.returncode = os.waitstatus_to_exitcode(status)
-        peak = usage.ru_maxrss * (1 if sys.platform == "darwin" else 1024)
-    require(proc.returncode == 0, f"{cmd} exited with {proc.returncode}")
-    return seconds, peak
-
-
 def load(engine: str, path: Path, tables: list[dict]) -> dict:
     """Load every table into a new file. The Parquet file is ready, so it only has a write time."""
     for suffix in ("", "-wal", ".wal", ".lock"):
@@ -387,9 +367,9 @@ def load(engine: str, path: Path, tables: list[dict]) -> dict:
     else:
         seconds, peak = 0.0, 0
         for table in tables:
-            with open(table["stream"], "rb") as stream:
-                s, rss = run_peak_rss([SQUISH_BIN, "import-bin", str(path), PROFILE], stdin=stream)
-            seconds, peak = seconds + s, max(peak, rss)
+            got = run_worker("command", engine=engine, cmd=[SQUISH_BIN, "import-bin", str(path), PROFILE],
+                             stdin=table["stream"])
+            seconds, peak = seconds + got["seconds"], max(peak, got["peak_rss_bytes"])
         record = {"load_ms": seconds * 1000.0, "peak_rss_bytes": peak}
     record["file_bytes"] = sum(p.stat().st_size for p in (Path(f"{path}{s}") for s in ("", "-wal", ".wal")) if p.exists())
     return record
@@ -520,7 +500,7 @@ def parse_args(argv):
     ap.add_argument("--delimiter", default=",", help="CSV delimiter, or 'tab'")
     args = ap.parse_args(argv)
     default = PRESETS[args.preset].get("scale", 1)
-    args.scale = default if args.scale is None else args.scale
+    args.scale = float(default if args.scale is None else args.scale)
     if args.preset == "ticks" and not (args.file or args.fixture):
         ap.error("--preset ticks needs --file")
     if args.preset == "tpch" and args.file:
