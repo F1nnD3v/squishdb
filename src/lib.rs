@@ -55,6 +55,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
+use crate::aggregate::Plan;
 use crate::cache::PageCache;
 use crate::index::{
     cmp_key_tuple, hash_key_tuple, hash_value, BTreeLeafEntry, BTreeScanSpec, IndexBlockCache,
@@ -4726,6 +4727,7 @@ impl Database {
             candidate_pages.push((p_i, slot_filter));
         }
 
+        let typed = where_clause.and_then(|e| Plan::for_filter(self, &schema, eff_alias, e));
         let use_cache_fill = where_clause.is_some()
             && (allowed_locs.is_some()
                 || candidate_pages.len() * 2 < pages.len().max(1)
@@ -4781,6 +4783,7 @@ impl Database {
                         if let Some(expr) = where_clause {
                             local.extend(scan::matching_rows(
                                 expr,
+                                typed.as_ref(),
                                 es_ref,
                                 schema_ref,
                                 page_meta,
@@ -4849,6 +4852,7 @@ impl Database {
                     let storage = &mut self.storage;
                     results.extend(scan::matching_rows(
                         expr,
+                        typed.as_ref(),
                         &eval_schema,
                         &schema,
                         page_meta,
