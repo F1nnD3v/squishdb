@@ -248,3 +248,148 @@ fn a_snapshot_keeps_its_order() {
     assert_eq!(format!("{:?}", reader.execute(sql).unwrap()), before);
     assert_ne!(format!("{:?}", writer.execute(sql).unwrap()), before);
 }
+
+fn plan(db: &mut Database, sql: &str) -> String {
+    match db.execute(&format!("EXPLAIN {sql}")).unwrap().pop() {
+        Some(QueryResult::Message(m)) => m,
+        other => panic!("Expected a plan for `{sql}`, got {other:?}"),
+    }
+}
+
+const TOP: &str = "COLUMNAR SCAN + TOP";
+
+/// Every filter, order and limit on `src/top_rows.rs` against the full sort of the row path.
+#[test]
+fn columnar_top_rows_match_the_row_path() {
+    let filters = [
+        "",
+        "WHERE i > 0",
+        "WHERE i <> 1 AND r < 1",
+        "WHERE u LIKE '%7%'",
+        "WHERE d IN ('a', 'A') OR big IS NULL",
+        "WHERE id BETWEEN 60 AND 100",
+        "WHERE gap IS NULL",
+        "WHERE i * 2 > 1",
+        "WHERE t.id < 0",
+    ];
+    let orders = [
+        "id", "id DESC", "i", "i DESC", "big", "big DESC, r", "r", "r DESC, id DESC", "d, u DESC",
+        "u", "u DESC", "b DESC", "later, gap DESC, i", "gap", "i, big, r, d, u", "r * 2.0, d",
+        "i = 1 DESC", "t.d DESC", "x DESC", "CASE WHEN i > 0 THEN u END, id DESC",
+    ];
+    let mut top = 0;
+    for (workers, memory_limit) in [(1, None), (4, None), (4, Some(32 << 20))] {
+        let (mut db, _file) = open(&format!("top_{}", memory_limit.is_some()), workers, memory_limit);
+        fill(&mut db);
+        for step in ["", "BEGIN; DELETE FROM t WHERE i = 2; UPDATE t SET d = 'mine', u = NULL, r = 9 WHERE id > 440", "DELETE FROM t"] {
+            db.execute(step).unwrap();
+            for (n, filter) in filters.iter().enumerate() {
+                for (m, order) in orders.iter().enumerate() {
+                    let items = ["id, u AS x", "*, i AS x", "r, d AS x, id, 5, later", "i / 2 = 1, b AS x, gap"][(n + m) % 4];
+                    let query = format!("SELECT {items} FROM t {filter} ORDER BY {order}");
+                    let first = format!("{query} LIMIT 3");
+                    let (columns, all) = run(&mut db, &query).unwrap();
+                    assert_eq!(run(&mut db, &first).unwrap().0, columns, "{first}");
+                    top += plan(&mut db, &first).contains(TOP) as usize;
+                    for (limit, offset) in [(1, 0), (3, 0), (40, 0), (2, 35), (100, 300), (5, 1000)] {
+                        let sql = format!("{query} LIMIT {limit} OFFSET {offset}");
+                        let (_, got) = run(&mut db, &sql).unwrap();
+                        let want: Vec<_> = all.iter().skip(offset).take(limit).collect();
+                        assert_eq!(format!("{got:?}"), format!("{want:?}"), "workers {workers}, {step}: {sql}");
+                    }
+                }
+            }
+        }
+    }
+    assert!(top > 1000, "{top}");
+}
+
+#[test]
+fn top_rows_fail_as_the_row_path_does() {
+    let (mut db, _file) = open("top_errors", 4, None);
+    db.execute("CREATE TABLE t (id INTEGER, k INTEGER, s TEXT)").unwrap();
+    let k = |id: i64| if id == 900 { i64::MAX } else { id % 100 };
+    let rows = (0..1000).map(|id| vec![Value::Integer(id), Value::Integer(k(id)), Value::Text(format!("s{id}"))]);
+    db.bulk_insert("t", rows.collect()).unwrap();
+    for sql in [
+        // The row that fails is not in the result, and its page need not be read.
+        "SELECT id, k + 1 FROM t ORDER BY id LIMIT 3",
+        "SELECT id FROM t ORDER BY k * 2 LIMIT 3",
+        "SELECT id FROM t WHERE k * 2 >= 0 ORDER BY id LIMIT 3",
+        "SELECT id, -s FROM t ORDER BY id LIMIT 3",
+        "SELECT nope FROM t ORDER BY id LIMIT 3",
+        "SELECT id FROM t ORDER BY nope LIMIT 3",
+        "SELECT id FROM t WHERE nope = 1 ORDER BY id LIMIT 3",
+        "SELECT id, k AS id FROM t ORDER BY id LIMIT 3",
+        "SELECT other.* FROM t ORDER BY id LIMIT 3",
+    ] {
+        let reference = sql.replace("FROM t", "FROM (SELECT * FROM t) AS t");
+        let (got, want) = (run(&mut db, sql), run(&mut db, &reference));
+        assert!(got.is_err(), "{sql}: {got:?}");
+        assert_eq!(format!("{got:?}"), format!("{want:?}"), "{sql}");
+    }
+    for (sql, columnar) in [
+        ("SELECT id FROM t WHERE k * 2 >= 0 AND id < 800 ORDER BY id LIMIT 3", true),
+        ("SELECT id FROM t WHERE id < 800 ORDER BY k DESC, id DESC LIMIT 3", true),
+        ("SELECT rowid, id FROM t ORDER BY id DESC LIMIT 3", false),
+        ("SELECT id FROM t ORDER BY rowid DESC LIMIT 3", false),
+        ("SELECT id, SUM(id) OVER (ORDER BY id) FROM t ORDER BY id DESC LIMIT 3", false),
+        ("SELECT id FROM t AS a WHERE a.k = 5 ORDER BY a.id DESC LIMIT 3", true),
+    ] {
+        let full = run(&mut db, sql.strip_suffix(" LIMIT 3").unwrap()).unwrap();
+        let got = run(&mut db, sql).unwrap();
+        assert_eq!(got.0, full.0, "{sql}");
+        assert_eq!(format!("{:?}", got.1), format!("{:?}", &full.1[..3]), "{sql}");
+        assert_eq!(plan(&mut db, sql).contains(TOP), columnar, "{sql}");
+    }
+}
+
+#[test]
+fn top_rows_skip_pages_after_the_last_one() {
+    let (mut db, _file) = open("top_skip", 1, None);
+    db.execute("CREATE TABLE t (id INTEGER, back INTEGER, n INTEGER, r REAL)").unwrap();
+    let null = |id: i64| if id == 700 { Value::Null } else { Value::Integer(id) };
+    let real = |id: i64| Value::Real(if id == 700 { f64::NAN } else { -id as f64 });
+    let row = |id| vec![Value::Integer(id), Value::Integer(-id), null(id), real(id)];
+    db.bulk_insert("t", (0..960).map(row).collect()).unwrap();
+    for (order, scanned) in [("id", 2), ("back DESC", 2), ("back", 30), ("n", 3), ("r DESC", 3)] {
+        let sql = format!("SELECT id FROM t ORDER BY {order} LIMIT 4");
+        let text = plan(&mut db, &sql);
+        assert!(text.contains(&format!("| scanned={scanned} ")), "{order}: {text}");
+    }
+    let first = run(&mut db, "SELECT id FROM t ORDER BY n LIMIT 2").unwrap().1;
+    assert_eq!(format!("{first:?}"), "[[Integer(700)], [Integer(0)]]");
+    let first = run(&mut db, "SELECT id FROM t ORDER BY r DESC LIMIT 2").unwrap().1;
+    assert_eq!(format!("{first:?}"), "[[Integer(700)], [Integer(0)]]");
+}
+
+#[test]
+fn top_rows_need_little_memory() {
+    let (mut db, _file) = open("top_memory", 2, Some(6 << 20));
+    db.execute("CREATE TABLE t (id INTEGER, s TEXT)").unwrap();
+    for part in 0..20 {
+        let row = |i: i64| vec![Value::Integer((part * 1000 + i) * 7919 % 20_011), Value::Text(format!("{i:0>500}"))];
+        db.bulk_insert("t", (0..1000).map(row).collect()).unwrap();
+        db.checkpoint().unwrap();
+    }
+    assert!(run(&mut db, "SELECT id, s FROM t ORDER BY id").is_err());
+    assert_eq!(run(&mut db, "SELECT id, s FROM t ORDER BY id LIMIT 10").unwrap().1.len(), 10);
+}
+
+#[test]
+fn a_snapshot_keeps_its_top_rows() {
+    let file = TempDb(std::env::temp_dir().join(format!("squishdb_top_mvcc_{}.sqdb", std::process::id())));
+    let shared = SharedDatabase::open_with_options(&file.0, DbOptions { page_rows: 32, ..Default::default() }).unwrap();
+    let mut writer = shared.connect();
+    writer.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER)").unwrap();
+    let values: Vec<String> = (0..300).map(|id| format!("({id}, {})", id % 40)).collect();
+    writer.execute(&format!("INSERT INTO t VALUES {}", values.join(", "))).unwrap();
+    let sql = "SELECT id, g FROM t ORDER BY g DESC, id LIMIT 5";
+    let mut reader = shared.connect();
+    reader.execute("BEGIN").unwrap();
+    let before = format!("{:?}", reader.execute(sql).unwrap());
+    writer.execute("DELETE FROM t WHERE g = 39").unwrap();
+    writer.execute("INSERT INTO t VALUES (900, 77)").unwrap();
+    assert_eq!(format!("{:?}", reader.execute(sql).unwrap()), before);
+    assert!(format!("{:?}", writer.execute(sql).unwrap()).contains("77"));
+}
