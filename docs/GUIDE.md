@@ -760,7 +760,7 @@ To read more rows than fit in memory, use one of these instead of `SELECT *`:
 
 ## Compression tips
 
-SquishDB picks the smallest lossless codec per column per 16,384-row page, so default tables compress well already. Four choices push files from 6x smaller into the 10x to 20x range:
+SquishDB picks the smallest lossless codec per column per 16,384-row page, so default tables compress well already. Clustering took the IoT file in our [benchmark](../README.md#file-size-by-row-order) from 10.0x to 24.4x smaller than SQLite. Four choices make files smaller:
 
 1. **Cluster on low-cardinality columns first, then timestamp.** For example, `CLUSTER BY (device_id, ts)` or `CLUSTER BY (service, level, ts)`. Grouping identical prefixes together improves Delta, RLE, front-coded dictionaries, and zone-map page pruning at the same time. Run `VACUUM;` after loading unsorted data.
 2. **Use `INTEGER PRIMARY KEY`.** SquishDB maps it directly onto the page's internal delta-encoded `rowid` stream, so that column takes zero extra bytes on disk.
@@ -915,6 +915,6 @@ python3 benchmarks/test_latency.py
 
 **File size did not drop after `DELETE`.** Deletes write slot tombstones instead of rewriting compressed pages. Run `VACUUM;` to rebuild pages and reclaim space.
 
-**Slow single-row `INSERT` loop.** With `sync_wal = true`, each auto-commit insert waits for a disk fsync (~973 rows/sec). Wrap loops in `BEGIN; ... COMMIT;`, or call `insert_batch` or `bulk_insert`.
+**Slow single-row `INSERT` loop.** With `sync_wal = true`, each auto-commit insert waits for a disk fsync (a median of 7,003 rows/sec in our [throughput report](benchmarks/throughput_results.json), on a volume that skips disk cache flushes). Wrap loops in `BEGIN; ... COMMIT;`, or call `insert_batch` or `bulk_insert`.
 
 **Verifying index or vectorized execution.** Prefix any `SELECT` with `EXPLAIN` to see whether SquishDB used the metadata `COUNT(*)` path, vectorized `GROUP BY`, paged secondary index lookup, zone-map pruning, or Bloom pruning.
