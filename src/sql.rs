@@ -4631,6 +4631,10 @@ fn find_explicit_select_alias(items: &[SelectItem], name: &str) -> Result<Option
     Ok(found)
 }
 
+/// Groups with several keys that a worker of the typed path may hold. It allocates two vectors for
+/// each, so `try_aggregate` is faster with more groups, and slower with few.
+const MAX_TYPED_GROUPS: usize = 4096;
+
 /// Attempts to run a single-table GROUP BY query (0, 1, or N group keys) through the
 /// zero-transposition parallel vectorized batch engine.
 fn try_vectorized_group_by(
@@ -4911,14 +4915,26 @@ fn try_vectorized_group_by(
         return Ok(None);
     }
 
-    let (groups, m) = db.vectorized_group_by(
-        &base_schema.name,
-        &group_keys,
-        &agg_kinds,
-        vec_filter.as_ref(),
-        sel.where_clause.as_ref(),
-        &needed,
-    )?;
+    let group_by = |db: &mut Database, limit| {
+        db.group_by_up_to(
+            limit,
+            &base_schema.name,
+            &group_keys,
+            &agg_kinds,
+            vec_filter.as_ref(),
+            sel.where_clause.as_ref(),
+            &needed,
+        )
+    };
+    let (groups, m) = match group_by(db, MAX_TYPED_GROUPS)? {
+        Some(found) => found,
+        None => {
+            if let Some(res) = try_aggregate(db, sel, base_schema, base_alias)? {
+                return Ok(Some(res));
+            }
+            group_by(db, usize::MAX)?.expect("no limit on the groups")
+        }
+    };
 
     let mut held = db.memory().hold();
     held.add("The GROUP BY result", || {

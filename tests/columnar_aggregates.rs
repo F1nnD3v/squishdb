@@ -753,6 +753,137 @@ fn memory_limit_covers_groups_and_not_rows() {
     );
 }
 
+/// Runs `query` and the same query on the row path, whatever path `query` takes. The query orders
+/// its groups by every key. Returns the row count, or `None` if both fail.
+fn check_ordered(db: &mut Database, query: &str) -> Option<usize> {
+    let reference = query.replace("FROM t", "FROM (SELECT * FROM t) AS t");
+    let (got, want) = (run(db, query), run(db, &reference));
+    match (&got, &want) {
+        (Ok(a), Ok(b)) => assert!(a.0 == b.0 && same(&a.1, &b.1), "{query}"),
+        _ => assert_eq!(
+            got.as_ref().err().map(String::as_str),
+            want.as_ref().err().map(String::as_str),
+            "{query}"
+        ),
+    }
+    got.ok().map(|(_, rows)| rows.len())
+}
+
+#[test]
+fn many_groups_with_several_keys_leave_the_typed_path() {
+    for workers in [1, 4] {
+        let file = TempDb::new("several");
+        let mut db = file.open(512, workers);
+        db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, k INTEGER, few INTEGER, r REAL, d TEXT, u TEXT)")
+            .unwrap();
+        let reals = [0.0, -0.0, f64::NAN, f64::INFINITY, -2.5, 0.5];
+        let row = |id: i64| {
+            let n = (id * 7919 % 100_003) as usize;
+            let null = |every: usize, v: Value| if n % every == 0 { Value::Null } else { v };
+            let k = match n % 1000 {
+                1 => i64::MIN,
+                2 => i64::MAX,
+                _ => n as i64 / 2,
+            };
+            vec![
+                Value::Integer(id),
+                null(11, Value::Integer(k)),
+                null(7, Value::Integer(n as i64 % 5 - 2)),
+                null(9, Value::Real(reals[n % 6])),
+                null(8, Value::Text(["", "a", "A", "\u{e9}"][n % 4].into())),
+                null(13, Value::Text(format!("u{}", n / 3))),
+            ]
+        };
+        db.bulk_insert("t", (0..30_000).map(row).collect()).unwrap();
+        db.execute("ALTER TABLE t ADD COLUMN later INTEGER DEFAULT 7")
+            .unwrap();
+        db.execute("DELETE FROM t WHERE id BETWEEN 1000 AND 3000; UPDATE t SET u = 'mine', later = 1 WHERE few = 2")
+            .unwrap();
+        db.execute("INSERT INTO t (id, k, few, d) VALUES (90000, 1, 1, 'a'), (90001, NULL, NULL, NULL), (90002, 1, 1, 'a')")
+            .unwrap();
+        // The keys, and whether `try_aggregate` runs them.
+        let keys = [
+            ("k, few", true),
+            ("u, k", true),
+            ("d, u", true),
+            ("few, later, u", true),
+            ("few, d", false),
+            ("later, few, d", false),
+            // `try_aggregate` has no REAL keys, so the typed path starts again.
+            ("k, r", false),
+        ];
+        for step in [
+            "",
+            "BEGIN; DELETE FROM t WHERE few = 1; UPDATE t SET k = 5 WHERE id > 29990",
+        ] {
+            db.execute(step).unwrap();
+            for (keys, columnar) in keys {
+                let base = format!(
+                    "SELECT {keys}, COUNT(*) AS c, SUM(few), AVG(few), MIN(d), MAX(id) FROM t"
+                );
+                for rest in [
+                    format!("GROUP BY {keys} ORDER BY {keys}"),
+                    format!("GROUP BY {keys} ORDER BY c DESC, {keys} LIMIT 10 OFFSET 2"),
+                    format!("GROUP BY {keys} HAVING c > 1 ORDER BY {keys}"),
+                    format!("WHERE id > 200 AND few = 0 GROUP BY {keys} ORDER BY {keys}"),
+                ] {
+                    let sql = format!("{base} {rest}");
+                    assert!(check_ordered(&mut db, &sql).unwrap() > 0, "{sql}");
+                }
+                let sql = format!("{base} GROUP BY {keys} ORDER BY {keys}");
+                assert_eq!(is_columnar(&mut db, &sql), columnar, "{sql}");
+            }
+        }
+        db.execute("ROLLBACK").unwrap();
+        let sql = "SELECT k, few, LAST(d, id), COUNT(*) FROM t GROUP BY k, few ORDER BY k, few";
+        assert!(check_ordered(&mut db, sql).unwrap() > 4096);
+        // One key overflows, in the last pages.
+        db.execute("UPDATE t SET k = -9223372036854775808 WHERE id = 29999")
+            .unwrap();
+        let sql = "SELECT id, k / -1, COUNT(*) FROM t GROUP BY id, k / -1 ORDER BY id, k / -1";
+        assert_eq!(check_ordered(&mut db, sql), None);
+        db.execute("DELETE FROM t").unwrap();
+        let sql = "SELECT k, few, COUNT(*) FROM t GROUP BY k, few ORDER BY k, few";
+        assert_eq!(check_ordered(&mut db, sql), Some(0));
+    }
+}
+
+#[test]
+fn the_typed_path_keeps_4096_groups_with_several_keys() {
+    for (groups, columnar) in [(4096, false), (4097, true)] {
+        let file = TempDb::new("boundary");
+        let mut db = file.open(1024, 1);
+        db.execute("CREATE TABLE t (a INTEGER, b INTEGER)").unwrap();
+        let row = |n: i64| vec![Value::Integer(n % groups), Value::Integer(n % groups % 3)];
+        db.bulk_insert("t", (0..20_000).map(row).collect()).unwrap();
+        let sql = "SELECT a, b, COUNT(*), SUM(b) FROM t GROUP BY a, b ORDER BY a, b";
+        assert_eq!(is_columnar(&mut db, sql), columnar, "{groups}");
+        assert_eq!(check_ordered(&mut db, sql), Some(groups as usize));
+    }
+}
+
+#[test]
+fn many_groups_with_several_keys_respect_the_memory_limit() {
+    let file = TempDb::new("several_memory");
+    let mut db = file.open(1024, 2);
+    db.execute("CREATE TABLE t (a INTEGER, b INTEGER)").unwrap();
+    let row = |n: i64| vec![Value::Integer(n), Value::Integer(n % 3)];
+    db.bulk_insert("t", (0..60_000).map(row).collect()).unwrap();
+    drop(db);
+    let ask = |limit: usize| {
+        let opts = DbOptions {
+            page_rows: 1024,
+            parallel_workers: 2,
+            memory_limit: Some(limit),
+            ..Default::default()
+        };
+        let mut db = Database::open_with_options(&file.0, opts).unwrap();
+        db.execute("SELECT a, b, COUNT(*) FROM t GROUP BY a, b ORDER BY a DESC LIMIT 1")
+    };
+    assert!(matches!(ask(1 << 20), Err(Error::MemoryLimit(_))));
+    assert!(ask(64 << 20).is_ok());
+}
+
 /// LIKE as its definition reads: '%' is any text, '_' any character, and ASCII case is ignored.
 fn like(text: &[char], pattern: &[char]) -> bool {
     match pattern.split_first() {
