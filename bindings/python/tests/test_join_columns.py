@@ -27,6 +27,7 @@ ITEMS = [
     "COUNT(*)", "*", "b.*", "a.id, b.v", "b.only_b, b.k", "a.name, wide", "SUM(b.id), MAX(b.v), MIN(a.pad)",
     "a.v + b.id", "CASE WHEN b.k > 3 THEN b.v ELSE wide END",
 ]
+GROUPS = ["b.v", "a.name, b.k", "b.only_b, a.v", "a.k, b.v, wide"]
 FILTERS = ["", " WHERE b.k <> 2", " WHERE only_b IS NULL", " WHERE a.name = 'n1' OR b.k = 4", " WHERE a.pad LIKE '%1%'"]
 
 
@@ -50,9 +51,11 @@ class TestJoinColumns(unittest.TestCase):
                     db.execute("DELETE FROM a WHERE id BETWEEN 32 AND 63")
                     db.execute("UPDATE b SET v = 'new' WHERE id = 12")
                 for join in JOINS:
-                    for item in ITEMS:
+                    queries = [(item, "") for item in ITEMS]
+                    queries += [(f"{g}, COUNT(*), SUM(b.id), MAX(a.pad)", f" GROUP BY {g}") for g in GROUPS]
+                    for item, group in queries:
                         for where in FILTERS:
-                            sql = f"SELECT {item} FROM {join}{where}"
+                            sql = f"SELECT {item} FROM {join}{where}{group}"
                             got, want = conn.execute(sql).fetchall(), lite.execute(sql).fetchall()
                             self.assertEqual(sorted(map(repr, got)), sorted(map(repr, want)), sql)
 

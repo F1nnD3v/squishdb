@@ -337,3 +337,40 @@ fn an_or_over_both_sides_keeps_its_rows() {
         assert_eq!(run(&mut db, &sql).is_err(), fails, "{sql}");
     }
 }
+
+/// Groups by columns find their group by the first row of it. Groups by expressions keep a key.
+#[test]
+fn groups_by_columns_match_groups_by_expressions() {
+    let (mut db, _file) = open("group_keys");
+    tables(&mut db);
+    let columns = ["a.v", "a.k", "b.v", "b.only_b", "a.raw", "b.id", "late", "a.name", "c.label"];
+    let from = "FROM ta AS a JOIN tb AS b ON a.id = b.id LEFT JOIN tc AS c ON c.k = a.k";
+    for (n, one) in columns.iter().enumerate() {
+        for two in &columns[n..] {
+            let sql = |wrap: &dyn Fn(&str) -> String| {
+                format!("SELECT {one}, {two}, COUNT(*), SUM(b.k), MAX(a.pad) {from} GROUP BY {}, {}", wrap(one), wrap(two))
+            };
+            let got = run(&mut db, &sql(&|c| c.to_string())).unwrap().1;
+            let want = run(&mut db, &sql(&|c| format!("CASE WHEN 1 = 1 THEN {c} END"))).unwrap().1;
+            assert!(got.len() > 1 || n == 6, "{one}, {two}");
+            assert_eq!(format!("{got:?}"), format!("{want:?}"), "{one}, {two}");
+        }
+    }
+    // Numbers of both types are one group if they are equal. A text never equals a number.
+    let mixed = "(SELECT CASE WHEN k < 3 THEN 1 WHEN k < 6 THEN 1.0 WHEN k < 9 THEN '1' END AS m,
+        CASE WHEN name < 'n10' THEN 9223372036854775807 WHEN name < 'n12' THEN 9223372036854775806
+        WHEN name < 'n4' THEN -9223372036854775807 - 1 WHEN name < 'n6' THEN 9223372036854775807.0
+        END AS big FROM ta) AS s";
+    for (keys, wrapped, groups) in [
+        ("m", "CASE WHEN 1 = 1 THEN m END", 3),
+        ("m, big", "m, CASE WHEN 1 = 1 THEN big END", 15),
+    ] {
+        let sql = |by: &str| format!("SELECT {keys}, COUNT(*) FROM {mixed} GROUP BY {by}");
+        let got = run(&mut db, &sql(keys)).unwrap().1;
+        assert_eq!(got.len(), groups, "{got:?}");
+        assert_eq!(format!("{got:?}"), format!("{:?}", run(&mut db, &sql(wrapped)).unwrap().1));
+    }
+    let all = "SELECT COUNT(*) FROM ta AS a JOIN tb AS b ON a.id = b.id WHERE a.id < 0 GROUP BY a.k";
+    assert!(run(&mut db, all).unwrap().1.is_empty());
+    assert!(run(&mut db, "SELECT COUNT(*) FROM ta AS a JOIN tb AS b ON a.id = b.id GROUP BY k").is_err());
+}
