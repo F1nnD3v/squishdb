@@ -122,6 +122,13 @@ const JOINS: &[&str] = &[
     "{a} JOIN {b} ON a.id = b.id LEFT JOIN {c} ON c.k = a.k",
     "{a} LEFT JOIN {b} ON a.id = b.id LEFT JOIN {c} ON c.k = b.k",
     "{a} LEFT JOIN {b} ON a.id = b.id JOIN {c} ON label = 'label 3'",
+    "{a} JOIN {b} ON a.id = b.id AND a.k = b.k",
+    "{a} JOIN {b} ON a.v = b.only_b",
+    "{a} JOIN {b} ON a.id = b.only_b AND a.late = 5",
+    "{a} JOIN {b} ON b.v = a.k",
+    "{a} JOIN {b} ON a.k = b.k AND a.pad = b.wide",
+    "{a} JOIN {b} ON a.id = b.id AND b.id * 2 > 0",
+    "{b} JOIN {a} ON a.id = b.id AND a.id < 9 AND a.k * a.k < 100 JOIN {c} ON c.k = a.k AND c.k < 5",
     "{b} JOIN {c} ON 1 = 1",
     "{b} LEFT JOIN {c} ON b.id < 3",
 ];
@@ -238,9 +245,47 @@ fn unread_columns_do_not_count_against_the_memory_limit() {
     db.execute("SET memory_limit = '2MB'").unwrap();
     let count = "SELECT COUNT(*) FROM big JOIN small ON big.id = small.id";
     assert_eq!(run(&mut db, count).unwrap().1[0][0].to_string(), "5");
-    assert!(run(
-        &mut db,
-        "SELECT MAX(big.body) FROM big JOIN small ON big.id = small.id"
+    // Only rows with a partner count, whether the filter or the join removes the others.
+    let max = "SELECT MAX(big.body) FROM big JOIN small ON big.id";
+    assert!(run(&mut db, &format!("{max} = small.id")).is_ok());
+    assert!(run(&mut db, &format!("{max} >= small.id")).is_err());
+}
+
+/// Rows come in the order of the scan on the probe side, whichever rows the scan leaves out.
+#[test]
+fn a_join_keeps_the_scan_order() {
+    let (mut db, _file) = open("order");
+    db.execute(
+        "CREATE TABLE big (id INTEGER, k INTEGER, r REAL, s TEXT, b BLOB);
+         CREATE TABLE few (k INTEGER, name TEXT)",
     )
-    .is_err());
+    .unwrap();
+    let row = |i: i64| {
+        let k = if i % 50 == 0 { Value::Null } else { Value::Integer(i * 7919 % 97) };
+        vec![Value::Integer(i), k, Value::Real(i as f64 / 4.0), Value::Text(format!("s{}", i % 6)), Value::Blob(vec![i as u8])]
+    };
+    db.bulk_insert("big", (0..990).map(row).collect()).unwrap();
+    db.execute("INSERT INTO big VALUES (990, 5, 1.0, 'hot', NULL), (991, 6, 1.0, 'hot', NULL)").unwrap();
+    db.execute("DELETE FROM big WHERE id BETWEEN 100 AND 180; UPDATE big SET s = 'new' WHERE id = 300").unwrap();
+    db.execute("INSERT INTO few VALUES (5, 'five'), (12, 'twelve'), (5, 'again'), (NULL, 'null'), (500, 'none')").unwrap();
+    let all = run(&mut db, "SELECT * FROM big").unwrap().1;
+    for (filter, keep) in [("", 0), (" AND big.id > 400", 401), (" AND big.id * 2 > 1000", 501)] {
+        let mut want = Vec::new();
+        for row in &all {
+            let Value::Integer(id) = row[0] else { unreachable!() };
+            let names: &[&str] = match row[1] {
+                Value::Integer(5) => &["five", "again"],
+                Value::Integer(12) => &["twelve"],
+                _ => &[],
+            };
+            for name in names.iter().filter(|_| id >= keep) {
+                want.push([&row[..], &[Value::Text(name.to_string())]].concat());
+            }
+        }
+        assert!(want.len() > 10 && want.iter().any(|row| matches!(row[0], Value::Integer(990))));
+        for from in ["big JOIN few", "few JOIN big"] {
+            let sql = format!("SELECT big.*, few.name FROM {from} ON big.k = few.k{filter}");
+            assert_eq!(format!("{:?}", run(&mut db, &sql).unwrap().1), format!("{want:?}"), "{sql}");
+        }
+    }
 }

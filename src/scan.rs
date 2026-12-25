@@ -3,11 +3,12 @@
 use std::fs::File;
 
 use crate::aggregate::Plan;
-use crate::sql::{collect_expr_columns, keeps_row, EvalSchema, Expr};
+use crate::shared::Shared;
+use crate::sql::{collect_expr_columns, keeps_row, page_might_match, EvalSchema, Expr};
 use crate::storage::{read_pax_page_from_file, PageMeta};
 use crate::types::{ColumnType, Error, Result, Row, TableSchema, Value};
 use crate::vector::ColumnBatch;
-use crate::Database;
+use crate::{Database, ScanMetrics};
 
 /// Limit on the estimated decoded size of the pages read ahead by one scan.
 pub(crate) const READ_AHEAD_BYTES: usize = 32 << 20;
@@ -95,6 +96,38 @@ pub(crate) fn matching_rows(
         }
     }
     Ok(rows)
+}
+
+/// The pages with live rows that may match, by their zone maps and Bloom filters.
+pub(crate) fn pages_to_scan<'a>(
+    all_pages: &'a [Shared<PageMeta>],
+    schema: &TableSchema,
+    filter: Option<&Expr>,
+) -> (Vec<&'a Shared<PageMeta>>, ScanMetrics) {
+    let mut metrics = ScanMetrics { total_pages: all_pages.len(), ..Default::default() };
+    let mut pages = Vec::with_capacity(all_pages.len());
+    for page in all_pages.iter().filter(|p| p.live_rows() > 0) {
+        let (zones, blooms) = filter.map_or((true, true), |expr| {
+            page_might_match(
+                expr,
+                schema,
+                page.min_rowid,
+                page.max_rowid,
+                page.row_count,
+                &page.zone_maps,
+                &page.blooms,
+            )
+        });
+        if !zones {
+            metrics.pruned_by_zonemap += 1;
+        } else if !blooms {
+            metrics.pruned_by_bloom += 1;
+        } else {
+            pages.push(page);
+        }
+    }
+    metrics.pages_scanned = pages.len();
+    (pages, metrics)
 }
 
 impl Database {

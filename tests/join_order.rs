@@ -1,7 +1,7 @@
 //! Join order on keys with few distinct values (#73). The tables have the shape of TPC-H query 5.
 
 use squishdb::types::Value;
-use squishdb::{Database, QueryResult};
+use squishdb::{Database, DbOptions, QueryResult};
 
 const NATIONS: i64 = 5;
 const SUPPLIERS: i64 = 100;
@@ -26,10 +26,11 @@ fn nation_of(id: i64) -> i64 {
     id / 3 % NATIONS
 }
 
-fn check(name: &str, id: &str) {
-    let dir = std::env::temp_dir().join(format!("squishdb_join_{name}_{}", std::process::id()));
+/// Returns the join order and the row counts of each join.
+fn check(name: &str, id: &str, page_rows: usize) -> Vec<String> {
+    let dir = std::env::temp_dir().join(format!("squishdb_join_{name}_{page_rows}_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let mut db = Database::open(dir.join("join.sqdb")).unwrap();
+    let mut db = Database::open_with_options(dir.join("join.sqdb"), DbOptions { page_rows, ..Default::default() }).unwrap();
     db.execute(&format!(
         "CREATE TABLE nations (id {id}, name TEXT);
          CREATE TABLE suppliers (id {id}, nation INTEGER);
@@ -74,14 +75,20 @@ fn check(name: &str, id: &str) {
     assert!(largest <= 1680, "{largest} intermediate rows in {plan}");
     drop(db);
     std::fs::remove_dir_all(&dir).unwrap();
+    plan.lines().filter(|line| line.contains("JOIN")).map(str::to_string).collect()
+}
+
+/// A table with several pages is read in two passes, which must not change the plan.
+fn check_both(name: &str, id: &str) {
+    assert_eq!(check(name, id, 16_384), check(name, id, 200));
 }
 
 #[test]
 fn few_distinct_keys_do_not_multiply_the_rows() {
-    check("plain", "INTEGER");
+    check_both("plain", "INTEGER");
 }
 
 #[test]
 fn few_distinct_keys_do_not_multiply_the_rows_with_primary_keys() {
-    check("primary_key", "INTEGER PRIMARY KEY");
+    check_both("primary_key", "INTEGER PRIMARY KEY");
 }

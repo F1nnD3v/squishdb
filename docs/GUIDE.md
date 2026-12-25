@@ -751,7 +751,7 @@ The limit counts estimated bytes of live data, not the process. Resident memory 
 | Transactions, savepoints | Error in the statement that passes the limit | Grows with the written rows |
 | `CREATE INDEX` | Error if the entries do not fit | Grows with the rows |
 
-Queries do not spill to disk. `LIMIT` cuts the result after the scan, so it does not reduce the memory of the scan. `ORDER BY` with `LIMIT` on one table is an exception if `EXPLAIN` shows `TOP`. It keeps the sort keys of at most twice as many rows as `LIMIT` plus `OFFSET`, or 64, for each worker, and reads the other columns for the rows of the result. A range in `WHERE` does if the table is sorted by that column, such as a `CLUSTER BY` column or a timestamp in insert order, because SquishDB then skips the pages outside the range.
+Queries do not spill to disk. `LIMIT` cuts the result after the scan, so it does not reduce the memory of the scan. `ORDER BY` with `LIMIT` on one table is an exception if `EXPLAIN` shows `TOP`. It keeps the sort keys of at most twice as many rows as `LIMIT` plus `OFFSET`, or 64, for each worker, and reads the other columns for the rows of the result. An inner join reads the join keys of a table with four or more pages first. It then counts only the rows that have a partner, if the other side is smaller. A range in `WHERE` does if the table is sorted by that column, such as a `CLUSTER BY` column or a timestamp in insert order, because SquishDB then skips the pages outside the range.
 
 Outside the limit:
 

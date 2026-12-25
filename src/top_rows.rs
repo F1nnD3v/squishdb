@@ -9,11 +9,12 @@ use std::fs::File;
 
 use crate::aggregate::{canonical, may_fail, Plan};
 use crate::memory::{values_bytes, Held, ALLOC_BYTES};
-use crate::scan::decoded_bytes;
+use crate::scan::{decoded_bytes, pages_to_scan};
 use crate::sql::{
-    alias_matches, collect_expr_columns, default_expr_label, eval_expr_ctx, page_might_match,
+    alias_matches, collect_expr_columns, default_expr_label, eval_expr_ctx,
     substitute_select_aliases, EvalSchema, Expr, SelectItem, SelectStmt,
 };
+use crate::shared::Shared;
 use crate::storage::{read_pax_batch_from_file, PageMeta};
 use crate::types::{Error, Result, TableSchema, Value};
 use crate::vector::{ColumnBatch, ColumnVector};
@@ -250,29 +251,8 @@ impl Database {
         let idx = self
             .find_table_idx(&schema.name)
             .ok_or_else(|| Error::Schema(format!("No such table: '{}'", schema.name)))?;
-        let all_pages = &self.catalog.tables[idx].pages;
-        let mut metrics = ScanMetrics { total_pages: all_pages.len(), ..Default::default() };
-        let mut pages: Vec<&PageMeta> = Vec::with_capacity(all_pages.len());
-        for page in all_pages.iter().map(|p| &**p).filter(|p| p.live_rows() > 0) {
-            let (zones, blooms) = where_clause.map_or((true, true), |expr| {
-                page_might_match(
-                    expr,
-                    schema,
-                    page.min_rowid,
-                    page.max_rowid,
-                    page.row_count,
-                    &page.zone_maps,
-                    &page.blooms,
-                )
-            });
-            if !zones {
-                metrics.pruned_by_zonemap += 1;
-            } else if !blooms {
-                metrics.pruned_by_bloom += 1;
-            } else {
-                pages.push(page);
-            }
-        }
+        let (pages, mut metrics) = pages_to_scan(&self.catalog.tables[idx].pages, schema, where_clause);
+        metrics.pages_scanned = 0;
 
         let what = format!("ORDER BY on '{}'", schema.name);
         let memory = &self.memory;
@@ -288,8 +268,8 @@ impl Database {
 
         // A page whose filter fails must be read, because the statement then fails.
         let may_skip = plan.filter.as_ref().map_or(true, |f| !may_fail(f, schema));
-        let numbered: Vec<(usize, &PageMeta)> = pages.iter().copied().enumerate().collect();
-        let shards: Vec<&[(usize, &PageMeta)]> =
+        let numbered: Vec<(usize, &Shared<PageMeta>)> = pages.iter().copied().enumerate().collect();
+        let shards: Vec<&[(usize, &Shared<PageMeta>)]> =
             numbered.chunks(numbered.len().div_ceil(workers).max(1)).collect();
         let parts = self.pool.execute_indexed(&shards, |_, shard| -> Result<(Top, usize, Held)> {
             let mut top = Top::new(order, end);

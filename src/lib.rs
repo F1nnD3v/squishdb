@@ -17,6 +17,7 @@ pub mod ffi;
 #[cfg(test)]
 mod import_tests;
 pub mod index;
+mod join_scan;
 mod join_stats;
 pub mod lock;
 mod memory;

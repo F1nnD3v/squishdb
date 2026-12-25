@@ -11,10 +11,11 @@ use std::fs::File;
 
 use crate::index::splitmix64;
 use crate::memory::{values_bytes, Held, ALLOC_BYTES};
-use crate::scan::{decoded_bytes, READ_AHEAD_BYTES};
+use crate::scan::{decoded_bytes, pages_to_scan, READ_AHEAD_BYTES};
+use crate::shared::Shared;
 use crate::sql::{
     alias_matches, cmp_matches, collect_expr_columns, default_expr_label, eval_expr_ctx,
-    extract_column_predicates, page_might_match, sql_like, substitute_select_aliases,
+    extract_column_predicates, sql_like, substitute_select_aliases,
     value_to_bool, AggFunc, BinOp, EvalSchema, Expr, SelectItem, SelectStmt,
 };
 use crate::storage::{read_pax_batch_from_file, PageMeta};
@@ -303,7 +304,7 @@ impl<'a> Plan<'a> {
     }
 
     /// Whether some sum may round, which makes its result depend on the order of the additions.
-    fn rounds(&self, db: &Database, pages: &[&PageMeta]) -> bool {
+    fn rounds(&self, db: &Database, pages: &[&Shared<PageMeta>]) -> bool {
         let columns = self.schema.columns.len();
         let slot_type = |slot: usize| match slot.checked_sub(columns) {
             Some(pos) => self.computed[pos].1,
@@ -323,7 +324,7 @@ impl<'a> Plan<'a> {
     }
 
     /// Upper bound for the sum of the absolute values of an INTEGER column.
-    fn largest_sum(&self, db: &Database, pages: &[&PageMeta], col: usize) -> Option<u128> {
+    fn largest_sum(&self, db: &Database, pages: &[&Shared<PageMeta>], col: usize) -> Option<u128> {
         let mut sum = 0u128;
         for page in pages {
             let zone = page.zone_maps.get(col)?;
@@ -1155,32 +1156,7 @@ impl Database {
         let idx = self
             .find_table_idx(&schema.name)
             .ok_or_else(|| Error::Schema(format!("No such table: '{}'", schema.name)))?;
-        let all_pages = &self.catalog.tables[idx].pages;
-        let mut metrics = ScanMetrics {
-            total_pages: all_pages.len(),
-            ..Default::default()
-        };
-        let mut pages: Vec<&PageMeta> = Vec::with_capacity(all_pages.len());
-        for page in all_pages.iter().map(|p| &**p).filter(|p| p.live_rows() > 0) {
-            let (zones, blooms) = where_clause.map_or((true, true), |expr| {
-                page_might_match(
-                    expr,
-                    schema,
-                    page.min_rowid,
-                    page.max_rowid,
-                    page.row_count,
-                    &page.zone_maps,
-                    &page.blooms,
-                )
-            });
-            if !zones {
-                metrics.pruned_by_zonemap += 1;
-            } else if !blooms {
-                metrics.pruned_by_bloom += 1;
-            } else {
-                pages.push(page);
-            }
-        }
+        let (pages, mut metrics) = pages_to_scan(&self.catalog.tables[idx].pages, schema, where_clause);
         metrics.pages_scanned = pages.len();
 
         let what = format!("GROUP BY on '{}'", schema.name);
@@ -1239,7 +1215,7 @@ impl Database {
             }
         } else {
             let shard_len = pages.len().div_ceil(workers);
-            let shards: Vec<&[&PageMeta]> = pages.chunks(shard_len).collect();
+            let shards: Vec<&[&Shared<PageMeta>]> = pages.chunks(shard_len).collect();
             let parts = self
                 .pool
                 .execute_indexed(&shards, |_, shard| -> Result<(Groups, Held)> {
