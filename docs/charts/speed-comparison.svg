@@ -25,7 +25,7 @@
   <rect class="bar-sqlite" x="310" y="24" width="10" height="10" rx="2" />
   <text class="legend" x="326" y="33">SQLite C</text>
   <rect class="bar-squish" x="402" y="24" width="10" height="10" rx="2" />
-  <text class="legend" x="418" y="33">SquishDB v0.5</text>
+  <text class="legend" x="418" y="33">SquishDB v0.6</text>
 
   <line class="grid" x1="205" y1="50" x2="205" y2="148" />
   <text class="axis" x="205" y="162">Warm connection, lower is better. Each pair of bars has its own scale.</text>

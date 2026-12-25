@@ -12,7 +12,7 @@ Rules marked **Proposal** need a decision from the project owner before 1.0. The
 | File format version | Superblock bytes 0 to 12 | The bytes on disk change in a way that an older release cannot read |
 | Binding ABI | `include/squishdb.h` | A C function, struct, or constant changes |
 
-One file format can span many crate versions. Every published release so far (`v0.5.0-alpha.1` to `v0.5.0-alpha.3`) writes format 5.
+One file format can span many crate versions. Every published release so far (`v0.5.0-alpha.1` to `v0.6.0-alpha.1`) writes format 5.
 
 **Proposal.** From 1.0, a patch release never changes the file format or the C ABI. A minor release may add a format version or C functions. Removing or changing a C function needs a major release.
 

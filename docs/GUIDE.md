@@ -1,6 +1,6 @@
 # SquishDB installation and usage guide
 
-This guide covers the `main` branch. The latest published release is `v0.5.0-alpha.3`. Sections marked "Unreleased" need a [build from source](#build-from-source). Both use the `SQSHDB05` PAX-v4 format with automatic forward migration from `SQSHDB04`.
+This guide covers `v0.6.0-alpha.1`. The examples use `./target/release/squishdb`, the path of a [source build](#build-from-source). With an installed release, type `squishdb` instead. SquishDB uses the `SQSHDB05` PAX-v4 format with automatic forward migration from `SQSHDB04`.
 
 ## Prerequisites and installation
 
@@ -9,7 +9,7 @@ SquishDB compiles as pure Rust with three crate dependencies (`brotli`, `flate2`
 ### Install the released CLI with Cargo
 
 ```bash
-cargo install --git https://github.com/F1nnD3v/squishdb --tag v0.5.0-alpha.3 squishdb
+cargo install --git https://github.com/F1nnD3v/squishdb --tag v0.6.0-alpha.1 squishdb
 ```
 
 Run `squishdb --version` to confirm the binary is on your `PATH`. The [README](../README.md#prebuilt-binaries-install-or-upgrade) has the prebuilt binary installers.
@@ -22,7 +22,7 @@ cd squishdb
 cargo build --release
 ```
 
-Cargo writes the release binary to `./target/release/squishdb` on Linux and macOS, or `.\target\release\squishdb.exe` on Windows. Run unreleased commands with that path so your shell does not pick an older `squishdb` from your `PATH`.
+Cargo writes the release binary to `./target/release/squishdb` on Linux and macOS, or `.\target\release\squishdb.exe` on Windows. Use that path so your shell does not pick an older `squishdb` from your `PATH`.
 
 ### Use as a Rust dependency
 
@@ -30,7 +30,7 @@ Add this line to `Cargo.toml`:
 
 ```toml
 [dependencies]
-squishdb = { git = "https://github.com/F1nnD3v/squishdb", tag = "v0.5.0-alpha.3" }
+squishdb = { git = "https://github.com/F1nnD3v/squishdb", tag = "v0.6.0-alpha.1" }
 ```
 
 Remove `tag` to build against `main`.
@@ -62,7 +62,7 @@ squishdb rpc <file.sqdb> [--readonly] [--profile P] [--sync-wal]
                                                       Persistent JSON-RPC over stdio
 ```
 
-`import`, `export`, `check`, `analyze`, `optimize`, and `migrate --verify` are unreleased. `v0.5.0-alpha.3` treats the first five words as database file names and opens the REPL.
+`import`, `export`, `check`, `analyze`, `optimize`, and `migrate --verify` are new in `v0.6.0-alpha.1`. Older releases treat the first five words as database file names and open the REPL.
 
 Compression profiles are `fast`, `balanced` (default), `max`, and `none`.
 
@@ -116,7 +116,7 @@ squishdb stats demo.sqdb
 
 ### Storage per column
 
-Unreleased. [Build from source](#build-from-source) first.
+New in `v0.6.0-alpha.1`.
 
 `squishdb analyze` shows which columns, indexes, and overhead take the space:
 
@@ -201,7 +201,7 @@ A large WAL needs more of both, because the report replays it in memory as every
 
 ### Choosing a CLUSTER BY key
 
-Unreleased. [Build from source](#build-from-source) first.
+New in `v0.6.0-alpha.1`.
 
 `squishdb analyze --advise` estimates how much smaller each table gets if `VACUUM` sorts it by another key. This script writes 200,000 readings from 50 interleaved devices:
 
@@ -274,7 +274,7 @@ Planning writes no temporary files and does not change the database. On a table 
 
 ### Change a table's layout
 
-Unreleased. [Build from source](#build-from-source) first.
+New in `v0.6.0-alpha.1`.
 
 `squishdb optimize` picks a `CLUSTER BY` key and a compression profile for each table. It plans first and changes nothing. `--out` saves the plan, and only `--apply` with that file rewrites the database. This example uses `plant.sqdb` from the previous section:
 
@@ -336,7 +336,7 @@ squishdb bench-lookup demo.sqdb < queries.sql
 
 ### Importing and exporting files
 
-Unreleased. [Build from source](#build-from-source) first.
+New in `v0.6.0-alpha.1`.
 
 Load a CSV or TSV file into a new or existing table with `import`, and write any table back out with `export`:
 
@@ -387,7 +387,7 @@ With the `parquet` feature, the same commands take Parquet and Arrow IPC files:
 
 ### Migrating from SQLite
 
-The `--verify` flag is unreleased. [Build from source](#build-from-source) first.
+The `--verify` flag is new in `v0.6.0-alpha.1`.
 
 ```bash
 ./target/release/squishdb migrate legacy.sqlite archive.sqdb --verify
@@ -442,7 +442,7 @@ In Rust, `squishdb::migrate_sqlite_verified` returns a `VerifiedMigration`. Chec
 use squishdb::{Database, DbOptions};
 use squishdb::pax::CompressionProfile;
 
-// Default: Balanced compression, 16,384 rows per page (4,096 in v0.5.0-alpha.3), buffered WAL
+// Default: Balanced compression, 16,384 rows per page (4,096 before v0.6), buffered WAL
 let mut db = Database::open("data.sqdb")?;
 
 // Strict durability, higher compression, and 4 parallel query workers
@@ -468,7 +468,7 @@ let mut conn = shared.connect();
 
 ### Choosing the page size
 
-SquishDB writes 16,384 rows per page by default. A read of one row decodes a whole page, so tables with wide rows cost more per lookup. If your rows are wider than about 500 bytes and you mostly read or update single rows, open the database with 4,096-row pages:
+SquishDB writes 16,384 rows per page by default. A read of one row decodes the selected columns of a whole page, so `SELECT *` costs more per lookup on tables with wide rows. If your rows are wider than about 500 bytes and you mostly read or update single rows, open the database with 4,096-row pages:
 
 ```rust
 let opts = DbOptions { page_rows: 4_096, ..DbOptions::default() };
@@ -634,9 +634,9 @@ Supported query syntax:
 - `SELECT [DISTINCT]`, column and table aliases, qualified wildcards (`t.*`), and quoted identifiers (`"a""b"`).
 - `INNER JOIN` and `LEFT [OUTER] JOIN` with cost-based join reordering, single-table predicate pushdown, multi-column smaller-side hash join, and nested-loop fallback. `RIGHT`, `FULL`, `CROSS`, and `NATURAL` joins return an explicit error.
 - `WHERE` with 3-valued `NULL` logic: `AND`, `OR`, `NOT`, `IS [NOT] NULL`, `[NOT] BETWEEN`, `[NOT] IN (...)`, `[NOT] IN (SELECT ...)`, `[NOT] LIKE`, and `CASE WHEN ... THEN ... ELSE ... END`. `LIKE` ignores the case of ASCII letters only, as in SQLite, so `'É' LIKE 'é'` is false. `_` matches one character.
-- Single-column and multi-column vectorized `GROUP BY`, `HAVING`, `COUNT(*)`, `COUNT([DISTINCT] expr)`, `SUM`, `AVG`, `MIN`, and `MAX`. `GROUP BY` also takes expressions and, unreleased, `SELECT` aliases.
-- Unreleased time-series functions `TIME_BUCKET`, `NOW`, `FIRST`, and `LAST`. See [Time series](#time-series).
-- `INSERT INTO t [(cols)] SELECT ...` (unreleased).
+- Single-column and multi-column vectorized `GROUP BY`, `HAVING`, `COUNT(*)`, `COUNT([DISTINCT] expr)`, `SUM`, `AVG`, `MIN`, and `MAX`. `GROUP BY` also takes expressions and `SELECT` aliases.
+- Time-series functions `TIME_BUCKET`, `NOW`, `FIRST`, and `LAST`. See [Time series](#time-series).
+- `INSERT INTO t [(cols)] SELECT ...`.
 - Window functions: `ROW_NUMBER()`, `RANK()`, `COUNT(*) OVER (...)`, `SUM(...) OVER (...)`, and `AVG(...) OVER (...)` with SQL `RANGE` peer-tie semantics when `ORDER BY` is present.
 - `ORDER BY ... [ASC|DESC]`, `LIMIT`, and `OFFSET`.
 - `EXPLAIN <SELECT>` to print the execution plan and pruning counts.
@@ -644,7 +644,7 @@ Supported query syntax:
 
 ### Time series
 
-Unreleased. [Build from source](#build-from-source) first.
+New in `v0.6.0-alpha.1`.
 
 SquishDB stores timestamps as `INTEGER` Unix time. Pick one unit per column (seconds, milliseconds, microseconds, or nanoseconds) and pass it to the functions below. Seconds is the default.
 
@@ -840,7 +840,7 @@ For offline copies, run `CHECKPOINT;`, close the writer, and copy the single `.s
 
 ### Checking a file
 
-Unreleased. [Build from source](#build-from-source) first.
+New in `v0.6.0-alpha.1`.
 
 ```bash
 ./target/release/squishdb check archive.sqdb                # structural checks

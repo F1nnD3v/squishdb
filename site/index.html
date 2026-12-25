@@ -42,7 +42,7 @@
     <div class="hero">
       <div class="title-row">
         <h1>SquishDB</h1>
-        <span class="badge">v0.5.0-alpha.3</span>
+        <span class="badge">v0.6.0-alpha.1</span>
       </div>
       <p class="lede">SquishDB is a single-file embedded SQL database written in pure Rust. It stores rows in 16,384-row columnar pages and compresses each column with a lossless codec chosen for its data.</p>
       <div class="actions">
@@ -147,7 +147,7 @@
           </tbody>
         </table>
       </div>
-      <p class="note">Sizes and timings come from the <a href="https://github.com/F1nnD3v/squishdb/tree/80b19061bce169e2762ace85d7330126bfd65e43">main branch at 80b1906</a>. v0.5.0-alpha.3 writes 4,096-row pages, so its results differ. Each query time is a median on a warm connection, from 200 GROUP BY queries or 1,000 lookups on one machine. The throughput figures are medians of five runs. Single-row fsync inserts ranged from 4,604 to 8,924 rows per second, on a volume that skips disk cache flushes. Python timed both engines, through its <code>sqlite3</code> module and the SquishDB binding. SQLite ran the GROUP BY on one thread, while SquishDB can use up to eight by default. Run <code>benchmarks/bench_v2.py</code> to get numbers for your hardware.</p>
+      <p class="note">Sizes and timings come from the <a href="https://github.com/F1nnD3v/squishdb/tree/80b19061bce169e2762ace85d7330126bfd65e43">benchmark run at 80b1906</a>. Each query time is a median on a warm connection, from 200 GROUP BY queries or 1,000 lookups on one machine. The throughput figures are medians of five runs. Single-row fsync inserts ranged from 4,604 to 8,924 rows per second, on a volume that skips disk cache flushes. Python timed both engines, through its <code>sqlite3</code> module and the SquishDB binding. SQLite ran the GROUP BY on one thread, while SquishDB can use up to eight by default. Run <code>benchmarks/bench_v2.py</code> to get numbers for your hardware.</p>
     </section>
 
     <section id="quick-start" aria-labelledby="quick-start-title">
@@ -175,14 +175,14 @@ irm https://f1nnd3v.github.io/squishdb/install.ps1 | iex</code></pre></div>
   SELECT device_id, COUNT(*), AVG(temp)
   FROM readings GROUP BY device_id;
 "</code></pre></div>
-          <p>With Rust 1.75 or newer, you can also run <code>cargo install --git https://github.com/F1nnD3v/squishdb --tag v0.5.0-alpha.3 squishdb</code>.</p>
-          <p>CSV, TSV, Parquet and Arrow import and export, and time-series SQL, are not in v0.5.0-alpha.3. The <a href="https://github.com/F1nnD3v/squishdb#try-unreleased-features-from-main">README</a> shows how to build them from source.</p>
+          <p>With Rust 1.75 or newer, you can also run <code>cargo install --git https://github.com/F1nnD3v/squishdb --tag v0.6.0-alpha.1 squishdb</code>.</p>
+          <p>The release imports and exports CSV and TSV. Parquet and Arrow need a <a href="https://github.com/F1nnD3v/squishdb#import-check-and-analyze-files">source build</a> with a Cargo feature.</p>
         </div>
 
         <div id="rust" data-tab="Rust">
           <h3>Rust</h3>
           <p>Add the released crate from its Git tag.</p>
-          <div class="code"><pre tabindex="0"><code>cargo add squishdb --git https://github.com/F1nnD3v/squishdb --tag v0.5.0-alpha.3</code></pre></div>
+          <div class="code"><pre tabindex="0"><code>cargo add squishdb --git https://github.com/F1nnD3v/squishdb --tag v0.6.0-alpha.1</code></pre></div>
           <div class="code"><pre tabindex="0"><code>use squishdb::{Database, QueryResult};
 
 fn main() -&gt; squishdb::types::Result&lt;()&gt; {
