@@ -28,11 +28,11 @@
   <rect class="bar-parquet-orig" x="184" y="48" width="10" height="10" rx="2" />
   <text class="legend" x="200" y="57">Parquet (Zstd L9), original order</text>
   <rect class="bar-squish-orig" x="424" y="48" width="10" height="10" rx="2" />
-  <text class="legend" x="440" y="57">SquishDB v0.6 (balanced), original order</text>
+  <text class="legend" x="440" y="57">SquishDB at ba7e928 (balanced), original order</text>
   <rect class="bar-parquet" x="184" y="66" width="10" height="10" rx="2" />
   <text class="legend" x="200" y="75">Parquet (Zstd L9), clustered</text>
   <rect class="bar-squish" x="424" y="66" width="10" height="10" rx="2" />
-  <text class="legend" x="440" y="75">SquishDB v0.6 (balanced), clustered</text>
+  <text class="legend" x="440" y="75">SquishDB at ba7e928 (balanced), clustered</text>
 
   <line class="grid" x1="195.0" y1="92" x2="195.0" y2="452" />
   <text class="axis" x="195.0" y="468" text-anchor="middle">0 MB</text>
