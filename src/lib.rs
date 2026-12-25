@@ -4735,18 +4735,21 @@ impl Database {
                         let page_meta = &pages_ref[p_i];
                         let kept = local.len();
                         page_held.set(&what, || page_bytes(p_i))?;
-                        let page_rows =
-                            read_pax_page_from_file(&mut f, schema_ref, page_meta, needed_cols)?;
-                        for (slot, row) in page_rows.into_iter().enumerate() {
-                            if page_meta.is_deleted(slot as u32) {
-                                continue;
-                            }
-                            if let Some(expr) = where_clause {
-                                if eval_bool_fast(expr, es_ref, &row)? != Some(true) {
-                                    continue;
-                                }
-                            }
-                            local.push(row);
+                        if let Some(expr) = where_clause {
+                            local.extend(scan::matching_rows(
+                                expr,
+                                es_ref,
+                                schema_ref,
+                                page_meta,
+                                needed_cols,
+                                |cols, rowids| read_pax_batch_from_file(&mut f, schema_ref, page_meta, cols, rowids),
+                            )?);
+                        } else {
+                            let page_rows =
+                                read_pax_page_from_file(&mut f, schema_ref, page_meta, needed_cols)?;
+                            let live = page_rows.into_iter().enumerate();
+                            let live = live.filter(|&(slot, _)| !page_meta.is_deleted(slot as u32));
+                            local.extend(live.map(|(_, row)| row));
                         }
                         held.add(&what, || local[kept..].iter().map(memory::row_bytes).sum())?;
                     }
@@ -4796,6 +4799,19 @@ impl Database {
                             results.push(row.clone());
                         }
                     }
+                    continue;
+                }
+
+                if let (Some(expr), None, false) = (where_clause, slot_filter, use_cache_fill) {
+                    let storage = &mut self.storage;
+                    results.extend(scan::matching_rows(
+                        expr,
+                        &eval_schema,
+                        &schema,
+                        page_meta,
+                        needed_cols,
+                        |cols, rowids| storage.read_pax_batch(&schema, page_meta, cols, rowids),
+                    )?);
                     continue;
                 }
 
