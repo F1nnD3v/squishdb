@@ -11,7 +11,7 @@ use crate::types::{
     TableSchema, Value,
 };
 use crate::vector::{VecAggKind, VecFilter, VecGroupKey, VecIntOp};
-use crate::{Database, QueryResult};
+use crate::{Database, QueryResult, ScanMetrics};
 
 // ============================================================================
 // SQL AST (with CTEs, Subqueries, Window Functions, UNIQUE/DEFAULT, ALTER ADD COLUMN)
@@ -5558,6 +5558,48 @@ struct RelMeta {
     unique_cols: HashSet<usize>,
     base_row_count: usize,
     physical_table: Option<String>,
+    /// The columns of `physical_table` behind `col_names`.
+    kept_cols: Vec<usize>,
+}
+
+/// The columns of a joined table whose names appear in the query. Never empty, because the row
+/// schema learns the alias from its columns.
+fn join_columns(sel: &SelectStmt, alias: &str, schema: &TableSchema) -> Result<Vec<usize>> {
+    let mut used = vec![false; schema.columns.len()];
+    for item in &sel.items {
+        match item {
+            SelectItem::Wildcard(None) => used.fill(true),
+            SelectItem::Wildcard(Some(t)) if t.eq_ignore_ascii_case(alias) => used.fill(true),
+            SelectItem::Wildcard(Some(_)) => {}
+            SelectItem::Expr { expr, .. } => collect_expr_columns(expr, schema, &mut used)?,
+        }
+    }
+    let conditions = sel.joins.iter().map(|j| &j.on).chain(&sel.where_clause).chain(&sel.having);
+    for expr in conditions.chain(&sel.group_by).chain(sel.order_by.iter().map(|(e, _)| e)) {
+        collect_expr_columns(expr, schema, &mut used)?;
+    }
+    if let (false, Some(first)) = (used.contains(&true), used.first_mut()) {
+        *first = true;
+    }
+    Ok((0..used.len()).filter(|&c| used[c]).collect())
+}
+
+/// Reads the rows of a joined table with only the columns of `keep`, in that order.
+fn scan_join_input(
+    db: &mut Database,
+    schema: &TableSchema,
+    alias: &str,
+    filter: Option<&Expr>,
+    keep: &[usize],
+) -> Result<(Vec<Row>, ScanMetrics)> {
+    let needed: Vec<bool> = (0..schema.columns.len()).map(|c| keep.contains(&c)).collect();
+    let (mut rows, metrics) = db.scan_filtered_with_alias(&schema.name, Some(alias), filter, Some(&needed))?;
+    if keep.len() < needed.len() {
+        for row in &mut rows {
+            row.values = keep.iter().map(|&c| std::mem::replace(&mut row.values[c], Value::Null)).collect();
+        }
+    }
+    Ok((rows, metrics))
 }
 
 /// Computes the bitmask of relations in `0..inner_count` referenced by `expr`.
@@ -6107,6 +6149,7 @@ fn execute_select_with_ctes(
                         unique_cols: HashSet::new(),
                         base_row_count: srows.len(),
                         physical_table: None,
+                        kept_cols: Vec::new(),
                     };
                     (m, Some(srows))
                 }
@@ -6120,6 +6163,7 @@ fn execute_select_with_ctes(
                             unique_cols: HashSet::new(),
                             base_row_count: crows.len(),
                             physical_table: None,
+                            kept_cols: Vec::new(),
                         };
                         (m, Some(crows.clone()))
                     } else {
@@ -6128,9 +6172,9 @@ fn execute_select_with_ctes(
                             .ok_or_else(|| Error::Schema(format!("No such table: '{}'", tname)))?
                             .clone();
                         let alias = tref.alias.clone().unwrap_or_else(|| rs.name.clone());
-                        let unique_cols: HashSet<usize> = rs
-                            .columns
-                            .iter()
+                        let kept_cols = join_columns(&sel_eff, &alias, &rs)?;
+                        let columns = || kept_cols.iter().map(|&c| &rs.columns[c]);
+                        let unique_cols: HashSet<usize> = columns()
                             .enumerate()
                             .filter(|(_, c)| c.primary_key || c.unique)
                             .map(|(i, _)| i)
@@ -6138,10 +6182,11 @@ fn execute_select_with_ctes(
                         let base_row_count = db.count_rows(&rs.name)? as usize;
                         let m = RelMeta {
                             alias,
-                            col_names: rs.columns.iter().map(|c| c.name.clone()).collect(),
+                            col_names: columns().map(|c| c.name.clone()).collect(),
                             unique_cols,
                             base_row_count,
                             physical_table: Some(rs.name.clone()),
+                            kept_cols,
                         };
                         (m, None)
                     }
@@ -6216,11 +6261,16 @@ fn execute_select_with_ctes(
         for ri in 0..inner_count {
             let pushed = combine_and_exprs(std::mem::take(&mut single_filters[ri]));
             let loaded: Vec<Vec<Value>> = if let Some(ref tbl_name) = all_metas[ri].physical_table {
-                let (sc, m) = db.scan_filtered_with_alias(
-                    tbl_name,
-                    Some(&all_metas[ri].alias),
+                let schema = db
+                    .table_schema(tbl_name)
+                    .ok_or_else(|| Error::Schema(format!("No such table: '{}'", tbl_name)))?
+                    .clone();
+                let (sc, m) = scan_join_input(
+                    db,
+                    &schema,
+                    &all_metas[ri].alias,
                     pushed.as_ref(),
-                    None,
+                    &all_metas[ri].kept_cols,
                 )?;
                 plan_notes.push(format!(
                     "SCAN '{}' (as '{}') | total_pages={} | pruned: index={} zonemap={} bloom={} | scanned={} -> {} rows",
@@ -6549,7 +6599,7 @@ fn execute_select_with_ctes(
                 } else {
                     let base_schema = physical_base.as_ref().unwrap();
                     let alias = sel_eff.from.alias.as_deref().unwrap_or(&base_schema.name);
-                    let es = EvalSchema::from_single(alias, base_schema).with_now(db.stmt_now());
+                    let mut es = EvalSchema::from_single(alias, base_schema).with_now(db.stmt_now());
                     let scanned = if sel_eff.joins.is_empty() {
                         let mut needed = vec![false; base_schema.columns.len()];
                         let mut all_cols = false;
@@ -6692,12 +6742,10 @@ fn execute_select_with_ctes(
                         if pushed_expr.is_some() {
                             remaining_where_override = Some(combine_and_exprs(rem_parts));
                         }
-                        let (sc, m) = db.scan_filtered_with_alias(
-                            &base_schema.name,
-                            Some(alias),
-                            pushed_expr.as_ref(),
-                            None,
-                        )?;
+                        let keep = join_columns(&sel_eff, alias, base_schema)?;
+                        let (sc, m) =
+                            scan_join_input(db, base_schema, alias, pushed_expr.as_ref(), &keep)?;
+                        es.cols = keep.iter().map(|&c| std::mem::take(&mut es.cols[c])).collect();
                         plan_notes.push(format!(
                             "SCAN '{}' | total_pages={} | scanned={} (cache_hits={})",
                             base_schema.name, m.total_pages, m.pages_scanned, m.cache_hits
@@ -6744,12 +6792,10 @@ fn execute_select_with_ctes(
                             .ok_or_else(|| Error::Schema(format!("No such table: '{}'", tname)))?
                             .clone();
                         let a = join.table.alias.clone().unwrap_or_else(|| rs.name.clone());
-                        let cnames = rs.columns.iter().map(|c| c.name.clone()).collect();
-                        let rrows = db
-                            .scan_all(&rs.name)?
-                            .into_iter()
-                            .map(|r| r.values)
-                            .collect();
+                        let keep = join_columns(&sel_eff, &a, &rs)?;
+                        let cnames = keep.iter().map(|&c| rs.columns[c].name.clone()).collect();
+                        let (rrows, _) = scan_join_input(db, &rs, &a, None, &keep)?;
+                        let rrows = rrows.into_iter().map(|r| r.values).collect();
                         (a, cnames, rrows)
                     }
                 }
