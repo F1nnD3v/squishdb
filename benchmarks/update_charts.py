@@ -91,6 +91,11 @@ def load_throughput(path):
     return tp
 
 
+def squish_label(v2) -> str:
+    """Names the measured commit, because the numbers may be newer than the last release."""
+    return f"SquishDB at {v2['run']['commit'][:7]}"
+
+
 def speed_ratio(sqlite_ms: float, squish_ms: float) -> str:
     if squish_ms > sqlite_ms:
         return f"{squish_ms/sqlite_ms:.2f}x slower"
@@ -189,11 +194,11 @@ def generate_storage_svg(v2, industry):
   <rect class="bar-parquet-orig" x="184" y="48" width="10" height="10" rx="2" />
   <text class="legend" x="200" y="57">Parquet (Zstd L9), original order</text>
   <rect class="bar-squish-orig" x="424" y="48" width="10" height="10" rx="2" />
-  <text class="legend" x="440" y="57">SquishDB v0.6 (balanced), original order</text>
+  <text class="legend" x="440" y="57">{squish_label(v2)} (balanced), original order</text>
   <rect class="bar-parquet" x="184" y="66" width="10" height="10" rx="2" />
   <text class="legend" x="200" y="75">Parquet (Zstd L9), clustered</text>
   <rect class="bar-squish" x="424" y="66" width="10" height="10" rx="2" />
-  <text class="legend" x="440" y="75">SquishDB v0.6 (balanced), clustered</text>
+  <text class="legend" x="440" y="75">{squish_label(v2)} (balanced), clustered</text>
 {grid}
 {rows_svg}
 </svg>
@@ -240,7 +245,7 @@ def headline_table(v2, industry) -> str:
     orders = next(c for c in v2["clustering"] if "E-Commerce" in c["label"])
     blobs, blob_overhead = random_blobs(industry)
     lines = [
-        "| Benchmark | SQLite C | Parquet (Zstd L9) | SquishDB v0.6 | Comparison |",
+        f"| Benchmark | SQLite C | Parquet (Zstd L9) | {squish_label(v2)} | Comparison |",
         "|---|---:|---:|---:|---:|",
     ]
     for name, section, engines, sq, sh in (
@@ -362,7 +367,7 @@ def generate_speed_svg(v2, tp):
   <rect class="bar-sqlite" x="310" y="24" width="10" height="10" rx="2" />
   <text class="legend" x="326" y="33">SQLite C</text>
   <rect class="bar-squish" x="402" y="24" width="10" height="10" rx="2" />
-  <text class="legend" x="418" y="33">SquishDB v0.6</text>
+  <text class="legend" x="418" y="33">{squish_label(v2)}</text>
 
   <line class="grid" x1="205" y1="50" x2="205" y2="148" />
   <text class="axis" x="205" y="162">Warm connection, lower is better. Each pair of bars has its own scale.</text>

@@ -23,7 +23,7 @@ import tempfile
 import xml.etree.ElementTree as ET
 
 from result_check import require_verified
-from update_charts import load_throughput, warm
+from update_charts import load_throughput, squish_label, warm
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BENCH_DIR = os.path.join(ROOT, "benchmarks")
@@ -407,18 +407,6 @@ def build_social_preview_html(v2: dict, industry: dict, tp: dict) -> str:
     color: #f0f6fc;
   }}
 
-  .version-tag {{
-    font-family: 'Cascadia Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-    font-size: 14px;
-    font-weight: 600;
-    color: #8b949e;
-    background: #161b22;
-    border: 1px solid #30363d;
-    border-radius: 6px;
-    padding: 4px 9px;
-    transform: translateY(-6px);
-  }}
-
   .subtitle {{
     font-size: 24px;
     font-weight: 400;
@@ -719,7 +707,6 @@ def build_social_preview_html(v2: dict, industry: dict, tp: dict) -> str:
 
       <div class="title-row">
         <h1>SquishDB</h1>
-        <span class="version-tag">v0.5</span>
       </div>
 
       <p class="subtitle">Single-file embedded SQL database in Rust</p>
@@ -736,6 +723,7 @@ def build_social_preview_html(v2: dict, industry: dict, tp: dict) -> str:
         <span class="footer-sep"></span>
         <span>MIT License</span>
       </div>
+      <div class="footer-meta" style="margin-top: 8px;">Measured at commit {v2["run"]["commit"][:7]}</div>
     </div>
 
     <div class="right">
@@ -748,7 +736,7 @@ def build_social_preview_html(v2: dict, industry: dict, tp: dict) -> str:
         <div class="legend">
           <div class="legend-item"><span class="swatch swatch-sqlite"></span>SQLite (vacuumed)</div>
           <div class="legend-item"><span class="swatch swatch-parquet"></span>Parquet (Zstd L9)</div>
-          <div class="legend-item"><span class="swatch swatch-squish"></span>SquishDB</div>
+          <div class="legend-item"><span class="swatch swatch-squish"></span>{squish_label(v2)}</div>
         </div>
 
         <div class="ds-area">
