@@ -4,13 +4,13 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>SquishDB, a single-file SQL database with compressed columns</title>
-  <meta name="description" content="SquishDB is a single-file embedded SQL database in pure Rust. 150,000 IoT rows take 0.49 MB, against 7.82 MB in a vacuumed SQLite file.">
+  <meta name="description" content="SquishDB is a single-file embedded SQL database in pure Rust. 150,000 IoT rows take 0.32 MB, against 7.82 MB in a vacuumed SQLite file.">
   <link rel="canonical" href="https://f1nnd3v.github.io/squishdb/">
   <meta name="theme-color" content="#0d1117">
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="SquishDB">
   <meta property="og:title" content="SquishDB, a single-file SQL database with compressed columns">
-  <meta property="og:description" content="An embedded SQL database in pure Rust. 150,000 IoT rows take 0.49 MB, against 7.82 MB in a vacuumed SQLite file.">
+  <meta property="og:description" content="An embedded SQL database in pure Rust. 150,000 IoT rows take 0.32 MB, against 7.82 MB in a vacuumed SQLite file.">
   <meta property="og:url" content="https://f1nnd3v.github.io/squishdb/">
   <meta property="og:image" content="https://f1nnd3v.github.io/squishdb/assets/social-preview.png">
   <meta property="og:image:width" content="1280">
@@ -18,7 +18,7 @@
   <meta property="og:image:alt" content="SquishDB, a single-file embedded SQL database written in Rust">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="SquishDB, a single-file SQL database with compressed columns">
-  <meta name="twitter:description" content="An embedded SQL database in pure Rust. 150,000 IoT rows take 0.49 MB, against 7.82 MB in a vacuumed SQLite file.">
+  <meta name="twitter:description" content="An embedded SQL database in pure Rust. 150,000 IoT rows take 0.32 MB, against 7.82 MB in a vacuumed SQLite file.">
   <meta name="twitter:image" content="https://f1nnd3v.github.io/squishdb/assets/social-preview.png">
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%230d1117'/%3E%3Crect x='3' y='3' width='10' height='3' fill='%236e7681'/%3E%3Crect x='3' y='8' width='4' height='5' fill='%232ea043'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="styles.css">
@@ -44,7 +44,7 @@
         <h1>SquishDB</h1>
         <span class="badge">v0.6.0-alpha.1</span>
       </div>
-      <p class="lede">SquishDB is a single-file embedded SQL database written in pure Rust. It stores rows in 4,096-row columnar pages and compresses each column with a lossless codec chosen for its data.</p>
+      <p class="lede">SquishDB is a single-file embedded SQL database written in pure Rust. It stores rows in 16,384-row columnar pages and compresses each column with a lossless codec chosen for its data.</p>
       <div class="actions">
         <a class="button primary" href="https://github.com/F1nnD3v/squishdb">View on GitHub</a>
         <a class="button" href="https://github.com/F1nnD3v/squishdb/releases">Download binary</a>
@@ -64,7 +64,7 @@
           </div>
           <div>
             <dt>SquishDB, clustered by device and time</dt>
-            <dd style="--share: 0.0624; --bar: var(--green)">0.49 MB</dd>
+            <dd style="--share: 0.0410; --bar: var(--green)">0.32 MB</dd>
           </div>
         </dl>
       </figure>
@@ -73,15 +73,15 @@
     <dl class="metrics">
       <div>
         <dt>smaller than vacuumed SQLite on 150,000 clustered IoT rows</dt>
-        <dd>16.0x</dd>
+        <dd>24.4x</dd>
       </div>
       <div>
         <dt>faster than SQLite on a filtered GROUP BY over 100,000 rows</dt>
-        <dd>10.29x</dd>
+        <dd>13.59x</dd>
       </div>
       <div>
         <dt>rows per second in a 50,000-row bulk load with checkpoint</dt>
-        <dd>1.35M</dd>
+        <dd>1.44M</dd>
       </div>
       <div>
         <dt>Linux x86_64 download, which unpacks to one 3.4 MB pure-Rust binary</dt>
@@ -109,9 +109,9 @@
             <tr><th scope="col">Dataset</th><th scope="col" class="num">SQLite</th><th scope="col" class="num">Parquet Zstd 9</th><th scope="col" class="num">SquishDB</th><th scope="col" class="num">vs SQLite</th></tr>
           </thead>
           <tbody>
-            <tr><th scope="row">IoT sensors, clustered, 150,000 rows</th><td class="num">7.82 MB</td><td class="num">1.57 MB</td><td class="num">0.49 MB</td><td class="num win">16.0x smaller</td></tr>
-            <tr><th scope="row">JSON logs, 80,000 rows</th><td class="num">14.81 MB</td><td class="num">1.47 MB</td><td class="num">1.04 MB</td><td class="num win">14.3x smaller</td></tr>
-            <tr><th scope="row">E-commerce orders, 100,000 rows</th><td class="num">9.21 MB</td><td class="num">1.90 MB</td><td class="num">1.16 MB</td><td class="num win">8.0x smaller</td></tr>
+            <tr><th scope="row">IoT sensors, clustered, 150,000 rows</th><td class="num">7.82 MB</td><td class="num">1.57 MB</td><td class="num">0.32 MB</td><td class="num win">24.4x smaller</td></tr>
+            <tr><th scope="row">JSON logs, 80,000 rows</th><td class="num">14.81 MB</td><td class="num">1.47 MB</td><td class="num">1.03 MB</td><td class="num win">14.4x smaller</td></tr>
+            <tr><th scope="row">E-commerce orders, 100,000 rows</th><td class="num">9.21 MB</td><td class="num">1.90 MB</td><td class="num">1.15 MB</td><td class="num win">8.0x smaller</td></tr>
             <tr><th scope="row">Article text, 15,000 rows</th><td class="num">13.31 MB</td><td class="num">2.46 MB</td><td class="num">2.46 MB</td><td class="num win">5.4x smaller</td></tr>
             <tr><th scope="row">UUIDs and floats, 40,000 rows</th><td class="num">2.93 MB</td><td class="num">1.99 MB</td><td class="num">1.50 MB</td><td class="num win">1.96x smaller</td></tr>
             <tr><th scope="row">Random 4 KB blobs, 2,000 rows</th><td class="num">8.80 MB</td><td class="num">7.85 MB</td><td class="num">7.81 MB</td><td class="num win">1.1x smaller</td></tr>
@@ -126,8 +126,8 @@
             <tr><th scope="col">Test</th><th scope="col" class="num">SQLite</th><th scope="col" class="num">SquishDB</th><th scope="col" class="num">Difference</th></tr>
           </thead>
           <tbody>
-            <tr><th scope="row">GROUP BY with COUNT, SUM and AVG, 100,000 rows</th><td class="num">24.57 ms</td><td class="num">2.39 ms</td><td class="num win">10.29x faster</td></tr>
-            <tr><th scope="row">200 indexed UUID lookups, 40,000 rows</th><td class="num">1.92 ms</td><td class="num">21.86 ms</td><td class="num">11.40x slower</td></tr>
+            <tr><th scope="row">GROUP BY with COUNT, SUM and AVG, 100,000 rows</th><td class="num">23.57 ms</td><td class="num">1.73 ms</td><td class="num win">13.59x faster</td></tr>
+            <tr><th scope="row">One indexed UUID lookup, 40,000 rows</th><td class="num">0.009 ms</td><td class="num">0.021 ms</td><td class="num">2.27x slower</td></tr>
             <tr><th scope="row">Disk space for the UUID index</th><td class="num">1,752 KB</td><td class="num">932 KB</td><td class="num win">1.88x smaller</td></tr>
           </tbody>
         </table>
@@ -140,14 +140,14 @@
             <tr><th scope="col">Write path</th><th scope="col" class="num">Rows per second</th></tr>
           </thead>
           <tbody>
-            <tr><th scope="row">One row per commit, fsync on every commit</th><td class="num">8,800</td></tr>
-            <tr><th scope="row">One row per commit, no fsync (the default)</th><td class="num">538,101</td></tr>
-            <tr><th scope="row">1,000 rows per commit, fsync on every commit</th><td class="num">792,500</td></tr>
-            <tr><th scope="row">Bulk load into PAX pages, then a checkpoint</th><td class="num">1,347,934</td></tr>
+            <tr><th scope="row">One row per commit, fsync on every commit</th><td class="num">7,003</td></tr>
+            <tr><th scope="row">One row per commit, no fsync (the default)</th><td class="num">555,786</td></tr>
+            <tr><th scope="row">1,000 rows per commit, fsync on every commit</th><td class="num">983,828</td></tr>
+            <tr><th scope="row">Bulk load into PAX pages, then a checkpoint</th><td class="num">1,435,932</td></tr>
           </tbody>
         </table>
       </div>
-      <p class="note">Each query timing is a single run on one machine. The throughput figures come from one run, and single-row fsync inserts ranged from 5,350 to 11,889 rows per second over seven runs. Python's <code>sqlite3</code> module timed SQLite, and the SquishDB binary timed itself. SQLite ran the GROUP BY on one thread, while SquishDB can use up to eight by default. Run <code>benchmarks/bench_v2.py</code> to get numbers for your hardware.</p>
+      <p class="note">Sizes and timings come from the <a href="https://github.com/F1nnD3v/squishdb/tree/80b19061bce169e2762ace85d7330126bfd65e43">benchmark run at 80b1906</a>. Each query time is a median on a warm connection, from 200 GROUP BY queries or 1,000 lookups on one machine. The throughput figures are medians of five runs. Single-row fsync inserts ranged from 4,604 to 8,924 rows per second, on a volume that skips disk cache flushes. Python timed both engines, through its <code>sqlite3</code> module and the SquishDB binding. SQLite ran the GROUP BY on one thread, while SquishDB can use up to eight by default. Run <code>benchmarks/bench_v2.py</code> to get numbers for your hardware.</p>
     </section>
 
     <section id="quick-start" aria-labelledby="quick-start-title">
@@ -281,7 +281,7 @@ squishdb stats migrated.sqdb</code></pre></div>
             <tr><th scope="col">Property</th><th scope="col">SQLite</th><th scope="col">DuckDB</th><th scope="col">SquishDB</th></tr>
           </thead>
           <tbody>
-            <tr><th scope="row">Storage</th><td>Row-oriented B-tree pages, 4 KB by default</td><td>Columnar row groups of 122,880 rows</td><td>Columnar pages of 4,096 rows</td></tr>
+            <tr><th scope="row">Storage</th><td>Row-oriented B-tree pages, 4 KB by default</td><td>Columnar row groups of 122,880 rows</td><td>Columnar pages of 16,384 rows</td></tr>
             <tr><th scope="row">Library or binary size</th><td>About 1 MB C library</td><td>About 40 to 60 MB C++ library</td><td>3.0 to 3.4 MB Rust binary</td></tr>
             <tr><th scope="row">Reads SQLite files</th><td>Native</td><td>Through an extension</td><td>One-time import with <code>squishdb migrate</code></td></tr>
             <tr><th scope="row">Concurrent writes</th><td>One writer at a time</td><td>Many threads in one process</td><td>Many threads and processes, where the first commit wins a conflict</td></tr>

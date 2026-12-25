@@ -28,11 +28,11 @@
   <rect class="bar-parquet-orig" x="184" y="48" width="10" height="10" rx="2" />
   <text class="legend" x="200" y="57">Parquet (Zstd L9), original order</text>
   <rect class="bar-squish-orig" x="424" y="48" width="10" height="10" rx="2" />
-  <text class="legend" x="440" y="57">SquishDB v0.5 (balanced), original order</text>
+  <text class="legend" x="440" y="57">SquishDB v0.6 (balanced), original order</text>
   <rect class="bar-parquet" x="184" y="66" width="10" height="10" rx="2" />
   <text class="legend" x="200" y="75">Parquet (Zstd L9), clustered</text>
   <rect class="bar-squish" x="424" y="66" width="10" height="10" rx="2" />
-  <text class="legend" x="440" y="75">SquishDB v0.5 (balanced), clustered</text>
+  <text class="legend" x="440" y="75">SquishDB v0.6 (balanced), clustered</text>
 
   <line class="grid" x1="195.0" y1="92" x2="195.0" y2="452" />
   <text class="axis" x="195.0" y="468" text-anchor="middle">0 MB</text>
@@ -49,20 +49,20 @@
   <text class="val" x="410.1" y="109">7.82 MB</text>
   <rect class="bar-parquet-orig" x="195" y="114" width="40.1" height="11" rx="2" />
   <text class="val" x="241.6" y="123">1.50 MB</text>
-  <rect class="bar-squish-orig" x="195" y="128" width="25.4" height="11" rx="2" />
-  <text class="val-sq" x="226.9" y="137">0.95 MB (1.58x smaller than Parquet)</text>
+  <rect class="bar-squish-orig" x="195" y="128" width="20.8" height="11" rx="2" />
+  <text class="val-sq" x="222.3" y="137">0.78 MB (1.93x smaller than Parquet)</text>
   <rect class="bar-parquet" x="195" y="142" width="41.8" height="11" rx="2" />
   <text class="val" x="243.3" y="151">1.57 MB</text>
-  <rect class="bar-squish" x="195" y="156" width="13.0" height="11" rx="2" />
-  <text class="val-sq" x="214.5" y="165">0.49 MB (3.21x smaller than Parquet)</text>
+  <rect class="bar-squish" x="195" y="156" width="8.5" height="11" rx="2" />
+  <text class="val-sq" x="210.0" y="165">0.32 MB (4.89x smaller than Parquet)</text>
   <text class="label" x="24" y="201">JSON Logs</text>
   <text class="sub" x="24" y="216">80k rows</text>
   <rect class="bar-sqlite" x="195" y="186" width="395.0" height="11" rx="2" />
   <text class="val" x="596.5" y="195">14.81 MB</text>
   <rect class="bar-parquet-orig" x="195" y="200" width="39.2" height="11" rx="2" />
   <text class="val" x="240.7" y="209">1.47 MB</text>
-  <rect class="bar-squish-orig" x="195" y="214" width="27.7" height="11" rx="2" />
-  <text class="val-sq" x="229.2" y="223">1.04 MB (1.42x smaller than Parquet)</text>
+  <rect class="bar-squish-orig" x="195" y="214" width="27.4" height="11" rx="2" />
+  <text class="val-sq" x="228.9" y="223">1.03 MB (1.43x smaller than Parquet)</text>
   <rect class="bar-parquet" x="195" y="228" width="38.5" height="11" rx="2" />
   <text class="val" x="240.0" y="237">1.45 MB</text>
   <rect class="bar-squish" x="195" y="242" width="28.6" height="11" rx="2" />
@@ -73,8 +73,8 @@
   <text class="val" x="447.1" y="281">9.21 MB</text>
   <rect class="bar-parquet-orig" x="195" y="286" width="50.6" height="11" rx="2" />
   <text class="val" x="252.1" y="295">1.90 MB</text>
-  <rect class="bar-squish-orig" x="195" y="300" width="30.8" height="11" rx="2" />
-  <text class="val-sq" x="232.3" y="309">1.16 MB (1.64x smaller than Parquet)</text>
+  <rect class="bar-squish-orig" x="195" y="300" width="30.6" height="11" rx="2" />
+  <text class="val-sq" x="232.1" y="309">1.15 MB (1.65x smaller than Parquet)</text>
   <rect class="bar-parquet" x="195" y="314" width="53.0" height="11" rx="2" />
   <text class="val" x="254.5" y="323">1.99 MB</text>
   <rect class="bar-squish" x="195" y="328" width="35.1" height="11" rx="2" />

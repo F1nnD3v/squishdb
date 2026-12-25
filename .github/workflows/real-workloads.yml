@@ -1,0 +1,49 @@
+name: Real workloads
+
+# Measures the presets of benchmarks/real_world.py and keeps each report as an artifact.
+# docs/BENCHMARKS.md describes how to publish them.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  measure:
+    name: Measure ${{ matrix.preset }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        preset: [flights, nyc-taxi, gharchive, clickbench, tpch]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install DuckDB and pyarrow
+        run: python3 -m pip install duckdb==2.0.1 pyarrow==27.0.0
+
+      - name: Build release CLI
+        run: cargo build --release --locked
+
+      - name: Measure
+        run: python3 benchmarks/real_world.py --preset ${{ matrix.preset }}
+
+      - name: Upload report
+        uses: actions/upload-artifact@v4
+        with:
+          name: real-${{ matrix.preset }}
+          path: benchmarks/real_*_results.json
+          if-no-files-found: error

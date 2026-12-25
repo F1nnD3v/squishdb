@@ -36,6 +36,7 @@ Rust code that builds `DbOptions` or `TableEntry` values, or matches every `Erro
 - `squishdb analyze --advise [--seed N] [--where EXPR]`, `Database::advise_cluster`, and `analyze_database_with_advice` estimate from a held-out sample which `CLUSTER BY` key makes a table smaller. They give no recommendation if the low end of the predicted saving is below 2%.
 - `squishdb optimize --target size|speed|balanced` plans a smaller or faster layout without changing the file. `--apply PLAN` rewrites the planned tables after it checks that the plan is current. In Rust, use `squishdb::optimize`.
 - `memory_limit` in `DbOptions` and `SET memory_limit` end a statement with `Error::MemoryLimit` instead of using more working memory. `Database::scan_batches` is public.
+- Published benchmark results for flights, NYC taxi, GitHub Archive, ClickBench, and TPC-H data in `docs/benchmarks/`, and a GitHub Actions workflow that measures them again.
 
 ### Changed
 

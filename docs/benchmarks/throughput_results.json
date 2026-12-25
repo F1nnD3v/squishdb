@@ -1,0 +1,78 @@
+{
+  "run": {
+    "mode": "full",
+    "started_utc": "2026-12-25T01:37:02+00:00",
+    "commit": "80b19061bce169e2762ace85d7330126bfd65e43",
+    "uncommitted_changes": false,
+    "hardware": {
+      "cpu": "Intel(R) Xeon(R) Processor @ 2.10GHz",
+      "logical_cores": 4,
+      "ram_bytes": 16868499456
+    },
+    "os": "Linux-6.18.44-fc-v5705-x86_64-with-glibc2.39",
+    "versions": {
+      "python": "3.13.18",
+      "rustc": "rustc 1.97.0 (2d8144b78 2026-07-07)"
+    },
+    "quantiles": {
+      "method": "linear interpolation between order statistics (Hyndman-Fan type 7)",
+      "min_samples_above_percentile": 10
+    },
+    "cache_conditions": {
+      "warm_connection": {
+        "measured": true,
+        "series": [
+          "warm_query_ms",
+          "warm_execute_ms"
+        ],
+        "meaning": "The connection has already run the warmup queries."
+      },
+      "fresh_process": {
+        "measured": true,
+        "series": [
+          "open_ms",
+          "open_and_first_query_ms"
+        ],
+        "meaning": "The first query of a new process. The run has just written the file and does not empty the OS file cache, so the file is probably still in memory."
+      },
+      "cold_os_cache": {
+        "measured": false,
+        "meaning": "Not measured. Emptying the OS file cache needs administrator rights."
+      }
+    }
+  },
+  "samples": {
+    "single_row_fsync_rps": [
+      8266,
+      7003,
+      4604,
+      8924,
+      6381
+    ],
+    "single_row_buffered_rps": [
+      549203,
+      773203,
+      555786,
+      477650,
+      563259
+    ],
+    "batched_1k_fsync_rps": [
+      1132938,
+      983828,
+      969369,
+      1166419,
+      895264
+    ],
+    "bulk_pax_checkpoint_rps": [
+      1729727,
+      1435932,
+      1425549,
+      1735104,
+      1022352
+    ]
+  },
+  "single_row_fsync_rps": 7003,
+  "single_row_buffered_rps": 555786,
+  "batched_1k_fsync_rps": 983828,
+  "bulk_pax_checkpoint_rps": 1435932
+}

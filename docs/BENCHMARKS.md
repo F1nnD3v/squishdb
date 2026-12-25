@@ -52,6 +52,8 @@ python3 benchmarks/real_world.py --preset tpch
 
 Commit your changes first, run on an idle machine, and then run `update_charts.py`. It copies each `benchmarks/real_<preset>_results.json` to `docs/benchmarks/` and writes the README table and `docs/benchmarks/REAL_WORKLOADS.md` with every query. It keeps the published report of a preset that you did not run, and rejects a run with uncommitted changes.
 
+The "Real workloads" workflow in GitHub Actions runs every preset on a separate Linux runner and keeps each report as an artifact for 90 days. To publish them, start it with `gh workflow run real-workloads.yml`, download the artifacts to `benchmarks/`, and run `update_charts.py`.
+
 | Preset | Data | Rows | Source and licence |
 |---|---|---:|---|
 | `flights` | Real, flights from New York City in 2013 | 336,776 | [nycflights13 0.0.3](https://pypi.org/project/nycflights13/), CC0 |

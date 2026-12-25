@@ -1,0 +1,79 @@
+{
+  "workloads": [
+    {
+      "label": "E-Commerce (100k)",
+      "rows": 100000,
+      "sqlite": 9658368,
+      "zipvfs_sim": 4330360,
+      "parquet_snappy": 3242904,
+      "parquet_zstd3": 2142896,
+      "parquet_zstd9": 1989778,
+      "squish_balanced": 1204094,
+      "squish_max": 1195520
+    },
+    {
+      "label": "JSON Logs (80k)",
+      "rows": 80000,
+      "sqlite": 15532032,
+      "zipvfs_sim": 4125751,
+      "parquet_snappy": 2875506,
+      "parquet_zstd3": 1795824,
+      "parquet_zstd9": 1541297,
+      "squish_balanced": 1077512,
+      "squish_max": 967308
+    },
+    {
+      "label": "IoT Sensors (150k)",
+      "rows": 150000,
+      "sqlite": 8200192,
+      "zipvfs_sim": 3440521,
+      "parquet_snappy": 2638218,
+      "parquet_zstd3": 1719014,
+      "parquet_zstd9": 1673966,
+      "squish_balanced": 439635,
+      "squish_max": 439634
+    },
+    {
+      "label": "Articles Text (15k)",
+      "rows": 15000,
+      "sqlite": 13959168,
+      "zipvfs_sim": 4229232,
+      "parquet_snappy": 3808217,
+      "parquet_zstd3": 2698779,
+      "parquet_zstd9": 2579029,
+      "squish_balanced": 2574315,
+      "squish_max": 2319110
+    },
+    {
+      "label": "UUIDs+Floats (40k)",
+      "rows": 40000,
+      "sqlite": 3076096,
+      "zipvfs_sim": 2277794,
+      "parquet_snappy": 2912988,
+      "parquet_zstd3": 2120552,
+      "parquet_zstd9": 2089667,
+      "squish_balanced": 1573112,
+      "squish_max": 1605364
+    },
+    {
+      "label": "Random Blobs (2k)",
+      "rows": 2000,
+      "sqlite": 9224192,
+      "zipvfs_sim": 8381283,
+      "parquet_snappy": 8237602,
+      "parquet_zstd3": 8232929,
+      "parquet_zstd9": 8231562,
+      "squish_balanced": 8193153,
+      "squish_max": 8193153
+    }
+  ],
+  "relational_totals": {
+    "sqlite": 50425856,
+    "zipvfs_sim": 18403658,
+    "parquet_snappy": 15477833,
+    "parquet_zstd3": 10477065,
+    "parquet_zstd9": 9873737,
+    "squish_balanced": 6868668,
+    "squish_max": 6526936
+  }
+}
