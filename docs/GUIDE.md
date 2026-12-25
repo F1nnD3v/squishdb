@@ -579,6 +579,16 @@ assert_eq!(report.outcome(), squishdb::CheckOutcome::Verified);
 | `TEXT`, `VARCHAR`, `CHAR`, `STRING`, `CLOB` | UTF-8 `String` | Escape single quotes as `''` |
 | `BLOB`, `BYTES`, `BINARY`, `VARBINARY` | `Vec<u8>` | Hex literals like `X'DEADBEEF'` |
 
+#### Integer overflow
+
+INTEGER arithmetic never wraps. `+`, `-`, `*`, `/` and unary minus fail with an `integer overflow` error if the result does not fit in 64 bits. SQLite returns a rounded REAL there. For a rounded result in SquishDB, make one side a REAL, as in `CAST(a AS REAL) * b`.
+
+- `SUM` over integers fails only if the exact total does not fit. Partial sums may leave the range and come back, so row order does not matter. A running `SUM(...) OVER (ORDER BY ...)` fails if one of its rows has a total that does not fit.
+- `AVG` adds REAL values, so it rounds and never overflows. An expression inside it can, as in `AVG(a + 1)`.
+- An expression in the `SELECT` list, `GROUP BY`, `ORDER BY` or an aggregate fails only for rows that `WHERE` keeps. NULL operands give NULL, and a `CASE` branch that is not taken is not computed.
+- In `WHERE`, a condition that fails does not matter for a row that another condition joined with `AND` removes, in either order. The same holds for `OR` if another condition is true.
+- An `UPDATE`, `INSERT` or `DELETE` that fails changes no rows. An open transaction stays open and keeps its earlier changes.
+
 ### DDL
 
 ```sql

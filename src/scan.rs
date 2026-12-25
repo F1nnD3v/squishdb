@@ -2,7 +2,7 @@
 
 use std::fs::File;
 
-use crate::sql::{collect_expr_columns, eval_bool_fast, EvalSchema, Expr};
+use crate::sql::{collect_expr_columns, keeps_row, EvalSchema, Expr};
 use crate::storage::{read_pax_page_from_file, PageMeta};
 use crate::types::{ColumnType, Error, Result, Row, TableSchema, Value};
 use crate::vector::{ColumnBatch, ColumnVector};
@@ -76,7 +76,7 @@ pub(crate) fn matching_rows(
                 for &col in &tested {
                     row.values[col] = value(&batch, col, slot);
                 }
-                let keep = eval_bool_fast(filter, names, &row)? == Some(true);
+                let keep = keeps_row(filter, names, &row.values, Some(row.rowid))?;
                 if let Some(answer) = answer {
                     *answer = Some(keep);
                 }
