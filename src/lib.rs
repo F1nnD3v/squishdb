@@ -91,6 +91,8 @@ pub struct DbOptions {
     /// Automatically checkpoint when total buffered hot rows across tables reaches this limit.
     pub auto_checkpoint_rows: usize,
     /// Number of decoded PAX pages kept in the in-memory LRU cache.
+    /// Point lookups cache decoded columns instead, up to 8 columns or 1 MiB per page of this number,
+    /// whichever is more.
     pub cache_pages: usize,
     /// Number of decoded on-disk index leaf blocks kept in the LRU index cache.
     pub index_cache_blocks: usize,

@@ -143,6 +143,10 @@ impl<K: Eq + Hash + Copy, V> LruMap<K, V> {
         !self.map.is_empty() && self.map.len() >= max_bytes / bytes.max(1)
     }
 
+    fn oldest(&self) -> Option<K> {
+        Some(self.nodes[self.head?].as_ref()?.key)
+    }
+
     pub(crate) fn pop_oldest(&mut self) -> Option<K> {
         let key = self.nodes[self.head?].as_ref()?.key;
         self.remove(&key);
@@ -171,6 +175,10 @@ impl<K: Eq + Hash + Copy, V> LruMap<K, V> {
 pub struct PageCache {
     pages: LruMap<u64, Vec<Row>>,
     cols: LruMap<(u64, u32), ColumnVector>,
+    /// Columns that always fit, whatever their size, and bytes up to which more of them fit.
+    min_cols: usize,
+    min_col_bytes: usize,
+    col_bytes: usize,
     page_col_keys: HashMap<u64, Vec<u32>>,
     max_bytes: Option<usize>,
     pub hits: u64,
@@ -180,10 +188,12 @@ pub struct PageCache {
 impl PageCache {
     pub fn new(max_pages: usize) -> Self {
         let max_pages = max_pages.max(1);
-        let max_cols = max_pages.saturating_mul(8).max(32);
         PageCache {
             pages: LruMap::new(max_pages),
-            cols: LruMap::new(max_cols),
+            cols: LruMap::new(usize::MAX),
+            min_cols: max_pages.saturating_mul(8).max(32),
+            min_col_bytes: max_pages.saturating_mul(1 << 20),
+            col_bytes: 0,
             page_col_keys: HashMap::new(),
             max_bytes: None,
             hits: 0,
@@ -256,24 +266,24 @@ impl PageCache {
     }
 
     pub fn insert_col(&mut self, page_id: u64, col_key: u32, vec: ColumnVector) {
-        let key = (page_id, col_key);
-        if let Some(max) = self.max_bytes {
-            let bytes = vec.mem_bytes();
-            while self.cols.is_full_for(bytes, max) {
-                let evicted = self.cols.pop_oldest();
-                self.forget_col(evicted);
-            }
+        let bytes = vec.mem_bytes();
+        self.remove_col(page_id, col_key);
+        let is_full = |cache: &Self| match cache.max_bytes {
+            Some(max) => cache.cols.is_full_for(bytes, max) || cache.cols.len() >= cache.min_cols,
+            None => cache.cols.len() >= cache.min_cols && cache.col_bytes + bytes > cache.min_col_bytes,
+        };
+        while is_full(self) {
+            let Some((page_id, col_key)) = self.cols.oldest() else { break };
+            self.remove_col(page_id, col_key);
         }
-        let existed = self.cols.contains_key(&key);
-        let evicted = self.cols.insert(key, vec);
-        self.forget_col(evicted);
-        if !existed {
-            self.page_col_keys.entry(page_id).or_default().push(col_key);
-        }
+        self.cols.insert((page_id, col_key), vec);
+        self.col_bytes += bytes;
+        self.page_col_keys.entry(page_id).or_default().push(col_key);
     }
 
-    fn forget_col(&mut self, evicted: Option<(u64, u32)>) {
-        let Some((page_id, col_key)) = evicted else { return };
+    fn remove_col(&mut self, page_id: u64, col_key: u32) {
+        let Some(old) = self.cols.remove(&(page_id, col_key)) else { return };
+        self.col_bytes -= old.mem_bytes();
         if let Some(keys) = self.page_col_keys.get_mut(&page_id) {
             keys.retain(|&c| c != col_key);
             if keys.is_empty() {
@@ -286,7 +296,9 @@ impl PageCache {
         self.pages.remove(&page_id);
         if let Some(keys) = self.page_col_keys.remove(&page_id) {
             for col_key in keys {
-                self.cols.remove(&(page_id, col_key));
+                if let Some(old) = self.cols.remove(&(page_id, col_key)) {
+                    self.col_bytes -= old.mem_bytes();
+                }
             }
         }
     }
@@ -295,6 +307,7 @@ impl PageCache {
         self.pages.clear();
         self.cols.clear();
         self.page_col_keys.clear();
+        self.col_bytes = 0;
     }
 
     pub fn len(&self) -> usize {
@@ -303,5 +316,73 @@ impl PageCache {
 
     pub fn is_empty(&self) -> bool {
         self.pages.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn column(rows: usize) -> ColumnVector {
+        ColumnVector::Int64 { data: vec![7; rows], valid: None }
+    }
+
+    /// Compares the byte count and `page_col_keys` with the cached columns, without touching them.
+    fn check(cache: &PageCache, columns: usize) {
+        let mut keys: Vec<(u64, u32)> =
+            cache.page_col_keys.iter().flat_map(|(&p, cols)| cols.iter().map(move |&c| (p, c))).collect();
+        let mut cached: Vec<(u64, u32)> = cache.cols.nodes.iter().flatten().map(|n| n.key).collect();
+        keys.sort_unstable();
+        cached.sort_unstable();
+        assert_eq!((keys, cached.len()), (cached.clone(), columns));
+        let bytes: usize = cache.cols.nodes.iter().flatten().map(|n| n.value.mem_bytes()).sum();
+        assert_eq!(cache.col_bytes, bytes);
+    }
+
+    #[test]
+    fn small_columns_may_pass_the_column_count() {
+        // One page gives 32 columns or 1 MiB, whichever is more.
+        let mut cache = PageCache::new(1);
+        for c in 0..256 {
+            cache.insert_col(c as u64 / 100, c, column(512));
+        }
+        check(&cache, 256);
+        assert!(cache.get_col(0, 0).is_some());
+        // The cache is full. The least recently used column goes, and column 0 was just read.
+        cache.insert_col(9, 0, column(512));
+        check(&cache, 256);
+        assert!(cache.get_col(0, 0).is_some() && cache.get_col(0, 1).is_none());
+
+        cache.insert_col(9, 0, column(100));
+        check(&cache, 256);
+        cache.invalidate(1);
+        check(&cache, 156);
+        cache.clear();
+        check(&cache, 0);
+    }
+
+    #[test]
+    fn large_columns_keep_the_column_count() {
+        let mut cache = PageCache::new(1);
+        for c in 0..100 {
+            cache.insert_col(0, c, column(16_384));
+        }
+        check(&cache, 32);
+        assert!(cache.get_col(0, 68).is_some() && cache.get_col(0, 67).is_none());
+    }
+
+    #[test]
+    fn a_memory_limit_keeps_both_bounds() {
+        let mut cache = PageCache::new(1);
+        cache.set_max_bytes(Some(10 * 8 * 512));
+        for c in 0..100 {
+            cache.insert_col(0, c, column(512));
+        }
+        check(&cache, 10);
+        cache.set_max_bytes(Some(1 << 20));
+        for c in 0..100 {
+            cache.insert_col(0, c, column(1));
+        }
+        check(&cache, 32);
     }
 }
