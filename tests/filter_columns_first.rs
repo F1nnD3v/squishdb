@@ -137,6 +137,16 @@ const FILTERS: &[&str] = &[
     "NULL",
     "CASE WHEN i > 0 THEN d = 'a' ELSE big END",
     "big / 2 > 0",
+    "i BETWEEN -1 AND 2 AND later = 7",
+    "i NOT BETWEEN -1 AND 2",
+    "d IN ('a', 'A') OR r > 0",
+    "NOT (i > 0 OR d = 'a')",
+    "t.i > 0 AND T.D <> 'a'",
+    "r BETWEEN 0 AND 1 AND 1",
+    "big + 1 > 0 AND big < 5",
+    "big < 5 OR big + 1 > 0",
+    "id < 9500 OR big + 1 > 0",
+    "other.i = 1",
     "missing = 1",
     "-d = 1",
 ];
@@ -174,11 +184,30 @@ fn filters_match_a_scan_of_whole_rows() {
             }
         }
         assert!(
-            filled > 400 && failed == 36,
+            filled > 400 && failed == 72,
             "{filled} queries with rows, {failed} errors"
         );
         db.execute("ROLLBACK; DELETE FROM t").unwrap();
         assert_eq!(check(&mut db, "SELECT * FROM t WHERE i <> 0"), Some(0));
+    }
+}
+
+#[test]
+fn filters_of_joined_tables_match_whole_rows() {
+    for workers in [1, 3] {
+        let (mut db, _file) = open("joined", workers, None);
+        fill(&mut db);
+        for filter in FILTERS.iter().filter(|f| !f.contains("t.")) {
+            let on = filter.replace("i ", "a.i ").replace("big", "a.big").replace("r ", "a.r ");
+            for query in [
+                format!("SELECT a.id, b.u FROM t AS a JOIN t AS b ON a.id = b.id AND b.d <> 'a' WHERE {on} ORDER BY a.id"),
+                format!("SELECT a.id, b.u FROM t AS b LEFT JOIN t AS a ON a.id = b.id AND {on} ORDER BY b.id"),
+            ] {
+                let reference = query.replace("t AS a", "(SELECT * FROM t) AS a").replace("t AS b", "(SELECT * FROM t) AS b");
+                let (got, want) = (run(&mut db, &query), run(&mut db, &reference));
+                assert_eq!(format!("{got:?}"), format!("{want:?}"), "{query}");
+            }
+        }
     }
 }
 

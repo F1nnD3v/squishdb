@@ -197,6 +197,12 @@ impl<'a> Plan<'a> {
         }
     }
 
+    /// Only a filter over the columns of one table. `None` if the row path has to test it.
+    pub(crate) fn for_filter(db: &Database, schema: &'a TableSchema, alias: &str, expr: &Expr) -> Option<Self> {
+        let filter = Some(canonical(expr, schema, alias)?);
+        Some(Plan { filter, ..Plan::new(db, schema) })
+    }
+
     /// Takes the WHERE clause. False if the row path has to run it.
     pub(crate) fn set_filter(&mut self, db: &Database, sel: &SelectStmt, alias: &str) -> Result<bool> {
         let Some(expr) = &sel.where_clause else {
