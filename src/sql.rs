@@ -2,7 +2,7 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
 use crate::index::{hash_value, BloomFilter, IndexKind, RangeBound};
-use crate::aggregate::{may_fail, try_aggregate};
+use crate::aggregate::{canonical, may_fail, try_aggregate};
 use crate::join_scan::{JoinScan, Partners};
 use crate::join_stats::distinct_keys;
 use crate::pax::ColumnZoneMap;
@@ -5591,7 +5591,7 @@ fn keeps_or_fails(conditions: &[Expr], failed: &mut [bool], es: &EvalSchema, val
 
 /// Reads the rows of a joined table that `conditions` keep, with only the columns of `keep`, in
 /// that order. Conditions that fail for some row go to `later`, because the join or another
-/// condition may remove that row.
+/// condition may remove that row. The columns that are not in `read` may be NULL.
 fn scan_join_input(
     db: &mut Database,
     schema: &TableSchema,
@@ -5599,8 +5599,9 @@ fn scan_join_input(
     conditions: Vec<Expr>,
     later: &mut Vec<Expr>,
     keep: &[usize],
+    read: &[usize],
 ) -> Result<(Vec<Row>, ScanMetrics)> {
-    let needed: Vec<bool> = (0..schema.columns.len()).map(|c| keep.contains(&c)).collect();
+    let needed: Vec<bool> = (0..schema.columns.len()).map(|c| read.contains(&c)).collect();
     let mut scan = |conditions: &[Expr]| {
         let filter = combine_and_exprs(conditions.to_vec());
         db.scan_filtered_with_alias(&schema.name, Some(alias), filter.as_ref(), Some(&needed))
@@ -6341,7 +6342,7 @@ fn execute_select_with_ctes(
                 };
                 let (sc, m) = match &scan {
                     Some(scan) => (Vec::new(), scan.metrics.clone()),
-                    None => scan_join_input(db, &schema, alias, pushed, &mut post_where, kept)?,
+                    None => scan_join_input(db, &schema, alias, pushed, &mut post_where, kept, kept)?,
                 };
                 plan_notes.push(format!(
                     "SCAN '{}' (as '{}') | total_pages={} | pruned: index={} zonemap={} bloom={} | scanned={} -> {} rows",
@@ -6760,7 +6761,7 @@ fn execute_select_with_ctes(
                         }
                         let keep = join_columns(&sel_eff, alias, base_schema)?;
                         let (sc, m) =
-                            scan_join_input(db, base_schema, alias, push_parts, &mut rem_parts, &keep)?;
+                            scan_join_input(db, base_schema, alias, push_parts, &mut rem_parts, &keep, &keep)?;
                         remaining_where_override = Some(combine_and_exprs(rem_parts));
                         es.cols = keep.iter().map(|&c| std::mem::take(&mut es.cols[c])).collect();
                         plan_notes.push(format!(
@@ -6787,6 +6788,9 @@ fn execute_select_with_ctes(
     // 4. Execute any remaining JOINs starting at the first LEFT JOIN (preserves LEFT JOIN semantics)
     for (j_off, join) in sel_eff.joins[inner_prefix_len..].iter().enumerate() {
         let j_idx = inner_prefix_len + j_off;
+        let mut on_parts: Vec<Expr> = Vec::new();
+        let mut parts = Vec::new();
+        split_and_conjuncts(&join.on, &mut parts);
         let (right_alias, right_col_names, right_rows): (String, Vec<String>, Vec<Vec<Value>>) =
             match &join.table.factor {
                 TableFactor::Subquery(sub) => {
@@ -6811,7 +6815,22 @@ fn execute_select_with_ctes(
                         let a = join.table.alias.clone().unwrap_or_else(|| rs.name.clone());
                         let keep = join_columns(&sel_eff, &a, &rs)?;
                         let cnames = keep.iter().map(|&c| rs.columns[c].name.clone()).collect();
-                        let (rrows, _) = scan_join_input(db, &rs, &a, Vec::new(), &mut Vec::new(), &keep)?;
+                        // Conditions that only read this table remove its rows before the join.
+                        // An ambiguous name ends in an error below.
+                        let pushed;
+                        (pushed, on_parts) =
+                            parts.drain(..).cloned().partition(|p| canonical(p, &rs, &a).is_some());
+                        // A column that only those conditions name stays unread.
+                        let read = if pushed.is_empty() || pushed.iter().any(|p| may_fail(p, &rs)) {
+                            keep.clone()
+                        } else {
+                            let mut rest = sel_eff.clone();
+                            rest.joins[j_idx].on = combine_and_exprs(on_parts.clone())
+                                .unwrap_or(Expr::Literal(Value::Integer(1)));
+                            join_columns(&rest, &a, &rs)?
+                        };
+                        let (rrows, _) =
+                            scan_join_input(db, &rs, &a, pushed, &mut on_parts, &keep, &read)?;
                         let rrows = rrows.into_iter().map(|r| r.values).collect();
                         (a, cnames, rrows)
                     }
@@ -6836,8 +6855,7 @@ fn execute_select_with_ctes(
 
         // Extract all AND-connected equi-join key pairs + residual ON predicates so multi-column
         // LEFT/INNER joins and `ON a.id = b.id AND b.flag = 1` still use Hash Join!
-        let mut on_parts = Vec::new();
-        split_and_conjuncts(&join.on, &mut on_parts);
+        on_parts.extend(parts.into_iter().cloned());
         let mut equi_pairs: Vec<(usize, usize)> = Vec::new();
         let mut residual_on: Vec<Expr> = Vec::new();
         for part in on_parts {
@@ -6846,7 +6864,7 @@ fn execute_select_with_ctes(
                 left,
                 op: BinOp::Eq,
                 right,
-            } = part
+            } = &part
             {
                 if let (
                     Expr::Column {
@@ -6875,7 +6893,7 @@ fn execute_select_with_ctes(
             if let Some(pair) = matched_eq {
                 equi_pairs.push(pair);
             } else {
-                residual_on.push(part.clone());
+                residual_on.push(part);
             }
         }
 
@@ -6953,7 +6971,7 @@ fn execute_select_with_ctes(
                     let mut combined = Vec::with_capacity(left_width + right_width);
                     combined.extend_from_slice(&lvals);
                     combined.extend_from_slice(rrow);
-                    if keeps_row(&join.on, &eval_schema, &combined, None)? {
+                    if residual_on.as_ref().map_or(Ok(true), |on| keeps_row(on, &eval_schema, &combined, None))? {
                         joined.push(combined)?;
                         matched_any = true;
                     }
