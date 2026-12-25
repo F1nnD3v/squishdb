@@ -49,6 +49,7 @@ All notable changes to SquishDB are listed here. The format follows Keep a Chang
 - Imports and `export-bin` no longer hold whole tables of wide rows in memory.
 - INTEGER and REAL columns choose their codec by size after Brotli or Deflate. In the measured datasets, files with the Balanced profile are up to 18% smaller in original row order. Released v0.5 builds can read them. Loads can use more CPU time.
 - INTEGER, TIMESTAMP, DECIMAL, and dictionary columns unpack faster. Eight uncached telemetry queries used 6% to 72% fewer CPU cycles at the default compression, depending on the query and the CPU core. The file format is unchanged.
+- Lookups by `INTEGER PRIMARY KEY` decode only the selected columns. They used to decode every column of the page.
 - `import-bin` with cluster keys encodes buffered rows once instead of twice. Median load times drop by 22% to 25% on the three benchmark datasets.
 - The guide explains when to set `DbOptions.page_rows`. Measurements on five tables keep the default of 16,384 rows.
 - `benchmarks/bench_v2.py` runs each engine in its own process and records raw latency samples, percentiles, peak memory, durable insert and checkpoint times, and the run settings. `benchmarks/update_charts.py` publishes the raw reports in `docs/benchmarks/`.
