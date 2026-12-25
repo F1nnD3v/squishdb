@@ -6832,6 +6832,16 @@ fn execute_select_with_ctes(
         rows_held.add("The input rows", || rows.iter().map(|(_, v)| 40 + values_bytes(v)).sum())?;
     }
 
+    // The WHERE conditions, and whether they still wait for a join that has all their columns.
+    let where_clause = remaining_where_override.as_ref().unwrap_or(&sel_eff.where_clause).clone();
+    let mut where_parts = Vec::new();
+    if let Some(w) = &where_clause {
+        split_and_conjuncts(w, &mut where_parts);
+    }
+    let mut waiting = vec![true; where_parts.len()];
+    let mut passed = vec![false; where_parts.len()];
+    let mut to_validate = 0;
+
     // 4. Execute any remaining JOINs starting at the first LEFT JOIN (preserves LEFT JOIN semantics)
     for (j_off, join) in sel_eff.joins[inner_prefix_len..].iter().enumerate() {
         let j_idx = inner_prefix_len + j_off;
@@ -6899,6 +6909,28 @@ fn execute_select_with_ctes(
         eval_schema.extend(&right_alias, &right_col_names);
         // Validate JOIN ON columns upfront even if left or right side has 0 rows!
         validate_where_columns(&join.on, &eval_schema)?;
+
+        // ON must not fail for a row that WHERE removes. A condition that fails here runs again
+        // after the joins.
+        for (i, part) in where_parts.iter().enumerate() {
+            let mut names = Vec::new();
+            collect_col_refs(part, &mut names);
+            let on_left = !names.is_empty()
+                && names.iter().all(|(table, name)| {
+                    eval_schema.resolve(*table, name).is_ok_and(|c| c < left_width)
+                });
+            if on_left && std::mem::take(&mut waiting[i]) {
+                let before = rows.len();
+                let mut failed = [false];
+                rows.retain(|(_, row)| {
+                    keeps_or_fails(std::slice::from_ref(*part), &mut failed, &eval_schema, row)
+                });
+                passed[i] = !failed[0];
+                if rows.len() < before {
+                    to_validate = to_validate.max(i + 1);
+                }
+            }
+        }
 
         // Extract all AND-connected equi-join key pairs + residual ON predicates so multi-column
         // LEFT/INNER joins and `ON a.id = b.id AND b.flag = 1` still use Hash Join!
@@ -7033,6 +7065,17 @@ fn execute_select_with_ctes(
         }
         rows = joined.rows;
         rows_held = joined.held;
+    }
+
+    // The removed rows do not hide a name that a later table makes ambiguous.
+    for part in &where_parts[..to_validate] {
+        validate_where_columns(part, &eval_schema)?;
+    }
+    if passed.contains(&true) {
+        let again = where_parts.iter().zip(passed).filter(|(part, passed)| {
+            !passed || validate_where_columns(part, &eval_schema).is_err()
+        });
+        remaining_where_override = Some(combine_and_exprs(again.map(|(part, _)| (*part).clone()).collect()));
     }
 
     // 5. Apply any remaining WHERE conjuncts not already pushed into single-table/join scans
