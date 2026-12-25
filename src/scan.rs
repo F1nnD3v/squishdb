@@ -2,8 +2,10 @@
 
 use std::fs::File;
 
+use crate::sql::{collect_expr_columns, eval_bool_fast, EvalSchema, Expr};
 use crate::storage::{read_pax_page_from_file, PageMeta};
 use crate::types::{ColumnType, Error, Result, Row, TableSchema, Value};
+use crate::vector::{ColumnBatch, ColumnVector};
 use crate::Database;
 
 /// Limit on the estimated decoded size of the pages read ahead by one scan.
@@ -25,6 +27,89 @@ pub(crate) fn decoded_bytes(
         schema.columns.iter().zip(needed).any(|(c, &n)| n && wide(c.col_type))
     });
     meta.row_count as usize * row + if raw { meta.raw_pax_len as usize } else { 0 }
+}
+
+/// The live rows of a page for which `filter` is true, with the columns in `needed`.
+///
+/// Reads the columns of the filter first, and the others only if some row matches. `read` returns
+/// the given columns, with rowids if the second argument is true.
+pub(crate) fn matching_rows(
+    filter: &Expr,
+    names: &EvalSchema,
+    schema: &TableSchema,
+    meta: &PageMeta,
+    needed: Option<&[bool]>,
+    mut read: impl FnMut(&[bool], bool) -> Result<ColumnBatch>,
+) -> Result<Vec<Row>> {
+    let count = schema.columns.len();
+    let mut tested = vec![false; count];
+    collect_expr_columns(filter, schema, &mut tested)?;
+    let mut batch = read(&tested, true)?;
+    let tested: Vec<usize> = (0..count).filter(|&c| tested[c]).collect();
+    let value = |batch: &ColumnBatch, col: usize, slot: usize| {
+        batch.columns[col].as_ref().map_or(Value::Null, |v| v.get_value(slot))
+    };
+
+    // A filter on one dictionary column gives the same answer for rows with the same code, unless
+    // it also reads the rowid.
+    let mut answers: Vec<Option<bool>> = Vec::new();
+    let mut codes: Option<&[u32]> = None;
+    if let [col] = tested[..] {
+        if let Some(ColumnVector::DictText { dict, codes: c, valid: None }) = &batch.columns[col] {
+            if !format!("{:?}", filter).to_ascii_lowercase().contains("rowid") {
+                answers = vec![None; dict.len()];
+                codes = Some(c);
+            }
+        }
+    }
+    let mut row = Row { rowid: 0, values: vec![Value::Null; count] };
+    let mut slots: Vec<usize> = Vec::new();
+    for slot in 0..batch.row_count {
+        if meta.is_deleted(slot as u32) {
+            continue;
+        }
+        let answer = codes.and_then(|codes| answers.get_mut(codes[slot] as usize));
+        let keep = match answer {
+            Some(Some(known)) => *known,
+            answer => {
+                row.rowid = batch.rowids[slot];
+                for &col in &tested {
+                    row.values[col] = value(&batch, col, slot);
+                }
+                let keep = eval_bool_fast(filter, names, &row)? == Some(true);
+                if let Some(answer) = answer {
+                    *answer = Some(keep);
+                }
+                keep
+            }
+        };
+        if keep {
+            slots.push(slot);
+        }
+    }
+    if slots.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let wanted = |c: usize| needed.map_or(true, |n| n.get(c).copied().unwrap_or(true));
+    let rest: Vec<bool> = (0..count).map(|c| wanted(c) && batch.columns[c].is_none()).collect();
+    if rest.contains(&true) {
+        let mut others = read(&rest, false)?;
+        for c in (0..count).filter(|&c| rest[c]) {
+            batch.columns[c] = others.columns[c].take();
+        }
+    }
+    let columns: Vec<usize> = (0..count).filter(|&c| wanted(c)).collect();
+    let mut rows: Vec<Row> = slots
+        .iter()
+        .map(|&slot| Row { rowid: batch.rowids[slot], values: vec![Value::Null; count] })
+        .collect();
+    for c in columns {
+        for (row, &slot) in rows.iter_mut().zip(&slots) {
+            row.values[c] = value(&batch, c, slot);
+        }
+    }
+    Ok(rows)
 }
 
 impl Database {
