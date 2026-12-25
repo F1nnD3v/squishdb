@@ -196,7 +196,7 @@ fn a_wide_table_beyond_512_cached_columns_matches_a_scan() {
         assert_same(|q| db.execute(q).unwrap(), ids().chain(ids()));
     };
     check("");
-    check("UPDATE t SET c2 = 'new', c3 = -1 WHERE id % 14 = 0; DELETE FROM t WHERE id BETWEEN 100 AND 200;");
+    check("UPDATE t SET c2 = 'new', c3 = -1 WHERE id IN (0, 14, 28, 700); DELETE FROM t WHERE id BETWEEN 100 AND 200;");
     check("ALTER TABLE t DROP COLUMN c5;");
     check("VACUUM;");
 }
