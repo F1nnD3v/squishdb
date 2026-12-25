@@ -21,6 +21,7 @@ JOINS = [
     "a JOIN b ON a.v = b.only_b",
     "a JOIN b ON a.id = b.only_b",
     "b JOIN a ON a.id = b.id AND a.id < 9 JOIN c ON c.k = a.k",
+    "a JOIN b ON a.k = b.k AND ((a.name = 'n1' AND b.v = '1') OR (b.v = '2' AND a.id > 20) OR a.id < 9)",
 ]
 ITEMS = [
     "COUNT(*)", "*", "b.*", "a.id, b.v", "b.only_b, b.k", "a.name, wide", "SUM(b.id), MAX(b.v), MIN(a.pad)",
