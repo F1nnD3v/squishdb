@@ -22,6 +22,7 @@ One file format can span many crate versions. Every published release so far (`v
 |---|---|---|---|
 | `v0.4.0-alpha.1` (no published binary) | Read, write | Refuses | Refuses |
 | `v0.5.0-alpha.1` to `alpha.3` | Do not use, see below | Read, write | Refuses |
+| `v0.6.0-alpha.1` | Read, upgrade | Read, write | Refuses |
 | Current source | Read, upgrade | Read, write | Refuses |
 
 "Refuses" means that the open returns an error and leaves the main file and the WAL unchanged. The only write is the empty lock sidecar.
