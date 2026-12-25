@@ -4202,6 +4202,24 @@ impl Database {
         where_expr: Option<&Expr>,
         needed_cols: &[bool],
     ) -> Result<(Vec<(Vec<Value>, Vec<Value>)>, ScanMetrics)> {
+        let limit = usize::MAX;
+        self.group_by_up_to(limit, table, group_keys, agg_kinds, vec_filter, where_expr, needed_cols)
+            .map(|found| found.expect("no limit on the groups"))
+    }
+
+    /// `vectorized_group_by` that stops with `None` after a page if a worker holds more than
+    /// `limit` groups with several keys.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn group_by_up_to(
+        &mut self,
+        limit: usize,
+        table: &str,
+        group_keys: &[VecGroupKey],
+        agg_kinds: &[VecAggKind],
+        vec_filter: Option<&VecFilter>,
+        where_expr: Option<&Expr>,
+        needed_cols: &[bool],
+    ) -> Result<Option<(Vec<(Vec<Value>, Vec<Value>)>, ScanMetrics)>> {
         let idx = self
             .find_table_idx(table)
             .ok_or_else(|| Error::Schema(format!("No such table: '{}'", table)))?;
@@ -4265,6 +4283,7 @@ impl Database {
             let cand_ref = &candidate_indices;
             let schema_ref = &schema;
             let memory = &self.memory;
+            let stop = std::sync::atomic::AtomicBool::new(false);
 
             let partials: Vec<Result<(VectorGroupTable, Held)>> =
                 self.pool.execute_shards(eff_workers, |shard_id, total_shards| {
@@ -4278,6 +4297,9 @@ impl Database {
                     let end = (start + chunk).min(cand_ref.len());
                     let mut f = File::open(&path)?;
                     for &p_i in &cand_ref[start..end] {
+                        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                            break;
+                        }
                         let page_meta = &pages_ref[p_i];
                         page_held.set(&what, || batch_bytes(p_i))?;
                         let batch = read_pax_batch_from_file(
@@ -4288,10 +4310,17 @@ impl Database {
                             false,
                         )?;
                         local.ingest_batch(&batch, &page_meta.deleted_slots, vec_filter)?;
+                        if local.multi_len() > limit {
+                            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                            break;
+                        }
                         held.set(&what, || local.mem_bytes())?;
                     }
                     Ok((local, held))
                 });
+            if stop.into_inner() {
+                return Ok(None);
+            }
             let mut partials_iter = partials.into_iter();
             if let Some(first_res) = partials_iter.next() {
                 (group_table, groups_held) = first_res?;
@@ -4310,6 +4339,9 @@ impl Database {
                     .storage
                     .read_pax_batch(&schema, page_meta, needed_cols, false)?;
                 group_table.ingest_batch(&batch, &page_meta.deleted_slots, vec_filter)?;
+                if group_table.multi_len() > limit {
+                    return Ok(None);
+                }
                 groups_held.set(&what, || group_table.mem_bytes())?;
             }
         }
@@ -4335,7 +4367,7 @@ impl Database {
             }
         }
 
-        Ok((group_table.into_groups(), metrics))
+        Ok(Some((group_table.into_groups(), metrics)))
     }
 
     /// Ultra-fast zero-clone indexed point lookup (supports both Hash and B-Tree indexes!).
