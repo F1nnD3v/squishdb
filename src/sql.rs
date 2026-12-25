@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::index::{hash_value, BloomFilter, IndexKind, RangeBound};
 use crate::aggregate::{may_fail, try_aggregate};
+use crate::join_scan::{JoinScan, Partners};
 use crate::join_stats::distinct_keys;
 use crate::pax::ColumnZoneMap;
 use crate::memory::{parse_limit, value_rows_bytes, values_bytes, HeldRows, HASH_ENTRY_BYTES};
@@ -5899,7 +5900,7 @@ fn plan_inner_join_order(
     }
 }
 
-fn hash_row_keys(vals: &[Value], idxs: &[usize]) -> Option<u64> {
+pub(crate) fn hash_row_keys(vals: &[Value], idxs: &[usize]) -> Option<u64> {
     if idxs.len() == 1 {
         return hash_value(&vals[idxs[0]]);
     }
@@ -6282,63 +6283,6 @@ fn execute_select_with_ctes(
             }
         }
 
-        // Load each relation in 0..inner_count with its pushed single-table filters!
-        let mut rel_rows: Vec<Vec<Vec<Value>>> = Vec::with_capacity(inner_count);
-        let mut rel_held = db.memory().hold();
-        for ri in 0..inner_count {
-            let pushed = std::mem::take(&mut single_filters[ri]);
-            let loaded: Vec<Vec<Value>> = if let Some(ref tbl_name) = all_metas[ri].physical_table {
-                let schema = db
-                    .table_schema(tbl_name)
-                    .ok_or_else(|| Error::Schema(format!("No such table: '{}'", tbl_name)))?
-                    .clone();
-                let (sc, m) = scan_join_input(
-                    db,
-                    &schema,
-                    &all_metas[ri].alias,
-                    pushed,
-                    &mut post_where,
-                    &all_metas[ri].kept_cols,
-                )?;
-                plan_notes.push(format!(
-                    "SCAN '{}' (as '{}') | total_pages={} | pruned: index={} zonemap={} bloom={} | scanned={} -> {} rows",
-                    tbl_name,
-                    all_metas[ri].alias,
-                    m.total_pages,
-                    m.pruned_by_index,
-                    m.pruned_by_zonemap,
-                    m.pruned_by_bloom,
-                    m.pages_scanned,
-                    sc.len()
-                ));
-                let loaded: Vec<Vec<Value>> = sc.into_iter().map(|r| r.values).collect();
-                rel_held.add(&format!("JOIN input '{}'", all_metas[ri].alias), || {
-                    value_rows_bytes(&loaded)
-                })?;
-                loaded
-            } else {
-                let mut vrows = cached_virtual[ri].take().unwrap_or_default();
-                if !pushed.is_empty() {
-                    let es = EvalSchema::from_names(&all_metas[ri].alias, &all_metas[ri].col_names)
-                        .with_now(db.stmt_now());
-                    let mut failed = vec![false; pushed.len()];
-                    vrows.retain(|r| keeps_or_fails(&pushed, &mut failed, &es, r));
-                    post_where.extend(
-                        pushed.into_iter().zip(failed).filter_map(|(c, failed)| failed.then_some(c)),
-                    );
-                }
-                plan_notes.push(format!(
-                    "SCAN VIRTUAL '{}' -> {} rows",
-                    all_metas[ri].alias,
-                    vrows.len()
-                ));
-                vrows
-            };
-            rel_rows.push(loaded);
-        }
-
-        let filtered_cards: Vec<usize> = rel_rows.iter().map(|r| r.len()).collect();
-
         // Extract equi-join edges for Selinger DP cost estimation
         let mut equi_edges: Vec<(usize, usize, usize, usize)> = Vec::new();
         for (_, expr) in &join_conjuncts {
@@ -6371,10 +6315,88 @@ fn execute_select_with_ctes(
             }
         }
 
+        // Load each relation in 0..inner_count with its pushed single-table filters!
+        let mut rel_rows: Vec<Vec<Vec<Value>>> = Vec::with_capacity(inner_count);
+        // Tables whose rows are read when the join gets to them.
+        let mut rel_scans: Vec<Option<JoinScan>> = Vec::with_capacity(inner_count);
+        let mut rel_held = db.memory().hold();
+        for ri in 0..inner_count {
+            let pushed = std::mem::take(&mut single_filters[ri]);
+            let mut scan = None;
+            let loaded: Vec<Vec<Value>> = if let Some(ref tbl_name) = all_metas[ri].physical_table {
+                let schema = db
+                    .table_schema(tbl_name)
+                    .ok_or_else(|| Error::Schema(format!("No such table: '{}'", tbl_name)))?
+                    .clone();
+                let (alias, kept) = (&all_metas[ri].alias, &all_metas[ri].kept_cols);
+                let sides = equi_edges.iter().flat_map(|&(ra, ca, rb, cb)| [(ra, ca), (rb, cb)]);
+                let mut keys: Vec<usize> = sides.filter(|&(r, _)| r == ri).map(|(_, c)| c).collect();
+                keys.sort_unstable();
+                keys.dedup();
+                let filter = combine_and_exprs(pushed.clone());
+                scan = match JoinScan::new(db, &schema, alias, filter.as_ref(), kept, keys) {
+                    // `scan_join_input` finds the condition that fails.
+                    Err(Error::Sql(_)) => None,
+                    found => found?,
+                };
+                let (sc, m) = match &scan {
+                    Some(scan) => (Vec::new(), scan.metrics.clone()),
+                    None => scan_join_input(db, &schema, alias, pushed, &mut post_where, kept)?,
+                };
+                plan_notes.push(format!(
+                    "SCAN '{}' (as '{}') | total_pages={} | pruned: index={} zonemap={} bloom={} | scanned={} -> {} rows",
+                    tbl_name,
+                    all_metas[ri].alias,
+                    m.total_pages,
+                    m.pruned_by_index,
+                    m.pruned_by_zonemap,
+                    m.pruned_by_bloom,
+                    m.pages_scanned,
+                    scan.as_ref().map_or(sc.len(), |scan| scan.len)
+                ));
+                let loaded: Vec<Vec<Value>> = sc.into_iter().map(|r| r.values).collect();
+                rel_held.add(&format!("JOIN input '{}'", all_metas[ri].alias), || {
+                    value_rows_bytes(&loaded)
+                })?;
+                loaded
+            } else {
+                let mut vrows = cached_virtual[ri].take().unwrap_or_default();
+                if !pushed.is_empty() {
+                    let es = EvalSchema::from_names(&all_metas[ri].alias, &all_metas[ri].col_names)
+                        .with_now(db.stmt_now());
+                    let mut failed = vec![false; pushed.len()];
+                    vrows.retain(|r| keeps_or_fails(&pushed, &mut failed, &es, r));
+                    post_where.extend(
+                        pushed.into_iter().zip(failed).filter_map(|(c, failed)| failed.then_some(c)),
+                    );
+                }
+                plan_notes.push(format!(
+                    "SCAN VIRTUAL '{}' -> {} rows",
+                    all_metas[ri].alias,
+                    vrows.len()
+                ));
+                vrows
+            };
+            rel_rows.push(loaded);
+            rel_scans.push(scan);
+        }
+
+        let filtered_cards: Vec<usize> = rel_rows
+            .iter()
+            .zip(&rel_scans)
+            .map(|(rows, scan)| scan.as_ref().map_or(rows.len(), |scan| scan.len))
+            .collect();
+        let distinct = |ri: usize, col: usize| {
+            distinct_keys(filtered_cards[ri], |row| match &rel_scans[ri] {
+                Some(scan) => scan.key_hash(row, col),
+                None => hash_value(&rel_rows[ri][row][col]),
+            })
+        };
+
         let edge_keys: Vec<f64> = equi_edges
             .iter()
             .map(|&(ra, ca, rb, cb)| {
-                distinct_keys(&rel_rows[ra], ca).max(distinct_keys(&rel_rows[rb], cb))
+                distinct(ra, ca).max(distinct(rb, cb))
             })
             .collect();
         let join_order = plan_inner_join_order(
@@ -6397,7 +6419,16 @@ fn execute_select_with_ctes(
         eval_schema =
             EvalSchema::from_names(&all_metas[first_ri].alias, &all_metas[first_ri].col_names)
                 .with_now(db.stmt_now());
-        rows = std::mem::take(&mut rel_rows[first_ri])
+        // Reads the rows of a relation. `partners` lets a `JoinScan` leave out rows.
+        let mut load = |db: &Database, ri: usize, partners: Option<Partners>| -> Result<Vec<Vec<Value>>> {
+            let Some(scan) = rel_scans[ri].take() else {
+                return Ok(std::mem::take(&mut rel_rows[ri]));
+            };
+            let rows = scan.rows(db, partners)?;
+            rel_held.add(&format!("JOIN input '{}'", all_metas[ri].alias), || value_rows_bytes(&rows))?;
+            Ok(rows)
+        };
+        rows = load(db, first_ri, None)?
             .into_iter()
             .map(|v| (None, v))
             .collect();
@@ -6407,7 +6438,7 @@ fn execute_select_with_ctes(
         for &next_ri in &join_order[1..] {
             let right_alias = all_metas[next_ri].alias.clone();
             let right_col_names = all_metas[next_ri].col_names.clone();
-            let right_rows = std::mem::take(&mut rel_rows[next_ri]);
+            let right_len = filtered_cards[next_ri];
             let left_width = eval_schema.cols.len();
             let right_width = right_col_names.len();
             eval_schema.extend(&right_alias, &right_col_names);
@@ -6467,20 +6498,21 @@ fn execute_select_with_ctes(
             let mut hash_held = db.memory().hold();
             if !equi_pairs.is_empty() {
                 hash_held.add("The JOIN hash table", || {
-                    right_rows.len().min(rows.len()) * HASH_ENTRY_BYTES
+                    right_len.min(rows.len()) * HASH_ENTRY_BYTES
                 })?;
                 let l_idxs: Vec<usize> = equi_pairs.iter().map(|&(l, _)| l).collect();
                 let r_idxs: Vec<usize> = equi_pairs.iter().map(|&(_, r)| r).collect();
-                let build_right = right_rows.len() <= rows.len();
+                let build_right = right_len <= rows.len();
                 plan_notes.push(format!(
                     "HASH Inner JOIN '{}' (build={}, left={}, right={})",
                     right_alias,
                     if build_right { "right" } else { "left" },
                     rows.len(),
-                    right_rows.len()
+                    right_len
                 ));
 
                 if build_right {
+                    let right_rows = load(db, next_ri, None)?;
                     let mut ht: HashMap<u64, Vec<usize>> = HashMap::with_capacity(right_rows.len());
                     for (ri, rrow) in right_rows.iter().enumerate() {
                         if let Some(h) = hash_row_keys(rrow, &r_idxs) {
@@ -6515,6 +6547,7 @@ fn execute_select_with_ctes(
                             ht.entry(h).or_default().push(li_pos);
                         }
                     }
+                    let right_rows = load(db, next_ri, Some((&ht, &r_idxs)))?;
                     for rrow in &right_rows {
                         if let Some(h) = hash_row_keys(rrow, &r_idxs) {
                             if let Some(bucket) = ht.get(&h) {
@@ -6542,8 +6575,9 @@ fn execute_select_with_ctes(
                     "NESTED-LOOP Inner JOIN '{}' (left={}, right={})",
                     right_alias,
                     rows.len(),
-                    right_rows.len()
+                    right_len
                 ));
+                let right_rows = load(db, next_ri, None)?;
                 for (_, lvals) in rows {
                     for rrow in &right_rows {
                         let mut combined = Vec::with_capacity(left_width + right_width);

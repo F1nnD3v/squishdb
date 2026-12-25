@@ -2,25 +2,25 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::index::{hash_value, splitmix64};
-use crate::types::Value;
+use crate::index::splitmix64;
 
 /// Rows read per join column. A table with fewer rows is counted in full.
 const SAMPLE_ROWS: usize = 4096;
 
-/// Estimates the number of distinct non-NULL values in column `col` of `rows`.
+/// Estimates the number of distinct non-NULL keys among `len` rows, of which `key`
+/// returns the hash.
 ///
 /// The positions are pseudo-random but fixed, so a query keeps its plan. A regular step would read
 /// one row of each run in a table sorted by the key and take every key for unique.
 /// shortcut: the count of skewed keys is too low, read more rows if a plan suffers from it.
-pub(crate) fn distinct_keys(rows: &[Vec<Value>], col: usize) -> f64 {
-    let positions: HashSet<usize> = if rows.len() <= SAMPLE_ROWS {
-        (0..rows.len()).collect()
+pub(crate) fn distinct_keys(len: usize, key: impl Fn(usize) -> Option<u64>) -> f64 {
+    let positions: HashSet<usize> = if len <= SAMPLE_ROWS {
+        (0..len).collect()
     } else {
-        (0..SAMPLE_ROWS as u64).map(|i| (splitmix64(i) % rows.len() as u64) as usize).collect()
+        (0..SAMPLE_ROWS as u64).map(|i| (splitmix64(i) % len as u64) as usize).collect()
     };
     let mut seen: HashMap<u64, usize> = HashMap::new();
-    for key in positions.iter().filter_map(|&i| hash_value(&rows[i][col])) {
+    for key in positions.iter().filter_map(|&i| key(i)) {
         *seen.entry(key).or_default() += 1;
     }
     let sampled = seen.values().sum::<usize>() as f64;
@@ -30,16 +30,18 @@ pub(crate) fn distinct_keys(rows: &[Vec<Value>], col: usize) -> f64 {
     }
     // The first-order jackknife estimator of Haas and Stokes. It returns the count itself for a
     // full read, the count for keys that all repeat, and the row count for keys seen once each.
-    let share = positions.len() as f64 / rows.len() as f64;
+    let share = positions.len() as f64 / len as f64;
     seen.len() as f64 * sampled / (sampled - once + once * share)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::index::hash_value;
+    use crate::types::Value;
 
     fn estimate(count: i64, key: impl Fn(i64) -> Value) -> f64 {
-        distinct_keys(&(0..count).map(|i| vec![key(i)]).collect::<Vec<_>>(), 0)
+        distinct_keys(count as usize, |i| hash_value(&key(i as i64)))
     }
 
     #[test]

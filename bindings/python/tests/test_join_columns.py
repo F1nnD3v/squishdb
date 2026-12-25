@@ -17,6 +17,10 @@ JOINS = [
     "a LEFT JOIN b ON a.k = b.k AND b.only_b > 20",
     "a JOIN b ON a.id = b.id JOIN c ON c.k = b.k",
     "a LEFT JOIN b ON a.id = b.id LEFT JOIN c ON c.k = b.k",
+    "a JOIN b ON a.id = b.id AND a.k = b.k",
+    "a JOIN b ON a.v = b.only_b",
+    "a JOIN b ON a.id = b.only_b",
+    "b JOIN a ON a.id = b.id AND a.id < 9 JOIN c ON c.k = a.k",
 ]
 ITEMS = [
     "COUNT(*)", "*", "b.*", "a.id, b.v", "b.only_b, b.k", "a.name, wide", "SUM(b.id), MAX(b.v), MIN(a.pad)",
