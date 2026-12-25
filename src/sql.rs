@@ -11,7 +11,7 @@ use crate::types::{
     TableSchema, Value,
 };
 use crate::vector::{VecAggKind, VecFilter, VecGroupKey, VecIntOp};
-use crate::{Database, QueryResult};
+use crate::{Database, QueryResult, ScanMetrics};
 
 // ============================================================================
 // SQL AST (with CTEs, Subqueries, Window Functions, UNIQUE/DEFAULT, ALTER ADD COLUMN)
@@ -4635,6 +4635,32 @@ fn find_explicit_select_alias(items: &[SelectItem], name: &str) -> Result<Option
 /// each, so `try_aggregate` is faster with more groups, and slower with few.
 const MAX_TYPED_GROUPS: usize = 4096;
 
+/// The rows that `ORDER BY`, `OFFSET` and `LIMIT` leave, in order. Equal rows keep their order.
+///
+/// Sorts only the rows up to the end of the limit, after it separates them from the others.
+fn sort_and_limit<T: Default>(
+    mut rows: Vec<T>,
+    sel: &SelectStmt,
+    by: impl Fn(&T, &T) -> Ordering,
+) -> Vec<T> {
+    let start = sel.offset.unwrap_or(0).min(rows.len());
+    let end = sel.limit.map_or(rows.len(), |l| start.saturating_add(l).min(rows.len()));
+    if !sel.order_by.is_empty() && start < end {
+        if end < rows.len() {
+            let mut order: Vec<usize> = (0..rows.len()).collect();
+            let by_order = |&a: &usize, &b: &usize| by(&rows[a], &rows[b]).then(a.cmp(&b));
+            order.select_nth_unstable_by(end - 1, by_order);
+            order.truncate(end);
+            order.sort_unstable_by(by_order);
+            return order[start..].iter().map(|&i| std::mem::take(&mut rows[i])).collect();
+        }
+        rows.sort_by(by);
+    }
+    rows.truncate(end);
+    rows.drain(..start);
+    rows
+}
+
 /// Attempts to run a single-table GROUP BY query (0, 1, or N group keys) through the
 /// zero-transposition parallel vectorized batch engine.
 fn try_vectorized_group_by(
@@ -4926,7 +4952,7 @@ fn try_vectorized_group_by(
             &needed,
         )
     };
-    let (groups, m) = match group_by(db, MAX_TYPED_GROUPS)? {
+    let (mut groups, m) = match group_by(db, MAX_TYPED_GROUPS)? {
         Some(found) => found,
         None => {
             if let Some(res) = try_aggregate(db, sel, base_schema, base_alias)? {
@@ -4941,7 +4967,41 @@ fn try_vectorized_group_by(
         groups.iter().map(|(k, a)| 2 * (values_bytes(k) + values_bytes(a))).sum()
     })?;
 
-    // Detect if every item_plan source is unique so values can be moved without cloning.
+    if let Some((target, op, lit)) = &having_check {
+        groups.retain(|(gkeys, agg_vals)| {
+            let v = match *target {
+                VecSelectItem::GroupCol(gp) => &gkeys[gp],
+                VecSelectItem::Agg(ai) => &agg_vals[ai],
+            };
+            if v.is_null() || lit.is_null() {
+                return false;
+            }
+            let ord = v.sql_cmp(lit);
+            match op {
+                BinOp::Eq => ord == Ordering::Equal,
+                BinOp::Ne => ord != Ordering::Equal,
+                BinOp::Lt => ord == Ordering::Less,
+                BinOp::Le => ord != Ordering::Greater,
+                BinOp::Gt => ord == Ordering::Greater,
+                BinOp::Ge => ord != Ordering::Less,
+                _ => false,
+            }
+        });
+    }
+    let groups = sort_and_limit(groups, sel, |(a_keys, a_vals), (b_keys, b_vals)| {
+        for &(item, asc) in &order_plan {
+            let o = match item {
+                VecSelectItem::GroupCol(gp) => a_keys[gp].sql_cmp(&b_keys[gp]),
+                VecSelectItem::Agg(ai) => a_vals[ai].sql_cmp(&b_vals[ai]),
+            };
+            if o != Ordering::Equal {
+                return if asc { o } else { o.reverse() };
+            }
+        }
+        Ordering::Equal
+    });
+
+    // Values can be moved without cloning if no two items read the same one.
     let mut g_uses = vec![0usize; group_keys.len()];
     let mut a_uses = vec![0usize; agg_kinds.len()];
     for p in &item_plan {
@@ -4950,163 +5010,19 @@ fn try_vectorized_group_by(
             VecSelectItem::Agg(ai) => a_uses[ai] += 1,
         }
     }
-    let proj_order_indices: Option<Vec<(usize, bool)>> = if order_plan.is_empty() {
-        Some(Vec::new())
-    } else {
-        order_plan
-            .iter()
-            .map(|&(op_item, asc)| {
-                item_plan
-                    .iter()
-                    .position(|p| match (*p, op_item) {
-                        (VecSelectItem::GroupCol(a), VecSelectItem::GroupCol(b)) => a == b,
-                        (VecSelectItem::Agg(a), VecSelectItem::Agg(b)) => a == b,
-                        _ => false,
-                    })
-                    .map(|idx| (idx, asc))
-            })
-            .collect()
-    };
-    let can_move_proj = proj_order_indices.is_some()
-        && g_uses.iter().all(|&u| u <= 1)
-        && a_uses.iter().all(|&u| u <= 1);
-
-    let final_rows: Vec<Vec<Value>> = if let Some(ref proj_ord) = proj_order_indices {
-        let mut out_rows: Vec<Vec<Value>> = Vec::with_capacity(groups.len());
-        for (mut gkeys, mut agg_vals) in groups {
-            if let Some((target, op, ref lit)) = having_check {
-                let v = match target {
-                    VecSelectItem::GroupCol(gp) => &gkeys[gp],
-                    VecSelectItem::Agg(ai) => &agg_vals[ai],
-                };
-                if v.is_null() || lit.is_null() {
-                    continue;
-                }
-                let ord = v.sql_cmp(lit);
-                let ok = match op {
-                    BinOp::Eq => ord == Ordering::Equal,
-                    BinOp::Ne => ord != Ordering::Equal,
-                    BinOp::Lt => ord == Ordering::Less,
-                    BinOp::Le => ord != Ordering::Greater,
-                    BinOp::Gt => ord == Ordering::Greater,
-                    BinOp::Ge => ord != Ordering::Less,
-                    _ => false,
-                };
-                if !ok {
-                    continue;
-                }
-            }
-            let mut proj = Vec::with_capacity(item_plan.len());
-            if can_move_proj {
-                for p in &item_plan {
-                    match *p {
-                        VecSelectItem::GroupCol(gp) => {
-                            proj.push(std::mem::replace(&mut gkeys[gp], Value::Null))
-                        }
-                        VecSelectItem::Agg(ai) => {
-                            proj.push(std::mem::replace(&mut agg_vals[ai], Value::Null))
-                        }
-                    }
-                }
-            } else {
-                for p in &item_plan {
-                    match *p {
-                        VecSelectItem::GroupCol(gp) => proj.push(gkeys[gp].clone()),
-                        VecSelectItem::Agg(ai) => proj.push(agg_vals[ai].clone()),
-                    }
-                }
-            }
-            out_rows.push(proj);
+    let can_move = g_uses.iter().chain(&a_uses).all(|&u| u <= 1);
+    let mut final_rows: Vec<Vec<Value>> = Vec::with_capacity(groups.len());
+    for (mut gkeys, mut agg_vals) in groups {
+        let mut proj = Vec::with_capacity(item_plan.len());
+        for p in &item_plan {
+            let v = match *p {
+                VecSelectItem::GroupCol(gp) => &mut gkeys[gp],
+                VecSelectItem::Agg(ai) => &mut agg_vals[ai],
+            };
+            proj.push(if can_move { std::mem::replace(v, Value::Null) } else { v.clone() });
         }
-
-        if !proj_ord.is_empty() {
-            out_rows.sort_by(|a, b| {
-                for &(col_i, asc) in proj_ord {
-                    let o = a[col_i].sql_cmp(&b[col_i]);
-                    if o != Ordering::Equal {
-                        return if asc { o } else { o.reverse() };
-                    }
-                }
-                Ordering::Equal
-            });
-        }
-
-        let start = sel.offset.unwrap_or(0).min(out_rows.len());
-        let end = match sel.limit {
-            Some(l) => start.saturating_add(l).min(out_rows.len()),
-            None => out_rows.len(),
-        };
-        if start == 0 && end == out_rows.len() {
-            out_rows
-        } else {
-            out_rows.into_iter().skip(start).take(end - start).collect()
-        }
-    } else {
-        let mut out_rows: Vec<(Vec<Value>, Vec<Value>)> = Vec::with_capacity(groups.len());
-        for (gkeys, agg_vals) in groups {
-            if let Some((target, op, ref lit)) = having_check {
-                let v = match target {
-                    VecSelectItem::GroupCol(gp) => &gkeys[gp],
-                    VecSelectItem::Agg(ai) => &agg_vals[ai],
-                };
-                if v.is_null() || lit.is_null() {
-                    continue;
-                }
-                let ord = v.sql_cmp(lit);
-                let ok = match op {
-                    BinOp::Eq => ord == Ordering::Equal,
-                    BinOp::Ne => ord != Ordering::Equal,
-                    BinOp::Lt => ord == Ordering::Less,
-                    BinOp::Le => ord != Ordering::Greater,
-                    BinOp::Gt => ord == Ordering::Greater,
-                    BinOp::Ge => ord != Ordering::Less,
-                    _ => false,
-                };
-                if !ok {
-                    continue;
-                }
-            }
-            let mut proj = Vec::with_capacity(item_plan.len());
-            for p in &item_plan {
-                match *p {
-                    VecSelectItem::GroupCol(gp) => proj.push(gkeys[gp].clone()),
-                    VecSelectItem::Agg(ai) => proj.push(agg_vals[ai].clone()),
-                }
-            }
-            let mut skeys = Vec::with_capacity(order_plan.len());
-            for &(op_item, _) in &order_plan {
-                match op_item {
-                    VecSelectItem::GroupCol(gp) => skeys.push(gkeys[gp].clone()),
-                    VecSelectItem::Agg(ai) => skeys.push(agg_vals[ai].clone()),
-                }
-            }
-            out_rows.push((proj, skeys));
-        }
-
-        if !order_plan.is_empty() {
-            out_rows.sort_by(|a, b| {
-                for (i, &(_, asc)) in order_plan.iter().enumerate() {
-                    let o = a.1[i].sql_cmp(&b.1[i]);
-                    if o != Ordering::Equal {
-                        return if asc { o } else { o.reverse() };
-                    }
-                }
-                Ordering::Equal
-            });
-        }
-
-        let start = sel.offset.unwrap_or(0).min(out_rows.len());
-        let end = match sel.limit {
-            Some(l) => start.saturating_add(l).min(out_rows.len()),
-            None => out_rows.len(),
-        };
-        out_rows
-            .into_iter()
-            .skip(start)
-            .take(end - start)
-            .map(|(p, _)| p)
-            .collect()
-    };
+        final_rows.push(proj);
+    }
 
     let parallel_note = if m.parallel_workers > 1 {
         format!(" | PARALLEL (workers={})", m.parallel_workers)
@@ -5574,6 +5490,48 @@ struct RelMeta {
     unique_cols: HashSet<usize>,
     base_row_count: usize,
     physical_table: Option<String>,
+    /// The columns of `physical_table` behind `col_names`.
+    kept_cols: Vec<usize>,
+}
+
+/// The columns of a joined table whose names appear in the query. Never empty, because the row
+/// schema learns the alias from its columns.
+fn join_columns(sel: &SelectStmt, alias: &str, schema: &TableSchema) -> Result<Vec<usize>> {
+    let mut used = vec![false; schema.columns.len()];
+    for item in &sel.items {
+        match item {
+            SelectItem::Wildcard(None) => used.fill(true),
+            SelectItem::Wildcard(Some(t)) if t.eq_ignore_ascii_case(alias) => used.fill(true),
+            SelectItem::Wildcard(Some(_)) => {}
+            SelectItem::Expr { expr, .. } => collect_expr_columns(expr, schema, &mut used)?,
+        }
+    }
+    let conditions = sel.joins.iter().map(|j| &j.on).chain(&sel.where_clause).chain(&sel.having);
+    for expr in conditions.chain(&sel.group_by).chain(sel.order_by.iter().map(|(e, _)| e)) {
+        collect_expr_columns(expr, schema, &mut used)?;
+    }
+    if let (false, Some(first)) = (used.contains(&true), used.first_mut()) {
+        *first = true;
+    }
+    Ok((0..used.len()).filter(|&c| used[c]).collect())
+}
+
+/// Reads the rows of a joined table with only the columns of `keep`, in that order.
+fn scan_join_input(
+    db: &mut Database,
+    schema: &TableSchema,
+    alias: &str,
+    filter: Option<&Expr>,
+    keep: &[usize],
+) -> Result<(Vec<Row>, ScanMetrics)> {
+    let needed: Vec<bool> = (0..schema.columns.len()).map(|c| keep.contains(&c)).collect();
+    let (mut rows, metrics) = db.scan_filtered_with_alias(&schema.name, Some(alias), filter, Some(&needed))?;
+    if keep.len() < needed.len() {
+        for row in &mut rows {
+            row.values = keep.iter().map(|&c| std::mem::replace(&mut row.values[c], Value::Null)).collect();
+        }
+    }
+    Ok((rows, metrics))
 }
 
 /// Computes the bitmask of relations in `0..inner_count` referenced by `expr`.
@@ -6123,6 +6081,7 @@ fn execute_select_with_ctes(
                         unique_cols: HashSet::new(),
                         base_row_count: srows.len(),
                         physical_table: None,
+                        kept_cols: Vec::new(),
                     };
                     (m, Some(srows))
                 }
@@ -6136,6 +6095,7 @@ fn execute_select_with_ctes(
                             unique_cols: HashSet::new(),
                             base_row_count: crows.len(),
                             physical_table: None,
+                            kept_cols: Vec::new(),
                         };
                         (m, Some(crows.clone()))
                     } else {
@@ -6144,9 +6104,9 @@ fn execute_select_with_ctes(
                             .ok_or_else(|| Error::Schema(format!("No such table: '{}'", tname)))?
                             .clone();
                         let alias = tref.alias.clone().unwrap_or_else(|| rs.name.clone());
-                        let unique_cols: HashSet<usize> = rs
-                            .columns
-                            .iter()
+                        let kept_cols = join_columns(&sel_eff, &alias, &rs)?;
+                        let columns = || kept_cols.iter().map(|&c| &rs.columns[c]);
+                        let unique_cols: HashSet<usize> = columns()
                             .enumerate()
                             .filter(|(_, c)| c.primary_key || c.unique)
                             .map(|(i, _)| i)
@@ -6154,10 +6114,11 @@ fn execute_select_with_ctes(
                         let base_row_count = db.count_rows(&rs.name)? as usize;
                         let m = RelMeta {
                             alias,
-                            col_names: rs.columns.iter().map(|c| c.name.clone()).collect(),
+                            col_names: columns().map(|c| c.name.clone()).collect(),
                             unique_cols,
                             base_row_count,
                             physical_table: Some(rs.name.clone()),
+                            kept_cols,
                         };
                         (m, None)
                     }
@@ -6232,11 +6193,16 @@ fn execute_select_with_ctes(
         for ri in 0..inner_count {
             let pushed = combine_and_exprs(std::mem::take(&mut single_filters[ri]));
             let loaded: Vec<Vec<Value>> = if let Some(ref tbl_name) = all_metas[ri].physical_table {
-                let (sc, m) = db.scan_filtered_with_alias(
-                    tbl_name,
-                    Some(&all_metas[ri].alias),
+                let schema = db
+                    .table_schema(tbl_name)
+                    .ok_or_else(|| Error::Schema(format!("No such table: '{}'", tbl_name)))?
+                    .clone();
+                let (sc, m) = scan_join_input(
+                    db,
+                    &schema,
+                    &all_metas[ri].alias,
                     pushed.as_ref(),
-                    None,
+                    &all_metas[ri].kept_cols,
                 )?;
                 plan_notes.push(format!(
                     "SCAN '{}' (as '{}') | total_pages={} | pruned: index={} zonemap={} bloom={} | scanned={} -> {} rows",
@@ -6565,7 +6531,7 @@ fn execute_select_with_ctes(
                 } else {
                     let base_schema = physical_base.as_ref().unwrap();
                     let alias = sel_eff.from.alias.as_deref().unwrap_or(&base_schema.name);
-                    let es = EvalSchema::from_single(alias, base_schema).with_now(db.stmt_now());
+                    let mut es = EvalSchema::from_single(alias, base_schema).with_now(db.stmt_now());
                     let scanned = if sel_eff.joins.is_empty() {
                         let mut needed = vec![false; base_schema.columns.len()];
                         let mut all_cols = false;
@@ -6708,12 +6674,10 @@ fn execute_select_with_ctes(
                         if pushed_expr.is_some() {
                             remaining_where_override = Some(combine_and_exprs(rem_parts));
                         }
-                        let (sc, m) = db.scan_filtered_with_alias(
-                            &base_schema.name,
-                            Some(alias),
-                            pushed_expr.as_ref(),
-                            None,
-                        )?;
+                        let keep = join_columns(&sel_eff, alias, base_schema)?;
+                        let (sc, m) =
+                            scan_join_input(db, base_schema, alias, pushed_expr.as_ref(), &keep)?;
+                        es.cols = keep.iter().map(|&c| std::mem::take(&mut es.cols[c])).collect();
                         plan_notes.push(format!(
                             "SCAN '{}' | total_pages={} | scanned={} (cache_hits={})",
                             base_schema.name, m.total_pages, m.pages_scanned, m.cache_hits
@@ -6760,12 +6724,10 @@ fn execute_select_with_ctes(
                             .ok_or_else(|| Error::Schema(format!("No such table: '{}'", tname)))?
                             .clone();
                         let a = join.table.alias.clone().unwrap_or_else(|| rs.name.clone());
-                        let cnames = rs.columns.iter().map(|c| c.name.clone()).collect();
-                        let rrows = db
-                            .scan_all(&rs.name)?
-                            .into_iter()
-                            .map(|r| r.values)
-                            .collect();
+                        let keep = join_columns(&sel_eff, &a, &rs)?;
+                        let cnames = keep.iter().map(|&c| rs.columns[c].name.clone()).collect();
+                        let (rrows, _) = scan_join_input(db, &rs, &a, None, &keep)?;
+                        let rrows = rrows.into_iter().map(|r| r.values).collect();
                         (a, cnames, rrows)
                     }
                 }
@@ -7308,30 +7270,17 @@ fn execute_select_with_ctes(
         out_rows.retain(|(proj, _)| seen.insert(GroupKey(proj.clone())));
     }
 
-    if !sel_eff.order_by.is_empty() {
-        let dirs: Vec<bool> = sel_eff.order_by.iter().map(|(_, asc)| *asc).collect();
-        out_rows.sort_by(|a, b| {
-            for (i, &asc) in dirs.iter().enumerate() {
-                let o = a.1[i].sql_cmp(&b.1[i]);
-                if o != Ordering::Equal {
-                    return if asc { o } else { o.reverse() };
-                }
+    let dirs: Vec<bool> = sel_eff.order_by.iter().map(|(_, asc)| *asc).collect();
+    let out_rows = sort_and_limit(out_rows, &sel_eff, |a, b| {
+        for (i, &asc) in dirs.iter().enumerate() {
+            let o = a.1[i].sql_cmp(&b.1[i]);
+            if o != Ordering::Equal {
+                return if asc { o } else { o.reverse() };
             }
-            Ordering::Equal
-        });
-    }
-
-    let start = sel_eff.offset.unwrap_or(0).min(out_rows.len());
-    let end = match sel_eff.limit {
-        Some(l) => start.saturating_add(l).min(out_rows.len()),
-        None => out_rows.len(),
-    };
-    let final_rows: Vec<Vec<Value>> = out_rows
-        .into_iter()
-        .skip(start)
-        .take(end - start)
-        .map(|(p, _)| p)
-        .collect();
+        }
+        Ordering::Equal
+    });
+    let final_rows: Vec<Vec<Value>> = out_rows.into_iter().map(|(p, _)| p).collect();
 
     plan_notes.push(format!("OUTPUT -> {} rows", final_rows.len()));
     Ok((out_cols, final_rows, plan_notes.join("\n  -> ")))
