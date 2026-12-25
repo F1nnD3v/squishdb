@@ -52,7 +52,7 @@ python3 benchmarks/real_world.py --preset tpch
 
 Commit your changes first, run on an idle machine, and then run `update_charts.py`. It copies each `benchmarks/real_<preset>_results.json` to `docs/benchmarks/` and writes the README table and `docs/benchmarks/REAL_WORKLOADS.md` with every query. It keeps the published report of a preset that you did not run, and rejects a run with uncommitted changes.
 
-The "Real workloads" workflow in GitHub Actions runs every preset on a separate Linux runner and keeps each report as an artifact for 90 days. To publish them, start it with `gh workflow run real-workloads.yml`, download the artifacts to `benchmarks/`, and run `update_charts.py`.
+The "Real workloads" workflow in GitHub Actions runs every preset on a separate Linux runner and keeps each report as an artifact for 90 days. Another runner measures the main benchmark twice, with the four commands of the [full comparison](#run-on-a-new-machine). The `main-benchmark` artifact has both runs and a description of the machine. Publish `run-1`, and use `run-2` only to see how much the times vary. To publish the results, start the workflow with `gh workflow run real-workloads.yml`, download the reports to `benchmarks/`, and run `update_charts.py` and `generate_social_assets.py`.
 
 | Preset | Data | Rows | Source and licence |
 |---|---|---:|---|
