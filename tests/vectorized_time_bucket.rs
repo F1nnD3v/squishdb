@@ -901,7 +901,7 @@ fn parity_having_and_order_by_expr_label_and_alias_shadowing() {
 }
 
 #[test]
-fn parity_time_bucket_i64_max_and_int_arith_wrapping_overflow() {
+fn parity_time_bucket_i64_max_and_int_arith_overflow() {
     let p = temp_db("parity_i64_max_and_wrap");
     let mut db = open_small_pages(&p);
     db.execute("CREATE TABLE extremes (id INTEGER, ts INTEGER, v INTEGER);")
@@ -976,8 +976,14 @@ fn parity_time_bucket_i64_max_and_int_arith_wrapping_overflow() {
         ),
     );
 
-    // IntArith wrapping overflow on both dense and filtered selection-vector paths.
-    for expr in ["ts + 1", "ts - 1", "ts * -1"] {
+    // IntArith overflow on both dense and filtered selection-vector paths.
+    for (expr, limit) in [("ts + 1", i64::MAX), ("ts - 1", i64::MIN), ("ts * -1", i64::MIN)] {
+        for filter in ["", "WHERE id > 10", "WHERE id > 10 AND (1 = 1 OR 0 = 1)"] {
+            let sql = format!("SELECT {expr} AS k, COUNT(*), SUM(v) FROM extremes {filter} GROUP BY k");
+            let err = db.execute(&sql).unwrap_err().to_string();
+            assert!(err.contains("integer overflow"), "{sql}: {err}");
+        }
+        db.execute(&format!("UPDATE extremes SET ts = 7 WHERE ts = {limit}")).unwrap();
         assert_parity(
             &mut db,
             &format!(
@@ -1000,6 +1006,7 @@ fn parity_time_bucket_i64_max_and_int_arith_wrapping_overflow() {
                 expr
             ),
         );
+        db.execute(&format!("UPDATE extremes SET ts = {limit} WHERE ts = 7")).unwrap();
     }
 
     drop(db);
@@ -1165,18 +1172,14 @@ fn direct_vector_api_guards_against_invalid_width_and_div_by_zero() {
     );
     let div_ovf = eval_int_arith_i64(i64::MIN, VecIntOp::Div, -1).unwrap_err();
     assert!(div_ovf.to_string().contains("overflow"), "{}", div_ovf);
-    assert_eq!(
-        eval_int_arith_i64(i64::MAX, VecIntOp::Add, 1).unwrap(),
-        i64::MIN
-    );
-    assert_eq!(
-        eval_int_arith_i64(i64::MIN, VecIntOp::Sub, 1).unwrap(),
-        i64::MAX
-    );
-    assert_eq!(
-        eval_int_arith_i64(i64::MIN, VecIntOp::Mul, -1).unwrap(),
-        i64::MIN
-    );
+    for (v, op, rhs) in [
+        (i64::MAX, VecIntOp::Add, 1),
+        (i64::MIN, VecIntOp::Sub, 1),
+        (i64::MIN, VecIntOp::Mul, -1),
+    ] {
+        let err = eval_int_arith_i64(v, op, rhs).unwrap_err();
+        assert!(err.to_string().contains("integer overflow"), "{}", err);
+    }
 
     // Direct VectorGroupTable callers also get Err instead of panicking on dense and sel paths.
     let batch = ColumnBatch {

@@ -2,15 +2,16 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
 use crate::index::{hash_value, BloomFilter, IndexKind, RangeBound};
-use crate::aggregate::try_aggregate;
+use crate::aggregate::{may_fail, try_aggregate};
 use crate::join_stats::distinct_keys;
 use crate::pax::ColumnZoneMap;
 use crate::memory::{parse_limit, value_rows_bytes, values_bytes, HeldRows, HASH_ENTRY_BYTES};
+use crate::top_rows::try_top_rows;
 use crate::types::{
     CheckConstraint, ColumnDef, ColumnType, Error, FkAction, ForeignKeyDef, Result, Row,
     TableSchema, Value,
 };
-use crate::vector::{VecAggKind, VecFilter, VecGroupKey, VecIntOp};
+use crate::vector::{integer_overflow, VecAggKind, VecFilter, VecGroupKey, VecIntOp};
 use crate::{Database, QueryResult, ScanMetrics};
 
 // ============================================================================
@@ -3460,6 +3461,50 @@ pub fn eval_bool_fast(expr: &Expr, es: &EvalSchema, row: &Row) -> Result<Option<
     value_to_bool(eval_expr_ctx(expr, es, Some(&row.values), Some(row.rowid), None)?)
 }
 
+/// Whether a WHERE or ON condition is true for a row.
+///
+/// An AND with a false or NULL side removes the row even if the other side fails, and an OR with a
+/// true side keeps it. So the result does not depend on which condition an index, a zone map or a
+/// join applies first.
+pub(crate) fn keeps_row(
+    expr: &Expr,
+    es: &EvalSchema,
+    values: &[Value],
+    rowid: Option<i64>,
+) -> Result<bool> {
+    let eval = |e: &Expr| eval_expr_ctx(e, es, Some(values), rowid, None);
+    // A name that does not resolve is always an error.
+    let side = |e: &Expr| match keeps_row(e, es, values, rowid) {
+        Err(err) if validate_where_columns(e, es).is_ok() => Ok(Err(err)),
+        other => other.map(Ok),
+    };
+    match expr {
+        Expr::Binary { left, op: op @ (BinOp::And | BinOp::Or), right } => {
+            let decides = *op == BinOp::Or;
+            let left = side(left)?;
+            if matches!(left, Ok(keeps) if keeps == decides) {
+                return Ok(decides);
+            }
+            let right = side(right)?;
+            if matches!(right, Ok(keeps) if keeps == decides) {
+                return Ok(decides);
+            }
+            left.and(right)
+        }
+        Expr::Between { expr, low, high, negated: false } => {
+            let v = eval(expr)?;
+            let (low, high) = (eval(low), eval(high));
+            let above = low.map(|low| !v.is_null() && !low.is_null() && !v.sql_cmp(&low).is_lt());
+            let below = high.map(|high| !v.is_null() && !high.is_null() && !v.sql_cmp(&high).is_gt());
+            match (above, below) {
+                (Ok(false), _) | (_, Ok(false)) => Ok(false),
+                (above, below) => above.and(below),
+            }
+        }
+        _ => Ok(value_to_bool(eval(expr)?)? == Some(true)),
+    }
+}
+
 pub(crate) fn value_to_bool(v: Value) -> Result<Option<bool>> {
     match v {
         Value::Null => Ok(None),
@@ -3522,7 +3567,7 @@ pub(crate) fn eval_expr_ctx(
         }
         Expr::UnaryNeg(inner) => match eval_expr_ctx(inner, schema, row, rowid, group_rows)? {
             Value::Null => Ok(Value::Null),
-            Value::Integer(v) => Ok(Value::Integer(v.wrapping_neg())),
+            Value::Integer(v) => v.checked_neg().map(Value::Integer).ok_or_else(integer_overflow),
             Value::Real(v) => Ok(Value::Real(-v)),
             other => Err(Error::Sql(format!("Cannot negate {:?}", other))),
         },
@@ -3730,6 +3775,11 @@ pub(crate) fn column_cutoff(
     (!cutoff.is_null()).then_some((col, op, cutoff))
 }
 
+/// The value of an exact integer sum, or an error if it does not fit.
+fn integer_sum(sum: i128) -> Result<Value> {
+    i64::try_from(sum).map(Value::Integer).map_err(|_| integer_overflow())
+}
+
 fn eval_aggregate(agg: &AggFunc, schema: &EvalSchema, rows: &[Vec<Value>]) -> Result<Value> {
     match agg {
         AggFunc::CountStar => Ok(Value::Integer(rows.len() as i64)),
@@ -3761,14 +3811,14 @@ fn eval_aggregate(agg: &AggFunc, schema: &EvalSchema, rows: &[Vec<Value>]) -> Re
         AggFunc::Sum(expr) => {
             let mut has_val = false;
             let mut is_real = false;
-            let mut sum_i = 0i64;
+            let mut sum_i = 0i128;
             let mut sum_f = 0.0f64;
             for r in rows {
                 match eval_expr_ctx(expr, schema, Some(r), None, None)? {
                     Value::Null => {}
                     Value::Integer(i) => {
                         has_val = true;
-                        sum_i = sum_i.wrapping_add(i);
+                        sum_i += i as i128;
                         sum_f += i as f64;
                     }
                     Value::Real(f) => {
@@ -3789,7 +3839,7 @@ fn eval_aggregate(agg: &AggFunc, schema: &EvalSchema, rows: &[Vec<Value>]) -> Re
             } else if is_real {
                 Ok(Value::Real(sum_f))
             } else {
-                Ok(Value::Integer(sum_i))
+                integer_sum(sum_i)
             }
         }
         AggFunc::Avg(expr) => {
@@ -4094,9 +4144,9 @@ fn eval_arith(lv: Value, rv: Value, op: BinOp) -> Result<Value> {
     }
     match (lv, rv) {
         (Value::Integer(a), Value::Integer(b)) => match op {
-            BinOp::Add => Ok(Value::Integer(a.wrapping_add(b))),
-            BinOp::Sub => Ok(Value::Integer(a.wrapping_sub(b))),
-            BinOp::Mul => Ok(Value::Integer(a.wrapping_mul(b))),
+            BinOp::Add => a.checked_add(b).map(Value::Integer).ok_or_else(integer_overflow),
+            BinOp::Sub => a.checked_sub(b).map(Value::Integer).ok_or_else(integer_overflow),
+            BinOp::Mul => a.checked_mul(b).map(Value::Integer).ok_or_else(integer_overflow),
             BinOp::Div => {
                 if b == 0 {
                     Ok(Value::Null)
@@ -4942,7 +4992,7 @@ fn try_vectorized_group_by(
     }
 
     let group_by = |db: &mut Database, limit| {
-        db.group_by_up_to(
+        let found = db.group_by_up_to(
             limit,
             &base_schema.name,
             &group_keys,
@@ -4950,15 +5000,26 @@ fn try_vectorized_group_by(
             vec_filter.as_ref(),
             sel.where_clause.as_ref(),
             &needed,
-        )
+        );
+        match found {
+            // HAVING may remove the group that fails, so the row path decides.
+            Err(Error::Sql(_)) => Ok(None),
+            found => found.map(Some),
+        }
     };
-    let (mut groups, m) = match group_by(db, MAX_TYPED_GROUPS)? {
+    let Some(found) = group_by(db, MAX_TYPED_GROUPS)? else {
+        return Ok(None);
+    };
+    let (mut groups, m) = match found {
         Some(found) => found,
         None => {
             if let Some(res) = try_aggregate(db, sel, base_schema, base_alias)? {
                 return Ok(Some(res));
             }
-            group_by(db, usize::MAX)?.expect("no limit on the groups")
+            match group_by(db, usize::MAX)? {
+                Some(found) => found.expect("no limit on the groups"),
+                None => return Ok(None),
+            }
         }
     };
 
@@ -5330,7 +5391,7 @@ fn eval_window_column(
                     let mut sum = 0.0f64;
                     let mut has_val = false;
                     let mut is_real = false;
-                    let mut sum_i = 0i64;
+                    let mut sum_i = 0i128;
                     let mut start = 0usize;
                     while start < sort_keys.len() {
                         let mut end = start + 1;
@@ -5350,7 +5411,7 @@ fn eval_window_column(
                                 Value::Null => {}
                                 Value::Integer(v) => {
                                     has_val = true;
-                                    sum_i = sum_i.wrapping_add(v);
+                                    sum_i += v as i128;
                                     sum += v as f64;
                                 }
                                 Value::Real(v) => {
@@ -5371,7 +5432,7 @@ fn eval_window_column(
                         } else if is_real {
                             Value::Real(sum)
                         } else {
-                            Value::Integer(sum_i)
+                            integer_sum(sum_i)?
                         };
                         for pos in start..end {
                             result[sort_keys[pos].0] = peer_val.clone();
@@ -5516,16 +5577,46 @@ fn join_columns(sel: &SelectStmt, alias: &str, schema: &TableSchema) -> Result<V
     Ok((0..used.len()).filter(|&c| used[c]).collect())
 }
 
-/// Reads the rows of a joined table with only the columns of `keep`, in that order.
+/// Whether no condition removes a row. Marks in `failed` the ones that end in an error, for the
+/// caller to test again on the rows that all the others keep.
+fn keeps_or_fails(conditions: &[Expr], failed: &mut [bool], es: &EvalSchema, values: &[Value]) -> bool {
+    conditions.iter().zip(failed).all(|(condition, failed)| {
+        keeps_row(condition, es, values, None).unwrap_or_else(|_| {
+            *failed = true;
+            true
+        })
+    })
+}
+
+/// Reads the rows of a joined table that `conditions` keep, with only the columns of `keep`, in
+/// that order. Conditions that fail for some row go to `later`, because the join or another
+/// condition may remove that row.
 fn scan_join_input(
     db: &mut Database,
     schema: &TableSchema,
     alias: &str,
-    filter: Option<&Expr>,
+    conditions: Vec<Expr>,
+    later: &mut Vec<Expr>,
     keep: &[usize],
 ) -> Result<(Vec<Row>, ScanMetrics)> {
     let needed: Vec<bool> = (0..schema.columns.len()).map(|c| keep.contains(&c)).collect();
-    let (mut rows, metrics) = db.scan_filtered_with_alias(&schema.name, Some(alias), filter, Some(&needed))?;
+    let mut scan = |conditions: &[Expr]| {
+        let filter = combine_and_exprs(conditions.to_vec());
+        db.scan_filtered_with_alias(&schema.name, Some(alias), filter.as_ref(), Some(&needed))
+    };
+    let (mut rows, metrics) = match scan(&conditions) {
+        Err(Error::Sql(_)) => {
+            let (risky, safe): (Vec<Expr>, Vec<Expr>) =
+                conditions.into_iter().partition(|c| may_fail(c, schema));
+            let (mut rows, metrics) = scan(&safe)?;
+            let es = EvalSchema::from_single(alias, schema).with_now(db.stmt_now());
+            let mut failed = vec![false; risky.len()];
+            rows.retain(|row| keeps_or_fails(&risky, &mut failed, &es, &row.values));
+            later.extend(risky.into_iter().zip(failed).filter_map(|(c, failed)| failed.then_some(c)));
+            (rows, metrics)
+        }
+        scanned => scanned?,
+    };
     if keep.len() < needed.len() {
         for row in &mut rows {
             row.values = keep.iter().map(|&c| std::mem::replace(&mut row.values[c], Value::Null)).collect();
@@ -5940,6 +6031,11 @@ fn execute_select_with_ctes(
                 return Ok(res);
             }
         }
+        if !has_agg {
+            if let Some(res) = try_top_rows(db, &sel_eff, base_schema, base_alias)? {
+                return Ok(res);
+            }
+        }
 
         // Fast path C: Zero-Clone Paged Indexed Point Lookup (`SELECT cols FROM t WHERE idx_col = lit`)!
         if !has_agg
@@ -6185,13 +6281,12 @@ fn execute_select_with_ctes(
                 }
             }
         }
-        remaining_where_override = Some(combine_and_exprs(post_where));
 
         // Load each relation in 0..inner_count with its pushed single-table filters!
         let mut rel_rows: Vec<Vec<Vec<Value>>> = Vec::with_capacity(inner_count);
         let mut rel_held = db.memory().hold();
         for ri in 0..inner_count {
-            let pushed = combine_and_exprs(std::mem::take(&mut single_filters[ri]));
+            let pushed = std::mem::take(&mut single_filters[ri]);
             let loaded: Vec<Vec<Value>> = if let Some(ref tbl_name) = all_metas[ri].physical_table {
                 let schema = db
                     .table_schema(tbl_name)
@@ -6201,7 +6296,8 @@ fn execute_select_with_ctes(
                     db,
                     &schema,
                     &all_metas[ri].alias,
-                    pushed.as_ref(),
+                    pushed,
+                    &mut post_where,
                     &all_metas[ri].kept_cols,
                 )?;
                 plan_notes.push(format!(
@@ -6222,18 +6318,14 @@ fn execute_select_with_ctes(
                 loaded
             } else {
                 let mut vrows = cached_virtual[ri].take().unwrap_or_default();
-                if let Some(ref pf) = pushed {
+                if !pushed.is_empty() {
                     let es = EvalSchema::from_names(&all_metas[ri].alias, &all_metas[ri].col_names)
                         .with_now(db.stmt_now());
-                    let mut filt = Vec::with_capacity(vrows.len());
-                    for r in vrows {
-                        if value_to_bool(eval_expr_ctx(pf, &es, Some(&r), None, None)?)?
-                            == Some(true)
-                        {
-                            filt.push(r);
-                        }
-                    }
-                    vrows = filt;
+                    let mut failed = vec![false; pushed.len()];
+                    vrows.retain(|r| keeps_or_fails(&pushed, &mut failed, &es, r));
+                    post_where.extend(
+                        pushed.into_iter().zip(failed).filter_map(|(c, failed)| failed.then_some(c)),
+                    );
                 }
                 plan_notes.push(format!(
                     "SCAN VIRTUAL '{}' -> {} rows",
@@ -6370,6 +6462,7 @@ fn execute_select_with_ctes(
                 }
             }
 
+            let mut failed = vec![false; residuals.len()];
             let mut joined = HeldRows::new(db.memory());
             let mut hash_held = db.memory().hold();
             if !equi_pairs.is_empty() {
@@ -6407,21 +6500,7 @@ fn execute_select_with_ctes(
                                             Vec::with_capacity(left_width + right_width);
                                         combined.extend_from_slice(&lvals);
                                         combined.extend_from_slice(rrow);
-                                        let mut ok = true;
-                                        for res in &residuals {
-                                            if value_to_bool(eval_expr_ctx(
-                                                res,
-                                                &eval_schema,
-                                                Some(&combined),
-                                                None,
-                                                None,
-                                            )?)? != Some(true)
-                                            {
-                                                ok = false;
-                                                break;
-                                            }
-                                        }
-                                        if ok {
+                                        if keeps_or_fails(&residuals, &mut failed, &eval_schema, &combined) {
                                             joined.push(combined)?;
                                         }
                                     }
@@ -6449,21 +6528,7 @@ fn execute_select_with_ctes(
                                             Vec::with_capacity(left_width + right_width);
                                         combined.extend_from_slice(lvals);
                                         combined.extend_from_slice(rrow);
-                                        let mut ok = true;
-                                        for res in &residuals {
-                                            if value_to_bool(eval_expr_ctx(
-                                                res,
-                                                &eval_schema,
-                                                Some(&combined),
-                                                None,
-                                                None,
-                                            )?)? != Some(true)
-                                            {
-                                                ok = false;
-                                                break;
-                                            }
-                                        }
-                                        if ok {
+                                        if keeps_or_fails(&residuals, &mut failed, &eval_schema, &combined) {
                                             joined.push(combined)?;
                                         }
                                     }
@@ -6484,21 +6549,7 @@ fn execute_select_with_ctes(
                         let mut combined = Vec::with_capacity(left_width + right_width);
                         combined.extend_from_slice(&lvals);
                         combined.extend_from_slice(rrow);
-                        let mut ok = true;
-                        for res in &residuals {
-                            if value_to_bool(eval_expr_ctx(
-                                res,
-                                &eval_schema,
-                                Some(&combined),
-                                None,
-                                None,
-                            )?)? != Some(true)
-                            {
-                                ok = false;
-                                break;
-                            }
-                        }
-                        if ok {
+                        if keeps_or_fails(&residuals, &mut failed, &eval_schema, &combined) {
                             joined.push(combined)?;
                         }
                     }
@@ -6506,7 +6557,10 @@ fn execute_select_with_ctes(
             }
             rows = joined.rows;
             rows_held = joined.held;
+            post_where
+                .extend(residuals.into_iter().zip(failed).filter_map(|(c, failed)| failed.then_some(c)));
         }
+        remaining_where_override = Some(combine_and_exprs(post_where));
     } else {
         // Single-table query or starts immediately with LEFT JOIN
         let (es, base_rows) = match &sel_eff.from.factor {
@@ -6670,13 +6724,10 @@ fn execute_select_with_ctes(
                                 }
                             }
                         }
-                        let pushed_expr = combine_and_exprs(push_parts);
-                        if pushed_expr.is_some() {
-                            remaining_where_override = Some(combine_and_exprs(rem_parts));
-                        }
                         let keep = join_columns(&sel_eff, alias, base_schema)?;
                         let (sc, m) =
-                            scan_join_input(db, base_schema, alias, pushed_expr.as_ref(), &keep)?;
+                            scan_join_input(db, base_schema, alias, push_parts, &mut rem_parts, &keep)?;
+                        remaining_where_override = Some(combine_and_exprs(rem_parts));
                         es.cols = keep.iter().map(|&c| std::mem::take(&mut es.cols[c])).collect();
                         plan_notes.push(format!(
                             "SCAN '{}' | total_pages={} | scanned={} (cache_hits={})",
@@ -6726,7 +6777,7 @@ fn execute_select_with_ctes(
                         let a = join.table.alias.clone().unwrap_or_else(|| rs.name.clone());
                         let keep = join_columns(&sel_eff, &a, &rs)?;
                         let cnames = keep.iter().map(|&c| rs.columns[c].name.clone()).collect();
-                        let (rrows, _) = scan_join_input(db, &rs, &a, None, &keep)?;
+                        let (rrows, _) = scan_join_input(db, &rs, &a, Vec::new(), &mut Vec::new(), &keep)?;
                         let rrows = rrows.into_iter().map(|r| r.values).collect();
                         (a, cnames, rrows)
                     }
@@ -6754,7 +6805,7 @@ fn execute_select_with_ctes(
         let mut on_parts = Vec::new();
         split_and_conjuncts(&join.on, &mut on_parts);
         let mut equi_pairs: Vec<(usize, usize)> = Vec::new();
-        let mut residual_on: Vec<&Expr> = Vec::new();
+        let mut residual_on: Vec<Expr> = Vec::new();
         for part in on_parts {
             let mut matched_eq = None;
             if let Expr::Binary {
@@ -6790,10 +6841,11 @@ fn execute_select_with_ctes(
             if let Some(pair) = matched_eq {
                 equi_pairs.push(pair);
             } else {
-                residual_on.push(part);
+                residual_on.push(part.clone());
             }
         }
 
+        let residual_on = combine_and_exprs(residual_on);
         let mut joined = HeldRows::new(db.memory());
         if !equi_pairs.is_empty() {
             plan_notes.push(format!(
@@ -6835,20 +6887,10 @@ fn execute_select_with_ctes(
                                 let mut combined = Vec::with_capacity(left_width + right_width);
                                 combined.extend_from_slice(&lvals);
                                 combined.extend_from_slice(rrow);
-                                let mut ok = true;
-                                for res_expr in &residual_on {
-                                    if value_to_bool(eval_expr_ctx(
-                                        res_expr,
-                                        &eval_schema,
-                                        Some(&combined),
-                                        None,
-                                        None,
-                                    )?)? != Some(true)
-                                    {
-                                        ok = false;
-                                        break;
-                                    }
-                                }
+                                let ok = match &residual_on {
+                                    Some(on) => keeps_row(on, &eval_schema, &combined, None)?,
+                                    None => true,
+                                };
                                 if ok {
                                     joined.push(combined)?;
                                     matched_any = true;
@@ -6877,14 +6919,7 @@ fn execute_select_with_ctes(
                     let mut combined = Vec::with_capacity(left_width + right_width);
                     combined.extend_from_slice(&lvals);
                     combined.extend_from_slice(rrow);
-                    if value_to_bool(eval_expr_ctx(
-                        &join.on,
-                        &eval_schema,
-                        Some(&combined),
-                        None,
-                        None,
-                    )?)? == Some(true)
-                    {
+                    if keeps_row(&join.on, &eval_schema, &combined, None)? {
                         joined.push(combined)?;
                         matched_any = true;
                     }
@@ -6915,9 +6950,7 @@ fn execute_select_with_ctes(
     if let Some(ref w) = effective_post_where {
         let mut filtered = Vec::with_capacity(rows.len());
         for (rid, vals) in rows {
-            if value_to_bool(eval_expr_ctx(w, &eval_schema, Some(&vals), rid, None)?)?
-                == Some(true)
-            {
+            if keeps_row(w, &eval_schema, &vals, rid)? {
                 filtered.push((rid, vals));
             }
         }

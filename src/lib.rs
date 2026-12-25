@@ -32,6 +32,7 @@ pub mod sql;
 pub mod sqlite_import;
 pub mod storage;
 mod stored_size;
+mod top_rows;
 pub mod types;
 mod vacuum;
 pub mod vector;
@@ -54,6 +55,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
+use crate::aggregate::Plan;
 use crate::cache::PageCache;
 use crate::index::{
     cmp_key_tuple, hash_key_tuple, hash_value, BTreeLeafEntry, BTreeScanSpec, IndexBlockCache,
@@ -65,7 +67,7 @@ use crate::parallel::ParallelPool;
 use crate::pax::{encode_pax_page, CompressionProfile, DEFAULT_PAGE_ROWS};
 use crate::shared::{HotRows, Shared};
 use crate::sql::{
-    eval_bool, eval_bool_fast, eval_expr_fast, execute_statement, extract_column_predicates,
+    eval_bool, eval_expr_fast, execute_statement, extract_column_predicates, keeps_row,
     format_expr, page_might_match, parse_expr_str, parse_sql, parse_sql_with_params,
     ColumnPredicates, EvalSchema, Expr,
 };
@@ -4367,7 +4369,17 @@ impl Database {
             }
         }
 
-        Ok(Some((group_table.into_groups(), metrics)))
+        let groups = group_table.into_groups();
+        let int_sum = |(agg, kind): (usize, &VecAggKind)| match kind {
+            VecAggKind::Sum(c) if schema.columns[*c].col_type == types::ColumnType::Integer => Some(agg),
+            _ => None,
+        };
+        let int_sums: Vec<usize> = agg_kinds.iter().enumerate().filter_map(int_sum).collect();
+        let overflowed = |aggs: &[Value]| int_sums.iter().any(|&agg| matches!(aggs[agg], Value::Real(_)));
+        if !int_sums.is_empty() && groups.iter().any(|(_, aggs)| overflowed(aggs)) {
+            return Err(vector::integer_overflow());
+        }
+        Ok(Some((groups, metrics)))
     }
 
     /// Ultra-fast zero-clone indexed point lookup (supports both Hash and B-Tree indexes!).
@@ -4715,6 +4727,7 @@ impl Database {
             candidate_pages.push((p_i, slot_filter));
         }
 
+        let typed = where_clause.and_then(|e| Plan::for_filter(self, &schema, eff_alias, e));
         let use_cache_fill = where_clause.is_some()
             && (allowed_locs.is_some()
                 || candidate_pages.len() * 2 < pages.len().max(1)
@@ -4770,6 +4783,7 @@ impl Database {
                         if let Some(expr) = where_clause {
                             local.extend(scan::matching_rows(
                                 expr,
+                                typed.as_ref(),
                                 es_ref,
                                 schema_ref,
                                 page_meta,
@@ -4811,7 +4825,7 @@ impl Database {
                             }
                             if let Some(row) = cached_rows.get(slot as usize) {
                                 if let Some(expr) = where_clause {
-                                    if eval_bool_fast(expr, &eval_schema, row)? != Some(true) {
+                                    if !keeps_row(expr, &eval_schema, &row.values, Some(row.rowid))? {
                                         continue;
                                     }
                                 }
@@ -4824,7 +4838,7 @@ impl Database {
                                 continue;
                             }
                             if let Some(expr) = where_clause {
-                                if eval_bool_fast(expr, &eval_schema, row)? != Some(true) {
+                                if !keeps_row(expr, &eval_schema, &row.values, Some(row.rowid))? {
                                     continue;
                                 }
                             }
@@ -4838,6 +4852,7 @@ impl Database {
                     let storage = &mut self.storage;
                     results.extend(scan::matching_rows(
                         expr,
+                        typed.as_ref(),
                         &eval_schema,
                         &schema,
                         page_meta,
@@ -4862,7 +4877,7 @@ impl Database {
                         }
                         if let Some(row) = page_rows.get(slot as usize) {
                             if let Some(expr) = where_clause {
-                                if eval_bool_fast(expr, &eval_schema, row)? != Some(true) {
+                                if !keeps_row(expr, &eval_schema, &row.values, Some(row.rowid))? {
                                     continue;
                                 }
                             }
@@ -4875,7 +4890,7 @@ impl Database {
                             continue;
                         }
                         if let Some(expr) = where_clause {
-                            if eval_bool_fast(expr, &eval_schema, &row)? != Some(true) {
+                            if !keeps_row(expr, &eval_schema, &row.values, Some(row.rowid))? {
                                 continue;
                             }
                         }
@@ -4888,7 +4903,7 @@ impl Database {
         if let Some(hot) = self.hot_buffers.get(&key) {
             for row in hot.iter() {
                 if let Some(expr) = where_clause {
-                    if eval_bool_fast(expr, &eval_schema, row)? != Some(true) {
+                    if !keeps_row(expr, &eval_schema, &row.values, Some(row.rowid))? {
                         continue;
                     }
                 }

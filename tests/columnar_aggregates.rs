@@ -657,8 +657,6 @@ fn errors_come_from_the_row_path() {
         "SELECT COUNT(DISTINCT g) FROM t WHERE -d = 1",
         "SELECT COUNT(DISTINCT g) FROM t ORDER BY missing",
         "SELECT COUNT(DISTINCT g) FROM t WHERE g > 0 AND big / -1 > 0",
-        // The left side is NULL and not false, so the row path evaluates the right side too.
-        "SELECT COUNT(DISTINCT g) FROM t WHERE NULL AND big / -1 > 0",
     ] {
         assert!(!check(&mut db, sql), "{sql}");
     }
@@ -670,6 +668,11 @@ fn errors_come_from_the_row_path() {
     assert!(check(
         &mut db,
         "SELECT SUM(big / -1), COUNT(DISTINCT g) FROM t WHERE g = 0"
+    ));
+    // The other side removes the row that fails.
+    assert!(check(
+        &mut db,
+        "SELECT COUNT(DISTINCT g) FROM t WHERE NULL AND big / -1 > 0"
     ));
 }
 

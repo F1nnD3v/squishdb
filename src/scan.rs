@@ -2,10 +2,11 @@
 
 use std::fs::File;
 
-use crate::sql::{collect_expr_columns, eval_bool_fast, EvalSchema, Expr};
+use crate::aggregate::Plan;
+use crate::sql::{collect_expr_columns, keeps_row, EvalSchema, Expr};
 use crate::storage::{read_pax_page_from_file, PageMeta};
 use crate::types::{ColumnType, Error, Result, Row, TableSchema, Value};
-use crate::vector::{ColumnBatch, ColumnVector};
+use crate::vector::ColumnBatch;
 use crate::Database;
 
 /// Limit on the estimated decoded size of the pages read ahead by one scan.
@@ -32,9 +33,11 @@ pub(crate) fn decoded_bytes(
 /// The live rows of a page for which `filter` is true, with the columns in `needed`.
 ///
 /// Reads the columns of the filter first, and the others only if some row matches. `read` returns
-/// the given columns, with rowids if the second argument is true.
+/// the given columns, with rowids if the second argument is true. `typed` tests a page column by
+/// column, and is `None` if the filter needs the row path.
 pub(crate) fn matching_rows(
     filter: &Expr,
+    typed: Option<&Plan>,
     names: &EvalSchema,
     schema: &TableSchema,
     meta: &PageMeta,
@@ -50,43 +53,25 @@ pub(crate) fn matching_rows(
         batch.columns[col].as_ref().map_or(Value::Null, |v| v.get_value(slot))
     };
 
-    // A filter on one dictionary column gives the same answer for rows with the same code, unless
-    // it also reads the rowid.
-    let mut answers: Vec<Option<bool>> = Vec::new();
-    let mut codes: Option<&[u32]> = None;
-    if let [col] = tested[..] {
-        if let Some(ColumnVector::DictText { dict, codes: c, valid: None }) = &batch.columns[col] {
-            if !format!("{:?}", filter).to_ascii_lowercase().contains("rowid") {
-                answers = vec![None; dict.len()];
-                codes = Some(c);
-            }
-        }
-    }
-    let mut row = Row { rowid: 0, values: vec![Value::Null; count] };
-    let mut slots: Vec<usize> = Vec::new();
-    for slot in 0..batch.row_count {
-        if meta.is_deleted(slot as u32) {
-            continue;
-        }
-        let answer = codes.and_then(|codes| answers.get_mut(codes[slot] as usize));
-        let keep = match answer {
-            Some(Some(known)) => *known,
-            answer => {
+    let slots = match typed.map(|plan| plan.prepare(&mut batch, &meta.deleted_slots)) {
+        Some(Ok(slots)) => slots,
+        // One row at a time decides whether the statement fails.
+        None | Some(Err(Error::Sql(_))) => {
+            let mut row = Row { rowid: 0, values: vec![Value::Null; count] };
+            let mut slots = Vec::new();
+            for slot in (0..batch.row_count).filter(|&slot| !meta.is_deleted(slot as u32)) {
                 row.rowid = batch.rowids[slot];
                 for &col in &tested {
                     row.values[col] = value(&batch, col, slot);
                 }
-                let keep = eval_bool_fast(filter, names, &row)? == Some(true);
-                if let Some(answer) = answer {
-                    *answer = Some(keep);
+                if keeps_row(filter, names, &row.values, Some(row.rowid))? {
+                    slots.push(slot);
                 }
-                keep
             }
-        };
-        if keep {
-            slots.push(slot);
+            slots
         }
-    }
+        Some(Err(err)) => return Err(err),
+    };
     if slots.is_empty() {
         return Ok(Vec::new());
     }

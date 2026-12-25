@@ -579,6 +579,16 @@ assert_eq!(report.outcome(), squishdb::CheckOutcome::Verified);
 | `TEXT`, `VARCHAR`, `CHAR`, `STRING`, `CLOB` | UTF-8 `String` | Escape single quotes as `''` |
 | `BLOB`, `BYTES`, `BINARY`, `VARBINARY` | `Vec<u8>` | Hex literals like `X'DEADBEEF'` |
 
+#### Integer overflow
+
+INTEGER arithmetic never wraps. `+`, `-`, `*`, `/` and unary minus fail with an `integer overflow` error if the result does not fit in 64 bits. SQLite returns a rounded REAL there. For a rounded result in SquishDB, make one side a REAL, as in `CAST(a AS REAL) * b`.
+
+- `SUM` over integers fails only if the exact total does not fit. Partial sums may leave the range and come back, so row order does not matter. A running `SUM(...) OVER (ORDER BY ...)` fails if one of its rows has a total that does not fit.
+- `AVG` adds REAL values, so it rounds and never overflows. An expression inside it can, as in `AVG(a + 1)`.
+- An expression in the `SELECT` list, `GROUP BY`, `ORDER BY` or an aggregate fails only for rows that `WHERE` keeps. NULL operands give NULL, and a `CASE` branch that is not taken is not computed.
+- In `WHERE`, a condition that fails does not matter for a row that another condition joined with `AND` removes, in either order. The same holds for `OR` if another condition is true.
+- An `UPDATE`, `INSERT` or `DELETE` that fails changes no rows. An open transaction stays open and keeps its earlier changes.
+
 ### DDL
 
 ```sql
@@ -735,12 +745,13 @@ The limit counts estimated bytes of live data, not the process. Resident memory 
 | Imports, `bulk_insert` | Writes shorter pages. Error if the index entries do not fit | 64 MiB of rows, plus index entries |
 | `VACUUM`, `Database::apply_optimize` | Smaller sort buffers and more sort files. Error if one page is above the limit | [64 MiB per sort](#vacuum-memory-and-disk-space) |
 | `GROUP BY` and aggregates on one table | Error if the groups or the values of `COUNT(DISTINCT)` do not fit | Grows with the groups and those values |
-| Joins, `ORDER BY`, `SELECT DISTINCT`, aggregates over a join, `COUNT(DISTINCT)` of a BLOB, windows, CTEs, subqueries | Error if their rows do not fit | Grows with the rows |
+| `ORDER BY` with `LIMIT` on one table | Error if the first rows do not fit | Grows with `LIMIT` plus `OFFSET` |
+| Joins, other `ORDER BY` queries, `SELECT DISTINCT`, aggregates over a join, `COUNT(DISTINCT)` of a BLOB, windows, CTEs, subqueries | Error if their rows do not fit | Grows with the rows |
 | `UPDATE`, `DELETE` | Error if the changed rows do not fit | Grows with the changed rows |
 | Transactions, savepoints | Error in the statement that passes the limit | Grows with the written rows |
 | `CREATE INDEX` | Error if the entries do not fit | Grows with the rows |
 
-Queries do not spill to disk. `LIMIT` cuts the result after the scan, so it does not reduce the memory of the scan. A range in `WHERE` does if the table is sorted by that column, such as a `CLUSTER BY` column or a timestamp in insert order, because SquishDB then skips the pages outside the range.
+Queries do not spill to disk. `LIMIT` cuts the result after the scan, so it does not reduce the memory of the scan. `ORDER BY` with `LIMIT` on one table is an exception if `EXPLAIN` shows `TOP`. It keeps the sort keys of at most twice as many rows as `LIMIT` plus `OFFSET`, or 64, for each worker, and reads the other columns for the rows of the result. A range in `WHERE` does if the table is sorted by that column, such as a `CLUSTER BY` column or a timestamp in insert order, because SquishDB then skips the pages outside the range.
 
 Outside the limit:
 

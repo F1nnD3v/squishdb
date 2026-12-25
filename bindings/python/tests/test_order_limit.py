@@ -24,6 +24,10 @@ class TestOrderLimit(unittest.TestCase):
                 (k, keep(5, n % 9 - 3), keep(6, bigs[n % 4]), keep(7, reals[n // 4 % 4]), keep(8, texts[n % 5]), keep(9, f"u{n % 400}"))
             )
         queries = [f"SELECT id, r, d FROM t ORDER BY {order} {limit}" for order in ROWS for limit in LIMITS]
+        for where in ("", "WHERE i > 0", "WHERE d IN ('a', 'new') OR big IS NULL", "WHERE i * 2 > 1 AND r < 1"):
+            for order in ["id DESC", "i DESC, r, id", "u DESC, d, id", "later, big DESC, id", "r * 2, id", "x DESC, id"]:
+                head = f"SELECT *, i / 2 AS half, d AS x FROM t {where} ORDER BY {order}"
+                queries += [f"{head} {limit}" for limit in LIMITS]
         for key in GROUPS:
             for order in ORDERS:
                 for having in ("", "HAVING c > 1", "HAVING c <= 1"):

@@ -19,7 +19,7 @@ use crate::sql::{
 };
 use crate::storage::{read_pax_batch_from_file, PageMeta};
 use crate::types::{ColumnType, Error, Result, TableSchema, Value};
-use crate::vector::{ColumnBatch, ColumnVector, StrGroupMap, VecAggCol, VecAggKind};
+use crate::vector::{integer_overflow, ColumnBatch, ColumnVector, StrGroupMap, VecAggCol, VecAggKind};
 use crate::{Database, ScanMetrics};
 
 /// Integers up to this size convert to `f64` and add up without rounding.
@@ -36,20 +36,17 @@ enum AggPlan {
 }
 
 /// Columns are numbered as in the table. Computed columns follow them.
-struct Plan<'a> {
-    schema: &'a TableSchema,
+pub(crate) struct Plan<'a> {
+    pub(crate) schema: &'a TableSchema,
     now: Option<std::time::SystemTime>,
-    filter: Option<Expr>,
-    /// The row path evaluates some conditions that `filter` can skip, so an error needs every row
-    /// to go through the same steps.
-    filter_may_fail: bool,
+    pub(crate) filter: Option<Expr>,
     computed: Vec<(Expr, ColumnType)>,
     keys: Vec<usize>,
     aggs: Vec<AggPlan>,
     /// Debug text of the expressions behind `keys` and `aggs`, to find equal ones.
     key_names: Vec<String>,
     agg_names: Vec<String>,
-    needed: Vec<bool>,
+    pub(crate) needed: Vec<bool>,
 }
 
 /// Rebuilds `expr` with `f` applied to each child. `None` for aggregates, windows and subqueries.
@@ -116,7 +113,7 @@ fn column(name: String) -> Expr {
 
 /// Rewrites every column to its name in the schema, without the table alias. `None` if the
 /// expression has a part that a row of this table cannot answer alone.
-fn canonical(expr: &Expr, schema: &TableSchema, alias: &str) -> Option<Expr> {
+pub(crate) fn canonical(expr: &Expr, schema: &TableSchema, alias: &str) -> Option<Expr> {
     if let Expr::Column { table, name } = expr {
         let idx = schema
             .col_index(name)
@@ -166,18 +163,15 @@ fn static_type(expr: &Expr, schema: &TableSchema) -> Option<ColumnType> {
     }
 }
 
-/// Whether evaluating a canonical expression can end in an error.
-fn may_fail(expr: &Expr, schema: &TableSchema) -> bool {
+/// Whether evaluating an expression over the columns of one table can end in an error.
+pub(crate) fn may_fail(expr: &Expr, schema: &TableSchema) -> bool {
     match expr {
-        Expr::UnaryNeg(_) | Expr::Function { .. } | Expr::Binary { op: BinOp::Div, .. } => {
-            return true
-        }
-        Expr::Binary {
-            op: BinOp::Add | BinOp::Sub | BinOp::Mul,
+        Expr::Function { .. } => return true,
+        Expr::UnaryNeg(_)
+        | Expr::Binary {
+            op: BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div,
             ..
-        } if static_type(expr, schema).is_none() => {
-            return true;
-        }
+        } if static_type(expr, schema) != Some(ColumnType::Real) => return true,
         _ => {}
     }
     let mut found = false;
@@ -189,8 +183,46 @@ fn may_fail(expr: &Expr, schema: &TableSchema) -> bool {
 }
 
 impl<'a> Plan<'a> {
+    pub(crate) fn new(db: &Database, schema: &'a TableSchema) -> Self {
+        Plan {
+            schema,
+            now: db.stmt_now(),
+            filter: None,
+            computed: Vec::new(),
+            keys: Vec::new(),
+            aggs: Vec::new(),
+            key_names: Vec::new(),
+            agg_names: Vec::new(),
+            needed: vec![false; schema.columns.len()],
+        }
+    }
+
+    /// Only a filter over the columns of one table. `None` if the row path has to test it.
+    pub(crate) fn for_filter(db: &Database, schema: &'a TableSchema, alias: &str, expr: &Expr) -> Option<Self> {
+        let filter = Some(canonical(expr, schema, alias)?);
+        Some(Plan { filter, ..Plan::new(db, schema) })
+    }
+
+    /// Takes the WHERE clause. False if the row path has to run it.
+    pub(crate) fn set_filter(&mut self, db: &Database, sel: &SelectStmt, alias: &str) -> Result<bool> {
+        let Some(expr) = &sel.where_clause else {
+            return Ok(true);
+        };
+        let Some(filter) = canonical(expr, self.schema, alias) else {
+            return Ok(false);
+        };
+        // An index reads fewer pages.
+        let plan = db.match_index_plan(&self.schema.name, &extract_column_predicates(expr));
+        if plan.is_some() {
+            return Ok(false);
+        }
+        collect_expr_columns(&filter, self.schema, &mut self.needed)?;
+        self.filter = Some(filter);
+        Ok(true)
+    }
+
     /// Number of the column that holds `expr`, which must be canonical.
-    fn slot(&mut self, expr: &Expr) -> Option<(usize, ColumnType)> {
+    pub(crate) fn slot(&mut self, expr: &Expr) -> Option<(usize, ColumnType)> {
         let t = static_type(expr, self.schema)?;
         collect_expr_columns(expr, self.schema, &mut self.needed).ok()?;
         if let Expr::Column { name, .. } = expr {
@@ -330,7 +362,7 @@ impl<T: Copy> Operand<'_, T> {
         }
     }
 
-    fn zip<U: Copy>(&self, other: &Self, n: usize, f: impl Fn(T, T) -> U) -> Vec<U> {
+    fn zip<U: Copy>(&self, other: &Self, n: usize, mut f: impl FnMut(T, T) -> U) -> Vec<U> {
         match (self, other) {
             (Operand::Rows(a), Operand::Rows(b)) => {
                 a.iter().zip(b.iter()).map(|(&x, &y)| f(x, y)).collect()
@@ -628,7 +660,8 @@ impl Plan<'_> {
             .collect()
     }
 
-    /// Column, literal and arithmetic on them, for every row of the batch. `None` for the rest.
+    /// Column, literal and arithmetic on them, for every row of the batch. `None` for the rest, and
+    /// if some row overflows, because it may be a deleted, filtered or NULL one.
     fn numbers<'b>(
         &self,
         expr: &Expr,
@@ -668,20 +701,27 @@ impl Plan<'_> {
                 let mut valid = both(a_valid, b_valid);
                 let out = match (a, b) {
                     (Numbers::Int(a), Numbers::Int(b)) => {
-                        Numbers::Int(Operand::Rows(Cow::Owned(match op {
-                            BinOp::Add => a.zip(&b, n, i64::wrapping_add),
-                            BinOp::Sub => a.zip(&b, n, i64::wrapping_sub),
-                            BinOp::Mul => a.zip(&b, n, i64::wrapping_mul),
+                        let mut overflows = false;
+                        let mut check = |(v, overflow): (i64, bool)| {
+                            overflows |= overflow;
+                            v
+                        };
+                        let out = match op {
+                            BinOp::Add => a.zip(&b, n, |x, y| check(x.overflowing_add(y))),
+                            BinOp::Sub => a.zip(&b, n, |x, y| check(x.overflowing_sub(y))),
+                            BinOp::Mul => a.zip(&b, n, |x, y| check(x.overflowing_mul(y))),
                             _ => {
-                                if a.zip(&b, n, |x, y| x == i64::MIN && y == -1)
-                                    .contains(&true)
-                                {
-                                    return Err(Error::Sql("Integer overflow in division".into()));
-                                }
                                 valid = both(valid, Some(Cow::Owned(a.zip(&b, n, |_, y| y != 0))));
-                                a.zip(&b, n, |x, y| if y == 0 { 0 } else { x / y })
+                                a.zip(&b, n, |x, y| match y {
+                                    0 => 0,
+                                    _ => check(x.overflowing_div(y)),
+                                })
                             }
-                        })))
+                        };
+                        if overflows {
+                            return Ok(None);
+                        }
+                        Numbers::Int(Operand::Rows(Cow::Owned(out)))
                     }
                     (a, b) => {
                         let real = |x: Numbers<'b>| match x {
@@ -748,17 +788,13 @@ impl Plan<'_> {
     }
 
     /// Filters a batch and adds the computed columns to it. Returns the rows to aggregate.
-    fn prepare(&self, batch: &mut ColumnBatch, deleted: &[u32]) -> Result<Vec<usize>> {
+    pub(crate) fn prepare(&self, batch: &mut ColumnBatch, deleted: &[u32]) -> Result<Vec<usize>> {
         let mut sel: Vec<usize> = (0..batch.row_count).collect();
         if !deleted.is_empty() {
             sel.retain(|&row| deleted.binary_search(&(row as u32)).is_err());
         }
         if let Some(filter) = &self.filter {
-            sel = if self.filter_may_fail {
-                self.filter_rows(filter, batch, sel)?
-            } else {
-                self.filter(filter, batch, sel)?
-            };
+            sel = self.filter(filter, batch, sel)?;
         }
         if !sel.is_empty() {
             for (expr, t) in &self.computed {
@@ -1271,22 +1307,15 @@ fn run(
     schema: &TableSchema,
     alias: &str,
 ) -> Result<Option<(Vec<String>, Vec<Vec<Value>>, String)>> {
-    let mut plan = Plan {
-        schema,
-        now: db.stmt_now(),
-        filter: None,
-        filter_may_fail: false,
-        computed: Vec::new(),
-        keys: Vec::new(),
-        aggs: Vec::new(),
-        key_names: Vec::new(),
-        agg_names: Vec::new(),
-        needed: vec![false; schema.columns.len()],
-    };
+    let mut plan = Plan::new(db, schema);
     let Some((items, having, order)) = compile(db, &mut plan, sel, alias)? else {
         return Ok(None);
     };
     let (groups, metrics) = db.aggregate(&plan, plan.filter.as_ref())?;
+    let overflowed = |agg: &AggState| matches!(agg, AggState::Plain(_, col) if col.overflowed());
+    if groups.aggs.iter().any(overflowed) {
+        return Err(integer_overflow());
+    }
 
     let slots = plan.keys.len() + plan.aggs.len();
     let names: Vec<String> = (0..plan.keys.len())
@@ -1429,20 +1458,8 @@ fn compile(
         return Ok(None);
     }
     let names = EvalSchema::from_single(alias, schema);
-    if let Some(expr) = &sel.where_clause {
-        let Some(filter) = canonical(expr, schema, alias) else {
-            return Ok(None);
-        };
-        // An index reads fewer pages.
-        if db
-            .match_index_plan(&schema.name, &extract_column_predicates(expr))
-            .is_some()
-        {
-            return Ok(None);
-        }
-        collect_expr_columns(&filter, schema, &mut plan.needed)?;
-        plan.filter_may_fail = may_fail(&filter, schema);
-        plan.filter = Some(filter);
+    if !plan.set_filter(db, sel, alias)? {
+        return Ok(None);
     }
     for expr in &sel.group_by {
         let resolved = substitute_select_aliases(expr, &sel.items, &names, false)?;

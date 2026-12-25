@@ -72,7 +72,7 @@ fn assert_limited<T: std::fmt::Debug>(res: Result<T, Error>, what: &str) {
 /// Every operator that keeps rows, keys or groups.
 const HUNGRY: &[&str] = &[
     "SELECT * FROM t",
-    "SELECT * FROM t ORDER BY pad DESC LIMIT 3",
+    "SELECT * FROM t ORDER BY pad DESC LIMIT 3000",
     "SELECT DISTINCT name FROM t ORDER BY name",
     "SELECT name, COUNT(*) AS n FROM t GROUP BY name ORDER BY name",
     "SELECT name, k, MAX(pad) FROM t GROUP BY name, k ORDER BY name",
@@ -115,9 +115,10 @@ fn a_query_is_complete_or_an_error() {
             db.set_memory_limit(Some(100_000));
             assert_limited(rows(&mut db, sql), sql);
         }
-        // Few groups and pruned scans need one page at a time, whatever the table size.
+        // Few groups, the first rows of an order and pruned scans need one page at a time, whatever the table size.
         db.set_memory_limit(Some(400_000));
         assert_eq!(rows(&mut db, "SELECT k, COUNT(*), MAX(id) FROM t GROUP BY k").unwrap().len(), 10);
+        assert_eq!(rows(&mut db, "SELECT * FROM t ORDER BY pad DESC LIMIT 3").unwrap().len(), 3);
         assert_eq!(rows(&mut db, "SELECT * FROM t WHERE id >= 100 AND id < 200").unwrap().len(), 100);
         assert_eq!(rows(&mut db, "SELECT id FROM t WHERE name = 'name17'").unwrap().len(), 1);
     }
