@@ -117,7 +117,7 @@ jobs:
           STAGE="squishdb-${GITHUB_REF_NAME}-${{ matrix.target }}"
           OUT="$(mktemp -d)"
           if [ "${{ matrix.archive }}" = zip ]; then
-            unzip -q "dist/${STAGE}.zip" -d "$OUT"
+            python -m zipfile -e "dist/${STAGE}.zip" "$OUT"
           else
             tar -xzf "dist/${STAGE}.tar.gz" -C "$OUT"
           fi
