@@ -6012,10 +6012,11 @@ fn execute_select_with_ctes(
                                 found_rows.truncate(lim);
                             }
                             let plan = format!(
-                                "FAST INDEXED POINT LOOKUP '{}' | total_pages={} | pruned: index={} | scanned={} (cache_hits={}, idx_blocks={}){}",
+                                "FAST INDEXED POINT LOOKUP '{}' | total_pages={} | pruned: index={} zonemap={} | scanned={} (cache_hits={}, idx_blocks={}){}",
                                 base_schema.name,
                                 m.total_pages,
                                 m.pruned_by_index,
+                                m.pruned_by_zonemap,
                                 m.pages_scanned,
                                 m.cache_hits,
                                 m.index_blocks_read,
