@@ -110,5 +110,30 @@
     "sha256": {
       "v0.5.0-alpha.3-page64.sqdb": "d52ee4fd07fcd10b7899a3bf9c4341c604b8cf8c7a5a4508f0108d2990d7c8d3"
     }
+  },
+  "v0.6.0-alpha.1": {
+    "writer": {
+      "release": "v0.6.0-alpha.1",
+      "archive_sha256": "a1743b7a7abb664c1fea5f345bc0e536ce093099f3400bc70c2b9d7c5d57ab3a"
+    },
+    "format": 5,
+    "event_rows_loaded": 4200,
+    "page_rows": 4096,
+    "sha256": {
+      "v0.6.0-alpha.1.sqdb": "94102d255d68463cca7f6fa6894da08382960b8a7abfb114c5fabb3f99360ec5"
+    }
+  },
+  "v0.6.0-alpha.1-wal": {
+    "writer": {
+      "release": "v0.6.0-alpha.1",
+      "archive_sha256": "a1743b7a7abb664c1fea5f345bc0e536ce093099f3400bc70c2b9d7c5d57ab3a"
+    },
+    "format": 5,
+    "event_rows_loaded": 200,
+    "page_rows": 4096,
+    "sha256": {
+      "v0.6.0-alpha.1-wal.sqdb": "07d99c883c783e42d98105a7183ec736914d7b1fa3674c195cf7d45c461f3256",
+      "v0.6.0-alpha.1-wal.sqdb-wal": "f5034112ac137f3279cd5c69174470a04b7d3b87a0e1643e25eb534ff57a3564"
+    }
   }
 }

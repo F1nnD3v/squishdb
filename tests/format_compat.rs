@@ -29,6 +29,8 @@ const FIXTURES: &[Fixture] = &[
     fixture("v0.5.0-alpha.3", 5, 4200),
     fixture("v0.5.0-alpha.3-wal", 5, 200),
     fixture("v0.5.0-alpha.3-page64", 5, 200),
+    fixture("v0.6.0-alpha.1", 5, 4200),
+    fixture("v0.6.0-alpha.1-wal", 5, 200),
 ];
 
 const SLOT: usize = SUPERBLOCK_SIZE as usize;
@@ -507,7 +509,8 @@ fn unknown_formats_and_tags_are_refused_without_changes() {
 fn unknown_page_codec_fails_the_query() {
     let dir = Dir::new("page_codec");
     let path = dir.db();
-    let f = FIXTURES.last().unwrap();
+    // Its pages have fewer than 128 rows, so the row count below takes one byte.
+    let f = FIXTURES.iter().find(|f| f.name == "v0.5.0-alpha.3-page64").unwrap();
     let mut img = Image::of(f);
     img.write(&path);
     let (_, catalog) = StorageFile::open_readonly(&path).unwrap();

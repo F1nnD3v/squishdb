@@ -37,6 +37,7 @@ RELEASES = {
     "v0.5.0-alpha.1": "c501f5043d1dff9dc1296e675bc9909b7d9136504e083ac2789957b964b79ba1",
     "v0.5.0-alpha.2": "61d05b6e10ae2ad44abf1b151e1f9378924ee3e33a39277e77a19b701b434f63",
     "v0.5.0-alpha.3": "f96cc36083ad36cda10be9fb60c205e69c5dcf1742976ce7ad559d3b19e81cfa",
+    "v0.6.0-alpha.1": "a1743b7a7abb664c1fea5f345bc0e536ce093099f3400bc70c2b9d7c5d57ab3a",
 }
 # No binary was published for format v4, so its writer is built from the first public commit.
 V4_NAME = "v0.4.0-alpha.1"
