@@ -6,6 +6,7 @@ use crate::aggregate::{may_fail, try_aggregate};
 use crate::join_stats::distinct_keys;
 use crate::pax::ColumnZoneMap;
 use crate::memory::{parse_limit, value_rows_bytes, values_bytes, HeldRows, HASH_ENTRY_BYTES};
+use crate::top_rows::try_top_rows;
 use crate::types::{
     CheckConstraint, ColumnDef, ColumnType, Error, FkAction, ForeignKeyDef, Result, Row,
     TableSchema, Value,
@@ -6027,6 +6028,11 @@ fn execute_select_with_ctes(
                 return Ok(res);
             }
             if let Some(res) = try_aggregate(db, &sel_eff, base_schema, base_alias)? {
+                return Ok(res);
+            }
+        }
+        if !has_agg {
+            if let Some(res) = try_top_rows(db, &sel_eff, base_schema, base_alias)? {
                 return Ok(res);
             }
         }

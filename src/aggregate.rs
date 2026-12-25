@@ -36,17 +36,17 @@ enum AggPlan {
 }
 
 /// Columns are numbered as in the table. Computed columns follow them.
-struct Plan<'a> {
-    schema: &'a TableSchema,
+pub(crate) struct Plan<'a> {
+    pub(crate) schema: &'a TableSchema,
     now: Option<std::time::SystemTime>,
-    filter: Option<Expr>,
+    pub(crate) filter: Option<Expr>,
     computed: Vec<(Expr, ColumnType)>,
     keys: Vec<usize>,
     aggs: Vec<AggPlan>,
     /// Debug text of the expressions behind `keys` and `aggs`, to find equal ones.
     key_names: Vec<String>,
     agg_names: Vec<String>,
-    needed: Vec<bool>,
+    pub(crate) needed: Vec<bool>,
 }
 
 /// Rebuilds `expr` with `f` applied to each child. `None` for aggregates, windows and subqueries.
@@ -113,7 +113,7 @@ fn column(name: String) -> Expr {
 
 /// Rewrites every column to its name in the schema, without the table alias. `None` if the
 /// expression has a part that a row of this table cannot answer alone.
-fn canonical(expr: &Expr, schema: &TableSchema, alias: &str) -> Option<Expr> {
+pub(crate) fn canonical(expr: &Expr, schema: &TableSchema, alias: &str) -> Option<Expr> {
     if let Expr::Column { table, name } = expr {
         let idx = schema
             .col_index(name)
@@ -183,8 +183,40 @@ pub(crate) fn may_fail(expr: &Expr, schema: &TableSchema) -> bool {
 }
 
 impl<'a> Plan<'a> {
+    pub(crate) fn new(db: &Database, schema: &'a TableSchema) -> Self {
+        Plan {
+            schema,
+            now: db.stmt_now(),
+            filter: None,
+            computed: Vec::new(),
+            keys: Vec::new(),
+            aggs: Vec::new(),
+            key_names: Vec::new(),
+            agg_names: Vec::new(),
+            needed: vec![false; schema.columns.len()],
+        }
+    }
+
+    /// Takes the WHERE clause. False if the row path has to run it.
+    pub(crate) fn set_filter(&mut self, db: &Database, sel: &SelectStmt, alias: &str) -> Result<bool> {
+        let Some(expr) = &sel.where_clause else {
+            return Ok(true);
+        };
+        let Some(filter) = canonical(expr, self.schema, alias) else {
+            return Ok(false);
+        };
+        // An index reads fewer pages.
+        let plan = db.match_index_plan(&self.schema.name, &extract_column_predicates(expr));
+        if plan.is_some() {
+            return Ok(false);
+        }
+        collect_expr_columns(&filter, self.schema, &mut self.needed)?;
+        self.filter = Some(filter);
+        Ok(true)
+    }
+
     /// Number of the column that holds `expr`, which must be canonical.
-    fn slot(&mut self, expr: &Expr) -> Option<(usize, ColumnType)> {
+    pub(crate) fn slot(&mut self, expr: &Expr) -> Option<(usize, ColumnType)> {
         let t = static_type(expr, self.schema)?;
         collect_expr_columns(expr, self.schema, &mut self.needed).ok()?;
         if let Expr::Column { name, .. } = expr {
@@ -750,7 +782,7 @@ impl Plan<'_> {
     }
 
     /// Filters a batch and adds the computed columns to it. Returns the rows to aggregate.
-    fn prepare(&self, batch: &mut ColumnBatch, deleted: &[u32]) -> Result<Vec<usize>> {
+    pub(crate) fn prepare(&self, batch: &mut ColumnBatch, deleted: &[u32]) -> Result<Vec<usize>> {
         let mut sel: Vec<usize> = (0..batch.row_count).collect();
         if !deleted.is_empty() {
             sel.retain(|&row| deleted.binary_search(&(row as u32)).is_err());
@@ -1269,17 +1301,7 @@ fn run(
     schema: &TableSchema,
     alias: &str,
 ) -> Result<Option<(Vec<String>, Vec<Vec<Value>>, String)>> {
-    let mut plan = Plan {
-        schema,
-        now: db.stmt_now(),
-        filter: None,
-        computed: Vec::new(),
-        keys: Vec::new(),
-        aggs: Vec::new(),
-        key_names: Vec::new(),
-        agg_names: Vec::new(),
-        needed: vec![false; schema.columns.len()],
-    };
+    let mut plan = Plan::new(db, schema);
     let Some((items, having, order)) = compile(db, &mut plan, sel, alias)? else {
         return Ok(None);
     };
@@ -1430,19 +1452,8 @@ fn compile(
         return Ok(None);
     }
     let names = EvalSchema::from_single(alias, schema);
-    if let Some(expr) = &sel.where_clause {
-        let Some(filter) = canonical(expr, schema, alias) else {
-            return Ok(None);
-        };
-        // An index reads fewer pages.
-        if db
-            .match_index_plan(&schema.name, &extract_column_predicates(expr))
-            .is_some()
-        {
-            return Ok(None);
-        }
-        collect_expr_columns(&filter, schema, &mut plan.needed)?;
-        plan.filter = Some(filter);
+    if !plan.set_filter(db, sel, alias)? {
+        return Ok(None);
     }
     for expr in &sel.group_by {
         let resolved = substitute_select_aliases(expr, &sel.items, &names, false)?;

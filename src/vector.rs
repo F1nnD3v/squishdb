@@ -470,7 +470,7 @@ impl ColumnVector {
 
     /// Zero-allocation ordering check against an existing `Value` (for Min/Max without cloning).
     #[inline]
-    fn cmp_value_at(&self, row: usize, other: &Value) -> std::cmp::Ordering {
+    pub(crate) fn cmp_value_at(&self, row: usize, other: &Value) -> std::cmp::Ordering {
         match (self, other) {
             (ColumnVector::Int64 { data, .. }, Value::Integer(b)) => data[row].cmp(b),
             (ColumnVector::Float64 { data, .. }, Value::Real(b)) => {
