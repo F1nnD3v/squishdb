@@ -1,4 +1,5 @@
 pub mod advise;
+mod aggregate;
 pub mod analyze;
 #[cfg(feature = "arrow")]
 pub mod arrow_io;

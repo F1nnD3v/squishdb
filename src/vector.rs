@@ -1400,7 +1400,7 @@ fn f64_sql_gt(v: f64, cur: f64) -> bool {
 }
 
 #[derive(Debug, Clone)]
-enum SumCol {
+pub(crate) enum SumCol {
     Empty(usize),
     Int {
         has: Vec<u8>,
@@ -1572,7 +1572,7 @@ impl SumCol {
 }
 
 #[derive(Debug, Clone)]
-enum MinMaxCol {
+pub(crate) enum MinMaxCol {
     Empty(usize),
     Int64 { has: Vec<u8>, val: Vec<i64> },
     Float64 { has: Vec<u8>, val: Vec<f64> },
@@ -1643,7 +1643,7 @@ impl MinMaxCol {
 }
 
 #[derive(Debug, Clone)]
-enum VecAggCol {
+pub(crate) enum VecAggCol {
     Count(Vec<i64>),
     Sum(SumCol),
     Avg { cnt: Vec<u64>, sum: Vec<f64> },
@@ -1655,7 +1655,7 @@ enum VecAggCol {
 const NULL_GID: u32 = u32::MAX;
 
 impl VecAggCol {
-    fn new(kind: VecAggKind) -> Self {
+    pub(crate) fn new(kind: VecAggKind) -> Self {
         match kind {
             VecAggKind::CountStar | VecAggKind::Count(_) => VecAggCol::Count(Vec::new()),
             VecAggKind::Sum(_) => VecAggCol::Sum(SumCol::Empty(0)),
@@ -1670,7 +1670,7 @@ impl VecAggCol {
     }
 
     #[inline]
-    fn resize_empty(&mut self, new_len: usize) {
+    pub(crate) fn resize_empty(&mut self, new_len: usize) {
         match self {
             VecAggCol::Count(c) => c.resize(new_len, 0),
             VecAggCol::Sum(s) => s.resize_empty(new_len),
@@ -1684,7 +1684,7 @@ impl VecAggCol {
     }
 
     #[inline]
-    fn finalize_at(&self, gid: usize) -> Value {
+    pub(crate) fn finalize_at(&self, gid: usize) -> Value {
         match self {
             VecAggCol::Count(c) => Value::Integer(c[gid]),
             VecAggCol::Sum(s) => s.finalize_at(gid),
@@ -1701,7 +1701,18 @@ impl VecAggCol {
         }
     }
 
-    fn update_rows(
+    /// Heap behind the values, which only MIN, MAX, FIRST and LAST have.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        match self {
+            VecAggCol::Min(MinMaxCol::General(v)) | VecAggCol::Max(MinMaxCol::General(v)) => {
+                v.iter().flatten().map(value_heap_bytes).sum()
+            }
+            VecAggCol::Timed(_, accs) => accs.iter().map(VecAggAcc::heap_bytes).sum(),
+            _ => 0,
+        }
+    }
+
+    pub(crate) fn update_rows(
         &mut self,
         kind: VecAggKind,
         batch: &ColumnBatch,
@@ -2301,7 +2312,7 @@ impl VecAggCol {
         }
     }
 
-    fn merge_from_mapped(&mut self, other: &VecAggCol, dst_gids: &[u32]) {
+    pub(crate) fn merge_from_mapped(&mut self, other: &VecAggCol, dst_gids: &[u32]) {
         match (self, other) {
             (VecAggCol::Count(dst), VecAggCol::Count(src)) => {
                 for (&sv, &dg) in src.iter().zip(dst_gids) {
@@ -2609,7 +2620,7 @@ const STR_TAG_MASK: u64 = 0xFFFF_FFFF_0000_0000;
 const STR_GID_MASK: u64 = 0x0000_0000_FFFF_FFFF;
 
 #[derive(Debug, Clone)]
-struct StrGroupMap {
+pub(crate) struct StrGroupMap {
     key_bytes: String,
     offsets: Vec<usize>,
     hashes: Vec<u64>,
@@ -2620,7 +2631,7 @@ struct StrGroupMap {
 }
 
 impl StrGroupMap {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         StrGroupMap {
             key_bytes: String::new(),
             offsets: Vec::new(),
@@ -2631,7 +2642,7 @@ impl StrGroupMap {
     }
 
     #[inline]
-    fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.hashes.len()
     }
 
@@ -2641,15 +2652,19 @@ impl StrGroupMap {
     }
 
     #[inline]
-    fn key(&self, gid: usize) -> &str {
+    pub(crate) fn key(&self, gid: usize) -> &str {
         let s = self.offsets[gid];
         let e = self.offsets[gid + 1];
         &self.key_bytes[s..e]
     }
 
     #[inline]
-    fn hash(&self, gid: usize) -> u64 {
+    pub(crate) fn hash(&self, gid: usize) -> u64 {
         self.hashes[gid]
+    }
+
+    pub(crate) fn mem_bytes(&self) -> usize {
+        self.key_bytes.len() + (self.offsets.len() + self.hashes.len() + self.slots.len()) * 8
     }
 
     fn reserve_for(&mut self, expected_total: usize, extra_bytes: usize) {
@@ -2703,13 +2718,13 @@ impl StrGroupMap {
     }
 
     #[inline]
-    fn get_or_insert(&mut self, key: &str) -> (usize, bool) {
+    pub(crate) fn get_or_insert(&mut self, key: &str) -> (usize, bool) {
         let h = fast_hash_bytes(key.as_bytes());
         self.get_or_insert_with_hash(key, h)
     }
 
     #[inline]
-    fn get_or_insert_with_hash(&mut self, key: &str, h: u64) -> (usize, bool) {
+    pub(crate) fn get_or_insert_with_hash(&mut self, key: &str, h: u64) -> (usize, bool) {
         if (self.hashes.len() + 1) * 3 > self.slots.len() * 2 {
             self.grow();
         }
@@ -3165,13 +3180,7 @@ impl VectorGroupTable {
             let single = self.null_group.iter().chain(&self.global_group);
             heap += self.int_groups.values().chain(single).map(|a| accs_heap(a)).sum::<usize>();
             for col in self.str_aggs.iter().chain(&self.int_aggs) {
-                heap += match col {
-                    VecAggCol::Min(MinMaxCol::General(v)) | VecAggCol::Max(MinMaxCol::General(v)) => {
-                        v.iter().flatten().map(value_heap_bytes).sum()
-                    }
-                    VecAggCol::Timed(_, accs) => accs_heap(accs),
-                    _ => 0,
-                };
+                heap += col.heap_bytes();
             }
         }
         groups * row + heap

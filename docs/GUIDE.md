@@ -734,8 +734,8 @@ The limit counts estimated bytes of live data, not the process. Resident memory 
 | `scan_batches`, exports | Reads ahead less. Error if one page is above the limit | About 32 MiB of pages |
 | Imports, `bulk_insert` | Writes shorter pages. Error if the index entries do not fit | 64 MiB of rows, plus index entries |
 | `VACUUM`, `Database::apply_optimize` | Smaller sort buffers and more sort files. Error if one page is above the limit | [64 MiB per sort](#vacuum-memory-and-disk-space) |
-| `GROUP BY` on one table | Error if the groups do not fit | Grows with the groups |
-| Joins, `ORDER BY`, `DISTINCT`, `COUNT(DISTINCT)`, windows, CTEs, subqueries | Error if their rows do not fit | Grows with the rows |
+| `GROUP BY` and aggregates on one table | Error if the groups or the values of `COUNT(DISTINCT)` do not fit | Grows with the groups and those values |
+| Joins, `ORDER BY`, `SELECT DISTINCT`, aggregates over a join, `COUNT(DISTINCT)` of a BLOB, windows, CTEs, subqueries | Error if their rows do not fit | Grows with the rows |
 | `UPDATE`, `DELETE` | Error if the changed rows do not fit | Grows with the changed rows |
 | Transactions, savepoints | Error in the statement that passes the limit | Grows with the written rows |
 | `CREATE INDEX` | Error if the entries do not fit | Grows with the rows |
@@ -917,4 +917,4 @@ python3 benchmarks/test_latency.py
 
 **Slow single-row `INSERT` loop.** With `sync_wal = true`, each auto-commit insert waits for a disk fsync (a median of 7,003 rows/sec in our [throughput report](benchmarks/throughput_results.json), on a volume that skips disk cache flushes). Wrap loops in `BEGIN; ... COMMIT;`, or call `insert_batch` or `bulk_insert`.
 
-**Verifying index or vectorized execution.** Prefix any `SELECT` with `EXPLAIN` to see whether SquishDB used the metadata `COUNT(*)` path, vectorized `GROUP BY`, paged secondary index lookup, zone-map pruning, or Bloom pruning.
+**Verifying index or vectorized execution.** Prefix any `SELECT` with `EXPLAIN` to see whether SquishDB used the metadata `COUNT(*)` path, vectorized `GROUP BY`, a columnar hash aggregate, paged secondary index lookup, zone-map pruning, or Bloom pruning.
