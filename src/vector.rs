@@ -599,12 +599,37 @@ pub fn eval_time_bucket_i64(ts: i64, width: i64) -> Result<i64> {
         .ok_or_else(|| Error::Sql(format!("TIME_BUCKET result for {} is out of range", ts)))
 }
 
+#[cold]
+pub(crate) fn integer_overflow() -> Error {
+    Error::Sql("integer overflow".into())
+}
+
+/// Adds `v` to a sum that wraps. Returns the multiple of 2^64 that the exact sum has on top, if
+/// it changed.
+#[inline(always)]
+fn add_wrapping(sum: &mut i64, v: i64) -> Option<f64> {
+    let (next, wrapped) = sum.overflowing_add(v);
+    *sum = next;
+    wrapped.then(|| if v < 0 { -1.0 } else { 1.0 })
+}
+
+/// The exact sum behind a wrapped one and its multiple of 2^64.
+fn exact_sum(sum: i64, wraps: f64) -> i128 {
+    ((wraps as i128) << 64).wrapping_add(sum as i128)
+}
+
+/// The inverse of `exact_sum`.
+fn wrapped_sum(exact: i128) -> (i64, f64) {
+    let sum = exact as i64;
+    (sum, ((exact - sum as i128) >> 64) as f64)
+}
+
 #[inline]
 pub fn eval_int_arith_i64(v: i64, op: VecIntOp, rhs: i64) -> Result<i64> {
     match op {
-        VecIntOp::Add => Ok(v.wrapping_add(rhs)),
-        VecIntOp::Sub => Ok(v.wrapping_sub(rhs)),
-        VecIntOp::Mul => Ok(v.wrapping_mul(rhs)),
+        VecIntOp::Add => v.checked_add(rhs).ok_or_else(integer_overflow),
+        VecIntOp::Sub => v.checked_sub(rhs).ok_or_else(integer_overflow),
+        VecIntOp::Mul => v.checked_mul(rhs).ok_or_else(integer_overflow),
         VecIntOp::Div => {
             if rhs == 0 {
                 Err(Error::Sql("Division by zero".into()))
@@ -635,7 +660,9 @@ pub enum VecAggAcc {
     Sum {
         has_val: bool,
         is_real: bool,
+        /// Wraps on overflow.
         sum_i: i64,
+        /// The sum if `is_real`, else the multiple of 2^64 that `sum_i` lacks.
         sum_f: f64,
     },
     Avg {
@@ -699,16 +726,15 @@ impl VecAggAcc {
                 },
             ) => {
                 if *hb {
-                    let prev_ra = *ra;
+                    let (a, b) = (exact_sum(*ia, *fa), exact_sum(*ib, *fb));
                     *ha = true;
-                    *ra |= *rb;
-                    if *ra {
-                        if !prev_ra {
-                            *fa = *ia as f64;
-                        }
-                        *fa += if *rb { *fb } else { *ib as f64 };
+                    if *ra || *rb {
+                        let real = if *ra { *fa } else { a as f64 };
+                        *fa = real + if *rb { *fb } else { b as f64 };
+                        *ra = true;
+                    } else {
+                        (*ia, *fa) = wrapped_sum(a + b);
                     }
-                    *ia = ia.wrapping_add(*ib);
                 }
             }
             (VecAggAcc::Avg { cnt: ca, sum: sa }, VecAggAcc::Avg { cnt: cb, sum: sb }) => {
@@ -765,7 +791,7 @@ impl VecAggAcc {
                     match cv {
                         ColumnVector::Float64 { data, valid: None } => {
                             if *has_val && !*is_real {
-                                *sum_f = *sum_i as f64;
+                                *sum_f = exact_sum(*sum_i, *sum_f) as f64;
                             }
                             *has_val = true;
                             *is_real = true;
@@ -773,9 +799,11 @@ impl VecAggAcc {
                         }
                         ColumnVector::Int64 { data, valid: None } => {
                             *has_val = true;
-                            *sum_i = sum_i.wrapping_add(data[row]);
+                            let wraps = add_wrapping(sum_i, data[row]);
                             if *is_real {
                                 *sum_f += data[row] as f64;
+                            } else if let Some(wraps) = wraps {
+                                *sum_f += wraps;
                             }
                         }
                         ColumnVector::Float64 {
@@ -784,7 +812,7 @@ impl VecAggAcc {
                         } => {
                             if bm[row] {
                                 if *has_val && !*is_real {
-                                    *sum_f = *sum_i as f64;
+                                    *sum_f = exact_sum(*sum_i, *sum_f) as f64;
                                 }
                                 *has_val = true;
                                 *is_real = true;
@@ -797,9 +825,11 @@ impl VecAggAcc {
                         } => {
                             if bm[row] {
                                 *has_val = true;
-                                *sum_i = sum_i.wrapping_add(data[row]);
+                                let wraps = add_wrapping(sum_i, data[row]);
                                 if *is_real {
                                     *sum_f += data[row] as f64;
+                                } else if let Some(wraps) = wraps {
+                                    *sum_f += wraps;
                                 }
                             }
                         }
@@ -955,15 +985,20 @@ impl VecAggAcc {
                                 sum_f,
                             },
                             ColumnVector::Int64 { data, valid: None },
-                        ) => {
-                            let mut acc = 0i64;
+                        ) if n >= 8 => {
+                            // Two sums of 32-bit halves cannot overflow, and the loop stays
+                            // vectorized.
+                            let (mut low, mut high) = (0u64, 0i64);
                             for &v in &data[start..end] {
-                                acc = acc.wrapping_add(v);
+                                low += v as u32 as u64;
+                                high += v >> 32;
                             }
+                            let acc = ((high as i128) << 32) + low as i128;
                             *has_val = true;
-                            *sum_i = sum_i.wrapping_add(acc);
                             if *is_real {
                                 *sum_f += acc as f64;
+                            } else {
+                                (*sum_i, *sum_f) = wrapped_sum(exact_sum(*sum_i, *sum_f) + acc);
                             }
                         }
                         (
@@ -976,7 +1011,7 @@ impl VecAggAcc {
                             ColumnVector::Float64 { data, valid: None },
                         ) => {
                             if *has_val && !*is_real {
-                                *sum_f = *sum_i as f64;
+                                *sum_f = exact_sum(*sum_i, *sum_f) as f64;
                             }
                             let mut acc = 0.0f64;
                             for &v in &data[start..end] {
@@ -1345,6 +1380,7 @@ impl VecAggAcc {
         self.update_batch_range(kind, batch, 0, batch.row_count);
     }
 
+    /// The value of the aggregate. An integer SUM that does not fit in an `i64` is a REAL.
     pub fn finalize(&self) -> Value {
         match self {
             VecAggAcc::Count(c) => Value::Integer(*c),
@@ -1358,6 +1394,8 @@ impl VecAggAcc {
                     Value::Null
                 } else if *is_real {
                     Value::Real(*sum_f)
+                } else if *sum_f != 0.0 {
+                    Value::Real(exact_sum(*sum_i, *sum_f) as f64)
                 } else {
                     Value::Integer(*sum_i)
                 }
@@ -1404,7 +1442,10 @@ pub(crate) enum SumCol {
     Empty(usize),
     Int {
         has: Vec<u8>,
+        /// Wraps on overflow.
         sum: Vec<i64>,
+        /// The multiple of 2^64 that each sum lacks. Ends at the last group that has one.
+        wraps: Vec<f64>,
     },
     Real {
         has: Vec<u8>,
@@ -1414,8 +1455,17 @@ pub(crate) enum SumCol {
         has: Vec<u8>,
         is_real: Vec<u8>,
         sum_i: Vec<i64>,
+        /// As in `VecAggAcc::Sum`.
         sum_f: Vec<f64>,
     },
+}
+
+#[cold]
+fn add_wraps(wraps: &mut Vec<f64>, gid: usize, n: f64) {
+    if wraps.len() <= gid {
+        wraps.resize(gid + 1, 0.0);
+    }
+    wraps[gid] += n;
 }
 
 impl SumCol {
@@ -1423,7 +1473,7 @@ impl SumCol {
     fn resize_empty(&mut self, new_len: usize) {
         match self {
             SumCol::Empty(n) => *n = new_len,
-            SumCol::Int { has, sum } => {
+            SumCol::Int { has, sum, .. } => {
                 has.resize(new_len, 0);
                 sum.resize(new_len, 0);
             }
@@ -1452,6 +1502,7 @@ impl SumCol {
                 *self = SumCol::Int {
                     has: vec![0; len],
                     sum: vec![0; len],
+                    wraps: Vec::new(),
                 };
             }
             SumCol::Real { has, sum } => {
@@ -1482,15 +1533,17 @@ impl SumCol {
                     sum: vec![0.0; len],
                 };
             }
-            SumCol::Int { has, sum } => {
+            SumCol::Int { has, sum, wraps } => {
                 let len = has.len();
                 let has_owned = std::mem::take(has);
                 let sum_i = std::mem::take(sum);
+                let mut sum_f = std::mem::take(wraps);
+                sum_f.resize(len, 0.0);
                 *self = SumCol::Mixed {
                     has: has_owned,
                     is_real: vec![0; len],
                     sum_i,
-                    sum_f: vec![0.0; len],
+                    sum_f,
                 };
             }
             SumCol::Real { .. } | SumCol::Mixed { .. } => {}
@@ -1508,15 +1561,17 @@ impl SumCol {
                     sum_f: vec![0.0; len],
                 };
             }
-            SumCol::Int { has, sum } => {
+            SumCol::Int { has, sum, wraps } => {
                 let len = has.len();
                 let has_owned = std::mem::take(has);
                 let sum_i = std::mem::take(sum);
+                let mut sum_f = std::mem::take(wraps);
+                sum_f.resize(len, 0.0);
                 *self = SumCol::Mixed {
                     has: has_owned,
                     is_real: vec![0; len],
                     sum_i,
-                    sum_f: vec![0.0; len],
+                    sum_f,
                 };
             }
             SumCol::Real { has, sum } => {
@@ -1535,15 +1590,29 @@ impl SumCol {
         }
     }
 
+    /// Whether an integer sum does not fit in an `i64`.
+    fn overflowed(&self) -> bool {
+        match self {
+            SumCol::Empty(_) | SumCol::Real { .. } => false,
+            SumCol::Int { wraps, .. } => wraps.iter().any(|&n| n != 0.0),
+            SumCol::Mixed { is_real, sum_f, .. } => {
+                is_real.iter().zip(sum_f).any(|(&real, &n)| real == 0 && n != 0.0)
+            }
+        }
+    }
+
     #[inline]
     fn finalize_at(&self, gid: usize) -> Value {
         match self {
             SumCol::Empty(_) => Value::Null,
-            SumCol::Int { has, sum } => {
+            SumCol::Int { has, sum, wraps } => {
                 if has[gid] == 0 {
                     Value::Null
                 } else {
-                    Value::Integer(sum[gid])
+                    match wraps.get(gid) {
+                        Some(&n) if n != 0.0 => Value::Real(exact_sum(sum[gid], n) as f64),
+                        _ => Value::Integer(sum[gid]),
+                    }
                 }
             }
             SumCol::Real { has, sum } => {
@@ -1563,6 +1632,8 @@ impl SumCol {
                     Value::Null
                 } else if is_real[gid] != 0 {
                     Value::Real(sum_f[gid])
+                } else if sum_f[gid] != 0.0 {
+                    Value::Real(exact_sum(sum_i[gid], sum_f[gid]) as f64)
                 } else {
                     Value::Integer(sum_i[gid])
                 }
@@ -1701,6 +1772,11 @@ impl VecAggCol {
         }
     }
 
+    /// Whether an integer SUM of some group does not fit in an `i64`.
+    pub(crate) fn overflowed(&self) -> bool {
+        matches!(self, VecAggCol::Sum(sums) if sums.overflowed())
+    }
+
     /// Heap behind the values, which only MIN, MAX, FIRST and LAST have.
     pub(crate) fn heap_bytes(&self) -> usize {
         match self {
@@ -1825,7 +1901,13 @@ impl VecAggCol {
                     ColumnVector::Int64 { data, valid } => {
                         sum_col.ensure_int();
                         match sum_col {
-                            SumCol::Int { has, sum } => {
+                            SumCol::Int { has, sum, wraps } => {
+                                let mut add = |g: usize, v: i64| {
+                                    has[g] = 1;
+                                    if let Some(n) = add_wrapping(&mut sum[g], v) {
+                                        add_wraps(wraps, g, n);
+                                    }
+                                };
                                 macro_rules! run_int_sum {
                                     ($iter:expr) => {
                                         for (row, &gid) in $iter {
@@ -1835,9 +1917,7 @@ impl VecAggCol {
                                                     na.update_batch(kind, batch, row);
                                                 }
                                             } else {
-                                                let g = gid as usize;
-                                                has[g] = 1;
-                                                sum[g] = sum[g].wrapping_add(v);
+                                                add(gid as usize, v);
                                             }
                                         }
                                     };
@@ -1845,9 +1925,7 @@ impl VecAggCol {
                                 match (valid.as_deref(), sel, has_null) {
                                     (None, None, false) => {
                                         for (&v, &gid) in data.iter().zip(row_gids) {
-                                            let g = gid as usize;
-                                            has[g] = 1;
-                                            sum[g] = sum[g].wrapping_add(v);
+                                            add(gid as usize, v);
                                         }
                                     }
                                     (Some(bm), None, false) => {
@@ -1855,25 +1933,19 @@ impl VecAggCol {
                                             data.iter().zip(bm.iter()).zip(row_gids)
                                         {
                                             if ok {
-                                                let g = gid as usize;
-                                                has[g] = 1;
-                                                sum[g] = sum[g].wrapping_add(v);
+                                                add(gid as usize, v);
                                             }
                                         }
                                     }
                                     (None, Some(rows), false) => {
                                         for (&row, &gid) in rows.iter().zip(row_gids) {
-                                            let g = gid as usize;
-                                            has[g] = 1;
-                                            sum[g] = sum[g].wrapping_add(data[row]);
+                                            add(gid as usize, data[row]);
                                         }
                                     }
                                     (Some(bm), Some(rows), false) => {
                                         for (&row, &gid) in rows.iter().zip(row_gids) {
                                             if bm[row] {
-                                                let g = gid as usize;
-                                                has[g] = 1;
-                                                sum[g] = sum[g].wrapping_add(data[row]);
+                                                add(gid as usize, data[row]);
                                             }
                                         }
                                     }
@@ -1917,9 +1989,11 @@ impl VecAggCol {
                                         let g = gid as usize;
                                         let v = data[row];
                                         has[g] = 1;
-                                        sum_i[g] = sum_i[g].wrapping_add(v);
+                                        let wraps = add_wrapping(&mut sum_i[g], v);
                                         if is_real[g] != 0 {
                                             sum_f[g] += v as f64;
+                                        } else if let Some(n) = wraps {
+                                            sum_f[g] += n;
                                         }
                                     }
                                 }
@@ -2005,7 +2079,7 @@ impl VecAggCol {
                                     } else {
                                         let g = gid as usize;
                                         if has[g] != 0 && is_real[g] == 0 {
-                                            sum_f[g] = sum_i[g] as f64;
+                                            sum_f[g] = exact_sum(sum_i[g], sum_f[g]) as f64;
                                         }
                                         has[g] = 1;
                                         is_real[g] = 1;
@@ -2340,18 +2414,27 @@ impl VecAggCol {
                 SumCol::Int {
                     has: s_has,
                     sum: s_sum,
+                    wraps: s_wraps,
                 } => {
                     dst.ensure_int();
                     match dst {
                         SumCol::Int {
                             has: d_has,
                             sum: d_sum,
+                            wraps: d_wraps,
                         } => {
                             for ((&sh, &sv), &dg) in s_has.iter().zip(s_sum.iter()).zip(dst_gids) {
                                 if sh != 0 {
                                     let d = dg as usize;
                                     d_has[d] = 1;
-                                    d_sum[d] = d_sum[d].wrapping_add(sv);
+                                    if let Some(n) = add_wrapping(&mut d_sum[d], sv) {
+                                        add_wraps(d_wraps, d, n);
+                                    }
+                                }
+                            }
+                            for (&n, &dg) in s_wraps.iter().zip(dst_gids) {
+                                if n != 0.0 {
+                                    add_wraps(d_wraps, dg as usize, n);
                                 }
                             }
                         }
@@ -2361,13 +2444,15 @@ impl VecAggCol {
                             sum_i: d_i,
                             sum_f: d_f,
                         } => {
-                            for ((&sh, &sv), &dg) in s_has.iter().zip(s_sum.iter()).zip(dst_gids) {
-                                if sh != 0 {
+                            for (s, &dg) in dst_gids.iter().enumerate() {
+                                if s_has[s] != 0 {
                                     let d = dg as usize;
+                                    let v = exact_sum(s_sum[s], s_wraps.get(s).map_or(0.0, |&n| n));
                                     d_has[d] = 1;
-                                    d_i[d] = d_i[d].wrapping_add(sv);
                                     if d_real[d] != 0 {
-                                        d_f[d] += sv as f64;
+                                        d_f[d] += v as f64;
+                                    } else {
+                                        (d_i[d], d_f[d]) = wrapped_sum(exact_sum(d_i[d], d_f[d]) + v);
                                     }
                                 }
                             }
@@ -2403,7 +2488,7 @@ impl VecAggCol {
                                 if sh != 0 {
                                     let d = dg as usize;
                                     if d_has[d] != 0 && d_real[d] == 0 {
-                                        d_f[d] = d_i[d] as f64;
+                                        d_f[d] = exact_sum(d_i[d], d_f[d]) as f64;
                                     }
                                     d_has[d] = 1;
                                     d_real[d] = 1;
@@ -2435,19 +2520,18 @@ impl VecAggCol {
                             let d = dg as usize;
                             let prev_dr = d_real[d] != 0;
                             let sr = s_real[src_gid] != 0;
+                            let total = exact_sum(d_i[d], d_f[d]);
+                            let v = exact_sum(s_i[src_gid], s_f[src_gid]);
                             d_has[d] = 1;
                             if prev_dr || sr {
                                 if !prev_dr {
-                                    d_f[d] = d_i[d] as f64;
+                                    d_f[d] = total as f64;
                                 }
                                 d_real[d] = 1;
-                                d_f[d] += if sr {
-                                    s_f[src_gid]
-                                } else {
-                                    s_i[src_gid] as f64
-                                };
+                                d_f[d] += if sr { s_f[src_gid] } else { v as f64 };
+                            } else {
+                                (d_i[d], d_f[d]) = wrapped_sum(total + v);
                             }
-                            d_i[d] = d_i[d].wrapping_add(s_i[src_gid]);
                         }
                     }
                 }
@@ -4284,6 +4368,8 @@ impl VectorGroupTable {
         }
     }
 
+    /// The keys and values of the groups, where an integer SUM that does not fit in an `i64` is a
+    /// REAL.
     pub fn into_groups(self) -> Vec<(Vec<Value>, Vec<Value>)> {
         if let Some(g) = self.global_group {
             return vec![(Vec::new(), g.iter().map(|a| a.finalize()).collect())];
