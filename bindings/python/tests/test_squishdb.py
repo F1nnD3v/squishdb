@@ -1,4 +1,7 @@
 from pathlib import Path
+import math
+import random
+import sqlite3
 import tempfile
 import unittest
 
@@ -153,6 +156,66 @@ class TestSquishDBPython(unittest.TestCase):
         conn.close()
         with self.assertRaises(squishdb.ProgrammingError):
             conn.execute("SELECT 1;")
+
+    def test_aggregates_match_sqlite(self) -> None:
+        rng = random.Random(1)
+        reals = [0.0, -0.0, 0.1, -2.5, 1e15, 3.0]
+        texts = ["", "a", "A", "Google", "x/google?q", "\u00e9t\u00e9"]
+        rows = [
+            (
+                k,
+                rng.choice([None, *range(-4, 8)]),
+                rng.choice([None, rng.choice(reals), rng.random() * 1e6]),
+                rng.choice([None, *texts]),
+                None,
+                rng.choice([2**63 - 1, -(2**63) + 1, 2**53 + 1, 0]),
+            )
+            for k in range(40_000)
+        ]
+        with squishdb.connect(self.db_path) as conn, sqlite3.connect(":memory:") as lite:
+            for db in (conn, lite):
+                db.execute(
+                    "CREATE TABLE t (id INTEGER PRIMARY KEY, i INTEGER, r REAL, d TEXT, n INTEGER, big INTEGER)"
+                )
+            conn.bulk_insert("t", rows[:-20])
+            conn.cursor().executemany("INSERT INTO t VALUES (?, ?, ?, ?, ?, ?)", rows[-20:])
+            lite.executemany("INSERT INTO t VALUES (?, ?, ?, ?, ?, ?)", rows)
+            for db in (conn, lite):
+                db.execute("ALTER TABLE t ADD COLUMN later INTEGER DEFAULT 7")
+                db.execute("DELETE FROM t WHERE id % 11 = 3" if db is lite else "DELETE FROM t WHERE id - id / 11 * 11 = 3")
+                db.execute("UPDATE t SET d = 'new', later = NULL WHERE id BETWEEN 100 AND 900")
+            filters = [
+                "1 = 1", "i <> 0", "i <> 0 OR r > 100", "NOT i > 3", "i NOT IN (1, 2)", "i IN (1, NULL)",
+                "i NOT IN (1, NULL)", "r <> 0.0", "r <> 0", "d <> ''", "d LIKE '%GOO%'", "d NOT LIKE '%g%e'",
+                "d LIKE 'a'", "n IS NULL AND i <> 1", "n <> 0", "later <> 7", "later IS NULL AND i <> 0",
+                "i + later > 9", "big <> 9223372036854775807", "i <> 2.5", "i BETWEEN 0 AND 3 AND d <> 'a'",
+            ]
+            shapes = [
+                "SELECT COUNT(*), COUNT(i), COUNT(DISTINCT i), COUNT(DISTINCT r), COUNT(DISTINCT d), "
+                "COUNT(DISTINCT n), COUNT(DISTINCT big) FROM t WHERE {}",
+                "SELECT SUM(i + 1), SUM(i * later - 2), SUM(i / 3), SUM(n), MIN(i), MAX(d), MIN(big), "
+                "MAX(big) FROM t WHERE {}",
+                "SELECT SUM(r * (1 - i)), AVG(r), SUM(r), AVG(i), SUM(r / i), MIN(r), MAX(r) FROM t WHERE {}",
+                "SELECT d, COUNT(*) AS c, COUNT(DISTINCT i) FROM t WHERE {} GROUP BY d ORDER BY COUNT(*) DESC, d",
+                "SELECT i, d, SUM(CASE WHEN later = 7 THEN i ELSE 0 END), COUNT(*) FROM t WHERE {} GROUP BY i, d "
+                "HAVING COUNT(*) > 5 ORDER BY i, d LIMIT 20 OFFSET 3",
+                "SELECT id / 1000 AS k, 1, COUNT(*) * 2 FROM t WHERE {} GROUP BY k ORDER BY COUNT(*) DESC, k LIMIT 9",
+            ]
+            for where in filters:
+                for shape in shapes:
+                    sql = shape.format(where)
+                    got, want = conn.execute(sql).fetchall(), lite.execute(sql).fetchall()
+                    self.assertEqual(len(got), len(want), sql)
+                    for a, b in zip(got, want):
+                        self.assertEqual(len(a), len(b), sql)
+                        for x, y in zip(a, b):
+                            if isinstance(y, float):
+                                # SQLite adds with a correction term, so the last digits differ.
+                                self.assertTrue(
+                                    isinstance(x, float) and math.isclose(x, y, rel_tol=1e-9), (sql, a, b)
+                                )
+                            else:
+                                self.assertEqual((x, type(x)), (y, type(y)), sql)
 
 
 if __name__ == "__main__":

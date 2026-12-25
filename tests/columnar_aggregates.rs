@@ -1,0 +1,812 @@
+//! Aggregates that `src/aggregate.rs` runs over decoded columns, compared with the row path.
+//!
+//! `FROM (SELECT * FROM t) AS t` always takes the row path, so it is the reference. Results must
+//! match bit for bit, in the same order.
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use squishdb::types::{Error, Value};
+use squishdb::{Database, DbOptions, MvccConnection, QueryResult, SharedDatabase};
+
+static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+struct TempDb(PathBuf);
+
+impl TempDb {
+    fn new(name: &str) -> Self {
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let file = format!(
+            "squishdb_columnar_agg_{}_{}_{}.sqdb",
+            name,
+            std::process::id(),
+            n
+        );
+        TempDb(std::env::temp_dir().join(file))
+    }
+
+    fn open(&self, page_rows: usize, workers: usize) -> Database {
+        let opts = DbOptions {
+            page_rows,
+            parallel_workers: workers,
+            ..Default::default()
+        };
+        Database::open_with_options(&self.0, opts).unwrap()
+    }
+}
+
+impl Drop for TempDb {
+    fn drop(&mut self) {
+        for suffix in [
+            "",
+            "-wal",
+            ".lock",
+            "-mvcc.log",
+            "-mvcc.commit.lock",
+            "-mvcc.snap.lock",
+        ] {
+            let _ = std::fs::remove_file(format!("{}{}", self.0.display(), suffix));
+        }
+    }
+}
+
+fn run(db: &mut Database, sql: &str) -> Result<(Vec<String>, Vec<Vec<Value>>), String> {
+    match db.execute(sql).map_err(|e| e.to_string())?.pop() {
+        Some(QueryResult::Rows { columns, rows, .. }) => Ok((columns, rows)),
+        other => panic!("Expected rows for `{sql}`, got {other:?}"),
+    }
+}
+
+fn rows(db: &mut Database, sql: &str) -> Vec<Vec<Value>> {
+    run(db, sql).unwrap_or_else(|e| panic!("{sql}\n{e}")).1
+}
+
+fn plan(db: &mut Database, sql: &str) -> String {
+    match db.execute(&format!("EXPLAIN {sql}")).unwrap().pop() {
+        Some(QueryResult::Message(m)) => m,
+        other => panic!("Expected a plan for `{sql}`, got {other:?}"),
+    }
+}
+
+fn is_columnar(db: &mut Database, sql: &str) -> bool {
+    plan(db, sql).contains("COLUMNAR SCAN + HASH AGGREGATE")
+}
+
+fn same(a: &[Vec<Value>], b: &[Vec<Value>]) -> bool {
+    let value = |a: &Value, b: &Value| match (a, b) {
+        (Value::Real(a), Value::Real(b)) if a.is_nan() && b.is_nan() => true,
+        _ => a.exact_eq(b),
+    };
+    a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .all(|(a, b)| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| value(a, b)))
+}
+
+/// Runs `query`, which reads `FROM t`, on both paths. Returns false if it failed on both.
+fn check(db: &mut Database, query: &str) -> bool {
+    // The typed GROUP BY path in `src/vector.rs` returns groups in no fixed order.
+    let typed = |r: Result<Vec<QueryResult>, Error>| matches!(&r.unwrap_or_default()[..], [QueryResult::Message(m)] if m.contains("VECTORIZED COLUMNAR SCAN"));
+    if typed(db.execute(&format!("EXPLAIN {query}"))) {
+        return run(db, query).is_ok();
+    }
+    assert_eq!(query.matches("FROM t").count(), 1, "{query}");
+    let reference = query.replace("FROM t", "FROM (SELECT * FROM t) AS t");
+    match (run(db, query), run(db, &reference)) {
+        (Ok(got), Ok(want)) => {
+            assert_eq!(got.0, want.0, "{query}");
+            if !same(&got.1, &want.1) {
+                let at = got
+                    .1
+                    .iter()
+                    .zip(&want.1)
+                    .position(|(a, b)| !same(&[a.clone()], &[b.clone()]));
+                let at = at.unwrap_or(got.1.len().min(want.1.len()));
+                panic!(
+                    "{query}\nrows {} and {}, first difference at {at}\n  got {:?}\n want {:?}",
+                    got.1.len(),
+                    want.1.len(),
+                    got.1.get(at),
+                    want.1.get(at)
+                );
+            }
+            true
+        }
+        (Err(got), Err(want)) => {
+            assert_eq!(got, want, "{query}");
+            false
+        }
+        (got, want) => panic!("{query}\n  got {got:?}\n want {want:?}"),
+    }
+}
+
+struct Rng(u64);
+
+impl Rng {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        ((z ^ (z >> 31)) % n as u64) as usize
+    }
+
+    fn pick<'a>(&mut self, from: &[&'a str]) -> &'a str {
+        from[self.below(from.len())]
+    }
+}
+
+/// `i` is small, `big` reaches both limits of i64, `r` has every special REAL, `d` has few texts,
+/// `u` has mostly distinct ones and `n` is always NULL.
+fn random_rows(rng: &mut Rng, first_id: i64, count: usize) -> Vec<Vec<Value>> {
+    let reals = [
+        0.0,
+        -0.0,
+        0.1,
+        -2.5,
+        1e308,
+        -1e308,
+        1e-320,
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        3.0,
+    ];
+    let bigs = [
+        i64::MIN,
+        i64::MAX,
+        i64::MIN + 1,
+        1 << 53,
+        (1 << 53) + 1,
+        -1,
+        0,
+    ];
+    let texts = [
+        "",
+        "a",
+        "A",
+        "Google",
+        "x%y",
+        "\u{e9}t\u{e9}",
+        "\u{c9}T\u{c9}",
+        "3",
+    ];
+    let null = |rng: &mut Rng, v: Value| if rng.below(8) == 0 { Value::Null } else { v };
+    (0..count)
+        .map(|k| {
+            let i = Value::Integer(rng.below(12) as i64 - 4);
+            let big = match rng.below(3) {
+                0 => Value::Integer(bigs[rng.below(bigs.len())]),
+                _ => Value::Integer(rng.below(1 << 40) as i64),
+            };
+            // Mostly plain numbers, or every sum would be NaN.
+            let r = match rng.below(40) {
+                0 => Value::Real(reals[rng.below(reals.len())]),
+                1..=4 => Value::Real([0.0, -0.0][rng.below(2)]),
+                _ => Value::Real(rng.below(1_000_000) as f64 / 7.0),
+            };
+            let d = Value::Text(texts[rng.below(texts.len())].into());
+            let u = Value::Text(format!(
+                "https://example.org/{}/Google?q={}",
+                rng.below(50),
+                rng.below(5000)
+            ));
+            let b = Value::Blob(vec![rng.below(4) as u8]);
+            vec![
+                Value::Integer(first_id + k as i64),
+                null(rng, i),
+                null(rng, big),
+                null(rng, r),
+                null(rng, d),
+                null(rng, u),
+                Value::Null,
+                null(rng, b),
+            ]
+        })
+        .collect()
+}
+
+/// Pages from before and after ALTER TABLE, deleted, updated and buffered rows.
+fn mixed_table(db: &mut Database, rng: &mut Rng) {
+    db.execute(
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, i INTEGER, big INTEGER, r REAL, d TEXT, u TEXT, n INTEGER, b BLOB)",
+    )
+    .unwrap();
+    db.bulk_insert("t", random_rows(rng, 0, 700)).unwrap();
+    db.execute(
+        "ALTER TABLE t ADD COLUMN later INTEGER DEFAULT 7; ALTER TABLE t ADD COLUMN gap TEXT",
+    )
+    .unwrap();
+    let late = random_rows(rng, 700, 600)
+        .into_iter()
+        .enumerate()
+        .map(|(k, mut row)| {
+            row.push(if k % 5 == 0 {
+                Value::Null
+            } else {
+                Value::Integer(k as i64 % 3)
+            });
+            row.push(Value::Text(format!("g{}", k % 4)));
+            row
+        });
+    db.bulk_insert("t", late.collect()).unwrap();
+    // A whole page, single rows and rows on both sides of the ALTER.
+    db.execute("DELETE FROM t WHERE id BETWEEN 128 AND 255 OR id = 3 OR id = 1000")
+        .unwrap();
+    db.execute("UPDATE t SET i = 5, d = 'updated' WHERE id BETWEEN 690 AND 710")
+        .unwrap();
+    db.execute("INSERT INTO t (id, i, r, d) VALUES (5000, 1, 0.1, 'hot'), (5001, NULL, -0.0, 'Google'), (5002, 2, NULL, NULL)")
+        .unwrap();
+}
+
+const FILTERS: &[&str] = &[
+    "i <> 0",
+    "0 <> i",
+    "i <> 1.0",
+    "i < 2.5",
+    "i = NULL",
+    "i <> NULL",
+    "i IS NULL",
+    "i IS NOT NULL",
+    "i IN (1, 2, -3)",
+    "i NOT IN (1, 2)",
+    "i IN (1, NULL)",
+    "i NOT IN (1, NULL)",
+    "i IN (1.0, 2)",
+    "i IN (1, 'a')",
+    "NOT i > 1",
+    "NOT (i > 1 AND r > 5)",
+    "i > 1 OR d = 'a'",
+    "i <> 0 OR big > 5 OR r <> 0.0",
+    "i BETWEEN 0 AND 3 AND i <> 2",
+    "i NOT BETWEEN 0 AND 3",
+    "i + 0 BETWEEN 0 AND 3",
+    "i BETWEEN 0 AND NULL",
+    "big <> 9223372036854775807",
+    "big >= -9223372036854775808 AND i <> 9",
+    "big * 2 > 0",
+    "big = 9007199254740993.0",
+    "r <> 0.0",
+    "r <> 0",
+    "r = -0.0 AND i <> 9",
+    "r < 100 AND i <> 9",
+    "r > 0.1 AND i <> 9",
+    "r + 0 > 5000",
+    "d <> ''",
+    "'a' <> d",
+    "d <> 'Google' AND d > 'A'",
+    "d LIKE '%goo%'",
+    "d NOT LIKE 'g%'",
+    "d LIKE 'a'",
+    "d LIKE '_'",
+    "d LIKE '%'",
+    "d LIKE '\u{e9}%'",
+    "d IN ('a', 'A', '3')",
+    "d IS NULL",
+    "d = 3",
+    "d <> 3",
+    "d",
+    "u LIKE '%GOOGLE?Q=1%'",
+    "u NOT LIKE '%/1%'",
+    "u <> 'x'",
+    "u LIKE 'HTTPS://%/7/%9'",
+    "u LIKE i",
+    "n <> 0",
+    "n IS NULL",
+    "n IS NULL AND i <> 0",
+    "later <> 7",
+    "later IN (7, 1)",
+    "gap <> 'g1'",
+    "gap IS NULL",
+    "id <> 5",
+    "id IN (1, 700, 5001, 9999)",
+    "id > 5000 AND i <> 9",
+    "t.i <> t.later",
+    "i = later",
+    "b IS NOT NULL",
+    "CASE WHEN i > 0 THEN d = 'a' ELSE i END",
+    "CAST(d AS INTEGER) = 3",
+    "1 = 1",
+    "1 = 0",
+    "id < 0 AND i <> 1",
+    "TIME_BUCKET(4, i) = 0",
+    "i / 0 IS NULL",
+    "10 / i > 3",
+];
+
+const KEYS: &[&str] = &[
+    "i",
+    "big",
+    "d",
+    "u",
+    "n",
+    "later",
+    "gap",
+    "id",
+    "i + 1",
+    "i * 2 - 1",
+    "-i",
+    "i / 3",
+    "id / 100",
+    "d = 'a'",
+    "d IS NULL",
+    "1",
+    "'x'",
+    "CASE WHEN i > 0 THEN d ELSE '' END",
+    "CASE WHEN i > 0 THEN 1 END",
+    "CAST(i AS TEXT)",
+    "CAST(d AS INTEGER)",
+    "TIME_BUCKET(5, id)",
+    "TIME_BUCKET(5, i)",
+    "r",
+    "b",
+    "big / -1",
+];
+
+const AGGREGATES: &[&str] = &[
+    "COUNT(*)",
+    "COUNT(1)",
+    "COUNT(i)",
+    "COUNT(n)",
+    "COUNT(b)",
+    "COUNT(NULL)",
+    "COUNT(DISTINCT i)",
+    "COUNT(DISTINCT big)",
+    "COUNT(DISTINCT r)",
+    "COUNT(DISTINCT d)",
+    "COUNT(DISTINCT u)",
+    "COUNT(DISTINCT n)",
+    "COUNT(DISTINCT i + later)",
+    "COUNT(DISTINCT b)",
+    "COUNT(DISTINCT gap)",
+    "SUM(i)",
+    "SUM(big)",
+    "SUM(r)",
+    "SUM(n)",
+    "SUM(i + 1)",
+    "SUM(i * later)",
+    "SUM(big * 3)",
+    "SUM(i / later)",
+    "SUM(i / 0)",
+    "SUM(big / -1)",
+    "SUM(r * (1 - i))",
+    "SUM(r / i)",
+    "SUM(-i)",
+    "SUM(CASE WHEN d = 'a' THEN 1 ELSE 0 END)",
+    "SUM(CASE WHEN i > 0 THEN r END)",
+    "SUM(CASE WHEN i > 0 THEN r ELSE 1 END)",
+    "SUM(d)",
+    "SUM(1)",
+    "AVG(i)",
+    "AVG(big)",
+    "AVG(r)",
+    "AVG(i + 1)",
+    "AVG(r - 1.5)",
+    "MIN(i)",
+    "MIN(big)",
+    "MIN(r)",
+    "MIN(d)",
+    "MIN(u)",
+    "MIN(n)",
+    "MIN(b)",
+    "MAX(r)",
+    "MAX(u)",
+    "MAX(gap)",
+    "MAX(-r)",
+    "MAX(CAST(i AS TEXT))",
+    "MAX(i > 1)",
+    "FIRST(u, id)",
+    "LAST(d, i)",
+    "FIRST(r, big)",
+    "LAST(i + 1, id * -1)",
+    "SUM(i) + COUNT(*)",
+    "COUNT(*) * 2.5",
+    "1.0 * SUM(i) / COUNT(i)",
+    "CASE WHEN COUNT(*) > 9 THEN MIN(d) ELSE 'few' END",
+    "-SUM(i)",
+    "SUM(big) / -1",
+];
+
+const HAVING: &[&str] = &[
+    "COUNT(*) > 2",
+    "COUNT(DISTINCT i) >= 2 AND COUNT(*) < 90",
+    "SUM(r) > 0",
+    "MIN(i) IS NULL",
+    "NOT MAX(i) > 3",
+    "a0 <> 4",
+    "SUM(big / -1) > 0 OR COUNT(*) > 1",
+    "1 = 0",
+];
+
+fn random_query(rng: &mut Rng) -> String {
+    let keys: Vec<&str> = (0..[0, 1, 1, 2, 3][rng.below(5)])
+        .map(|_| rng.pick(KEYS))
+        .collect();
+    let aggs: Vec<&str> = (0..1 + rng.below(4))
+        .map(|_| rng.pick(AGGREGATES))
+        .collect();
+    let mut items: Vec<String> = keys
+        .iter()
+        .enumerate()
+        .map(|(n, k)| format!("{k} AS k{n}"))
+        .collect();
+    items.extend(aggs.iter().enumerate().map(|(n, a)| format!("{a} AS a{n}")));
+    if keys.first() == Some(&"i") {
+        items.push("i * 10 + 1".into());
+    }
+    let mut sql = format!("SELECT {} FROM t", items.join(", "));
+    if rng.below(3) > 0 {
+        sql += &format!(" WHERE {}", rng.pick(FILTERS));
+        if rng.below(3) == 0 {
+            sql += &format!(" AND {}", rng.pick(FILTERS));
+        }
+    }
+    if !keys.is_empty() {
+        // By alias or by expression.
+        let by: Vec<String> = keys
+            .iter()
+            .enumerate()
+            .map(|(n, k)| {
+                if rng.below(2) == 0 {
+                    k.to_string()
+                } else {
+                    format!("k{n}")
+                }
+            })
+            .collect();
+        sql += &format!(" GROUP BY {}", by.join(", "));
+    }
+    if rng.below(4) == 0 {
+        sql += &format!(" HAVING {}", rng.pick(HAVING));
+    }
+    if rng.below(2) == 0 {
+        let mut order = vec![[
+            "a0",
+            "a0 DESC",
+            "COUNT(*) DESC",
+            "SUM(i) DESC",
+            "COUNT(*) % 3",
+        ][rng.below(4)]
+        .to_string()];
+        if !keys.is_empty() && rng.below(2) == 0 {
+            order.push(["k0", "k0 DESC", keys[0]][rng.below(3)].to_string());
+        }
+        sql += &format!(" ORDER BY {}", order.join(", "));
+    }
+    if rng.below(2) == 0 {
+        sql += &format!(" LIMIT {}", rng.below(12));
+        if rng.below(2) == 0 {
+            sql += &format!(" OFFSET {}", rng.below(12));
+        }
+    }
+    sql
+}
+
+fn compare_random_queries(seed: u64, workers: usize) {
+    let file = TempDb::new("random");
+    let mut rng = Rng(seed);
+    let mut db = file.open(64, workers);
+    mixed_table(&mut db, &mut rng);
+    let (mut succeeded, mut columnar) = (0, 0);
+    for n in 0..700 {
+        if n == 500 {
+            // The rest runs inside a transaction with its own rows, deletes and updates.
+            db.execute("BEGIN").unwrap();
+            db.execute("DELETE FROM t WHERE i = 2; UPDATE t SET u = 'mine', r = 0.3 WHERE i = 3")
+                .unwrap();
+        }
+        let sql = random_query(&mut rng);
+        if check(&mut db, &sql) {
+            succeeded += 1;
+            columnar += usize::from(is_columnar(&mut db, &sql));
+        }
+    }
+    assert!(succeeded > 400, "only {succeeded} queries succeeded");
+    assert!(
+        columnar > 300,
+        "only {columnar} queries took the columnar path"
+    );
+    db.execute("ROLLBACK").unwrap();
+    // Every filter and aggregate at least once.
+    for filter in FILTERS {
+        check(
+            &mut db,
+            &format!("SELECT COUNT(DISTINCT i), SUM(r), MIN(u) FROM t WHERE {filter}"),
+        );
+    }
+    for agg in AGGREGATES {
+        check(&mut db, &format!("SELECT {agg} FROM t"));
+        check(
+            &mut db,
+            &format!("SELECT d, {agg} FROM t WHERE i <> 1 GROUP BY d"),
+        );
+    }
+    for key in KEYS {
+        check(&mut db, &format!("SELECT {key}, COUNT(*), SUM(r) FROM t GROUP BY {key}, i ORDER BY COUNT(*) DESC LIMIT 20"));
+    }
+}
+
+#[test]
+fn random_queries_match_the_row_path_with_one_worker() {
+    compare_random_queries(1, 1);
+}
+
+#[test]
+fn random_queries_match_the_row_path_in_parallel() {
+    compare_random_queries(2, 4);
+    compare_random_queries(3, 3);
+}
+
+#[test]
+fn issue_shapes_leave_the_row_path_and_the_others_keep_it() {
+    let file = TempDb::new("plans");
+    let mut db = file.open(64, 4);
+    mixed_table(&mut db, &mut Rng(9));
+    for sql in [
+        "SELECT COUNT(*) FROM t WHERE i <> 0",
+        "SELECT COUNT(DISTINCT u) FROM t",
+        "SELECT d, COUNT(*) FROM t GROUP BY d ORDER BY COUNT(*) DESC",
+        "SELECT SUM(i + 1), SUM(i + 2) FROM t",
+        "SELECT SUM(r * (1 - i)) FROM t WHERE d LIKE '%a%'",
+        "SELECT 1, u, COUNT(*) FROM t GROUP BY 1, u",
+        "SELECT i, id / 60 - id / 3600 * 60 AS m, COUNT(*) FROM t GROUP BY i, m",
+    ] {
+        assert!(is_columnar(&mut db, sql), "{sql}\n{}", plan(&mut db, sql));
+        assert!(check(&mut db, sql));
+    }
+    for sql in [
+        "SELECT r, COUNT(DISTINCT i) FROM t GROUP BY r",
+        "SELECT u, COUNT(DISTINCT i) FROM t GROUP BY i",
+        "SELECT DISTINCT COUNT(DISTINCT i) FROM t GROUP BY d",
+        "SELECT COUNT(DISTINCT b) FROM t",
+    ] {
+        assert!(!is_columnar(&mut db, sql), "{sql}");
+        assert!(check(&mut db, sql));
+    }
+    // The derived table of the reference has no rowid.
+    assert!(!is_columnar(
+        &mut db,
+        "SELECT COUNT(*) FROM t WHERE rowid <> 3"
+    ));
+    // An index keeps the pages that it rules out unread.
+    db.execute("CREATE INDEX by_u ON t(u)").unwrap();
+    let sql = "SELECT COUNT(*) FROM t WHERE u IN ('mine', 'other') AND i <> 0";
+    assert!(
+        plan(&mut db, sql).contains("index='by_u'"),
+        "{}",
+        plan(&mut db, sql)
+    );
+    check(&mut db, sql);
+}
+
+#[test]
+fn empty_tables_and_filters_without_matches() {
+    let file = TempDb::new("empty");
+    let mut db = file.open(64, 4);
+    db.execute("CREATE TABLE t (i INTEGER, r REAL, d TEXT)")
+        .unwrap();
+    let queries = [
+        "SELECT COUNT(*), COUNT(DISTINCT i), SUM(i + 1), AVG(r * 2), MIN(d), 5 FROM t WHERE i <> 0",
+        "SELECT COUNT(DISTINCT i) FROM t HAVING COUNT(*) > 0",
+        "SELECT d, COUNT(DISTINCT i) FROM t GROUP BY d",
+        "SELECT 1, COUNT(*) FROM t WHERE i <> 0 GROUP BY 1",
+        "SELECT COUNT(DISTINCT i) FROM t LIMIT 0",
+        "SELECT COUNT(DISTINCT i) FROM t LIMIT 5 OFFSET 1",
+    ];
+    for sql in queries {
+        assert!(check(&mut db, sql) && is_columnar(&mut db, sql), "{sql}");
+    }
+    db.bulk_insert(
+        "t",
+        vec![vec![Value::Integer(0), Value::Null, Value::Null]; 300],
+    )
+    .unwrap();
+    for sql in queries {
+        assert!(check(&mut db, sql) && is_columnar(&mut db, sql), "{sql}");
+    }
+    db.execute("DELETE FROM t").unwrap();
+    for sql in queries {
+        assert!(check(&mut db, sql), "{sql}");
+    }
+}
+
+#[test]
+fn averages_beyond_53_bits_add_in_scan_order() {
+    let file = TempDb::new("rounding");
+    let mut db = file.open(16, 4);
+    db.execute("CREATE TABLE t (g INTEGER, big INTEGER, r REAL)")
+        .unwrap();
+    let mut rng = Rng(5);
+    let values = (0..4000).map(|k| {
+        let big = (rng.below(1 << 60) as i64) - (1 << 59);
+        vec![
+            Value::Integer(k % 3),
+            Value::Integer(big),
+            Value::Real(rng.below(1 << 50) as f64 / 3.0),
+        ]
+    });
+    db.bulk_insert("t", values.collect()).unwrap();
+    for sql in [
+        "SELECT AVG(big), COUNT(DISTINCT g) FROM t",
+        "SELECT g, AVG(big), AVG(big + 1), SUM(r * r), AVG(r) FROM t WHERE big <> 0 GROUP BY g ORDER BY COUNT(*) DESC, g",
+    ] {
+        assert!(is_columnar(&mut db, sql));
+        check(&mut db, sql);
+    }
+}
+
+#[test]
+fn errors_come_from_the_row_path() {
+    let file = TempDb::new("errors");
+    let mut db = file.open(16, 4);
+    db.execute("CREATE TABLE t (g INTEGER, big INTEGER, d TEXT)")
+        .unwrap();
+    let min = |k| Value::Integer(if k == 70 { i64::MIN } else { k });
+    db.bulk_insert(
+        "t",
+        (0..100)
+            .map(|k| vec![Value::Integer(k / 50), min(k), Value::Text("x".into())])
+            .collect(),
+    )
+    .unwrap();
+    for sql in [
+        "SELECT SUM(big / -1) FROM t",
+        "SELECT SUM(d) FROM t WHERE g <> 5",
+        "SELECT COUNT(DISTINCT missing) FROM t",
+        "SELECT COUNT(DISTINCT g) FROM t WHERE missing <> 1",
+        "SELECT COUNT(DISTINCT g) FROM t WHERE -d = 1",
+        "SELECT COUNT(DISTINCT g) FROM t ORDER BY missing",
+        "SELECT COUNT(DISTINCT g) FROM t WHERE g > 0 AND big / -1 > 0",
+        // The left side is NULL and not false, so the row path evaluates the right side too.
+        "SELECT COUNT(DISTINCT g) FROM t WHERE NULL AND big / -1 > 0",
+    ] {
+        assert!(!check(&mut db, sql), "{sql}");
+    }
+    // HAVING removes the group whose sum fails.
+    assert!(check(
+        &mut db,
+        "SELECT g, SUM(big / -1) FROM t GROUP BY g HAVING MIN(big) >= 0"
+    ));
+    assert!(check(
+        &mut db,
+        "SELECT SUM(big / -1), COUNT(DISTINCT g) FROM t WHERE g = 0"
+    ));
+}
+
+#[test]
+fn snapshots_keep_their_rows() {
+    let file = TempDb::new("mvcc");
+    let opts = DbOptions {
+        page_rows: 32,
+        parallel_workers: 4,
+        ..Default::default()
+    };
+    let shared = SharedDatabase::open_with_options(&file.0, opts).unwrap();
+    let mut writer = shared.connect();
+    writer
+        .execute("CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER)")
+        .unwrap();
+    let values: Vec<String> = (0..300).map(|k| format!("({k}, {})", k % 7)).collect();
+    writer
+        .execute(&format!("INSERT INTO t VALUES {}", values.join(", ")))
+        .unwrap();
+    let mut reader = shared.connect();
+    let sql = "SELECT COUNT(DISTINCT g), SUM(id + 1), COUNT(*) FROM t WHERE g <> 6";
+    let ask = |conn: &mut MvccConnection| match conn.execute(sql).unwrap().pop() {
+        Some(QueryResult::Rows { rows, .. }) => format!("{rows:?}"),
+        other => panic!("{other:?}"),
+    };
+    reader.execute("BEGIN").unwrap();
+    let before = ask(&mut reader);
+    writer.execute("DELETE FROM t WHERE g = 1; INSERT INTO t VALUES (900, 50); UPDATE t SET g = 60 WHERE id = 5").unwrap();
+    assert_eq!(ask(&mut reader), before);
+    let after = ask(&mut writer);
+    assert_ne!(after, before);
+    reader.execute("COMMIT").unwrap();
+    assert_eq!(ask(&mut reader), after);
+}
+
+#[test]
+fn memory_limit_covers_groups_and_not_rows() {
+    let file = TempDb::new("memory");
+    let mut db = file.open(1024, 2);
+    db.execute("CREATE TABLE t (g INTEGER, u INTEGER, d TEXT)")
+        .unwrap();
+    let row = |k: i64| {
+        vec![
+            Value::Integer(k % 9),
+            Value::Integer(k),
+            Value::Text(format!("text {k}")),
+        ]
+    };
+    db.bulk_insert("t", (0..60_000).map(row).collect()).unwrap();
+    drop(db);
+    let limited = |limit: usize| {
+        let opts = DbOptions {
+            page_rows: 1024,
+            parallel_workers: 2,
+            memory_limit: Some(limit),
+            ..Default::default()
+        };
+        Database::open_with_options(&file.0, opts).unwrap()
+    };
+    let sql =
+        "SELECT g, COUNT(*), SUM(u + 1) FROM t WHERE g <> 4 GROUP BY g ORDER BY COUNT(*) DESC, g";
+    let mut db = limited(1 << 20);
+    assert_eq!(rows(&mut db, sql).len(), 8);
+    let reference = sql.replace("FROM t", "FROM (SELECT * FROM t) AS t");
+    assert!(matches!(db.execute(&reference), Err(Error::MemoryLimit(_))));
+    for sql in [
+        "SELECT COUNT(DISTINCT u) FROM t",
+        "SELECT COUNT(DISTINCT d) FROM t",
+        "SELECT u, COUNT(DISTINCT g) FROM t GROUP BY u",
+    ] {
+        assert!(
+            matches!(db.execute(sql), Err(Error::MemoryLimit(_))),
+            "{sql}"
+        );
+    }
+    drop(db);
+    assert_eq!(
+        rows(&mut limited(64 << 20), "SELECT COUNT(DISTINCT d) FROM t")[0][0].to_string(),
+        "60000"
+    );
+}
+
+/// LIKE as its definition reads: '%' is any text, '_' any character, and ASCII case is ignored.
+fn like(text: &[char], pattern: &[char]) -> bool {
+    match pattern.split_first() {
+        None => text.is_empty(),
+        Some(('%', rest)) => (0..=text.len()).any(|skip| like(&text[skip..], rest)),
+        Some((p, rest)) => {
+            text.first()
+                .is_some_and(|t| *p == '_' || t.eq_ignore_ascii_case(p))
+                && like(&text[1..], rest)
+        }
+    }
+}
+
+#[test]
+fn like_matches_its_definition() {
+    let file = TempDb::new("like");
+    let mut db = file.open(64, 1);
+    db.execute("CREATE TABLE one (x INTEGER); INSERT INTO one VALUES (1)")
+        .unwrap();
+    let mut rng = Rng(4);
+    // '@' and '`', and '[' and '{', differ by the bit that separates upper and lower case. The
+    // letters outside ASCII share their first UTF-8 byte.
+    let letters = [
+        'a', 'A', 'b', '@', '`', '[', '{', '\u{e9}', '\u{c9}', '\u{e8}',
+    ];
+    let word = |rng: &mut Rng, wild: &[char], max: usize| -> String {
+        (0..rng.below(max + 1))
+            .map(|_| {
+                if rng.below(3) == 0 {
+                    wild[rng.below(wild.len())]
+                } else {
+                    {
+                        let few = 4 + rng.below(7);
+                        letters[rng.below(few)]
+                    }
+                }
+            })
+            .collect()
+    };
+    let mut matches = 0;
+    for n in 0..20_000 {
+        let text = word(&mut rng, &['a', 'b'], 9);
+        let pattern = word(&mut rng, if n % 4 == 0 { &['%', '_'] } else { &['%'] }, 6);
+        let chars = |s: &str| s.chars().collect::<Vec<_>>();
+        let want = like(&chars(&text), &chars(&pattern));
+        let got = rows(
+            &mut db,
+            &format!("SELECT '{text}' LIKE '{pattern}' FROM one"),
+        );
+        assert!(
+            got[0][0].exact_eq(&Value::Integer(want as i64)),
+            "'{text}' LIKE '{pattern}' is not {want}"
+        );
+        matches += want as usize;
+    }
+    assert!(matches > 1000, "only {matches} patterns matched");
+}

@@ -2,6 +2,7 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
 use crate::index::{hash_value, BloomFilter, IndexKind, RangeBound};
+use crate::aggregate::try_aggregate;
 use crate::join_stats::distinct_keys;
 use crate::pax::ColumnZoneMap;
 use crate::memory::{parse_limit, value_rows_bytes, values_bytes, HeldRows, HASH_ENTRY_BYTES};
@@ -3148,7 +3149,7 @@ impl EvalSchema {
         EvalSchema { cols, now: None }
     }
 
-    fn from_names(alias: &str, names: &[String]) -> Self {
+    pub(crate) fn from_names(alias: &str, names: &[String]) -> Self {
         let cols = names
             .iter()
             .map(|n| (alias.to_string(), n.clone()))
@@ -3204,7 +3205,7 @@ impl EvalSchema {
     }
 }
 
-fn substitute_select_aliases(
+pub(crate) fn substitute_select_aliases(
     expr: &Expr,
     items: &[SelectItem],
     schema: &EvalSchema,
@@ -3459,7 +3460,7 @@ pub fn eval_bool_fast(expr: &Expr, es: &EvalSchema, row: &Row) -> Result<Option<
     value_to_bool(eval_expr_ctx(expr, es, Some(&row.values), Some(row.rowid), None)?)
 }
 
-fn value_to_bool(v: Value) -> Result<Option<bool>> {
+pub(crate) fn value_to_bool(v: Value) -> Result<Option<bool>> {
     match v {
         Value::Null => Ok(None),
         Value::Integer(i) => Ok(Some(i != 0)),
@@ -3469,7 +3470,7 @@ fn value_to_bool(v: Value) -> Result<Option<bool>> {
     }
 }
 
-fn eval_expr_ctx(
+pub(crate) fn eval_expr_ctx(
     expr: &Expr,
     schema: &EvalSchema,
     row: Option<&[Value]>,
@@ -4041,7 +4042,7 @@ fn expr_contains_aggregate(expr: &Expr) -> bool {
     }
 }
 
-fn default_expr_label(expr: &Expr) -> String {
+pub(crate) fn default_expr_label(expr: &Expr) -> String {
     match expr {
         Expr::Column { name, .. } => name.clone(),
         Expr::Aggregate(AggFunc::CountStar) => "COUNT(*)".into(),
@@ -4301,7 +4302,37 @@ fn cast_value(v: Value, target_type: ColumnType) -> Value {
     }
 }
 
-fn sql_like(text: &str, pattern: &str) -> bool {
+/// Position after the first match of `part` in `text`, ignoring the case of ASCII letters.
+fn find_ascii_case(text: &[u8], part: &[u8]) -> Option<usize> {
+    let Some(&first) = part.first() else {
+        return Some(0);
+    };
+    text.windows(part.len())
+        .position(|w| (w[0] ^ first) & !0x20 == 0 && w.eq_ignore_ascii_case(part))
+        .map(|i| i + part.len())
+}
+
+pub(crate) fn sql_like(text: &str, pattern: &str) -> bool {
+    if let (Some((prefix, rest)), false) = (pattern.split_once('%'), pattern.contains('_')) {
+        // Only '%': the parts between them must follow each other. Taking the first match of each
+        // part leaves the most text for the next one.
+        let (middle, suffix) = rest.rsplit_once('%').unwrap_or(("", rest));
+        let (text, prefix, suffix) = (text.as_bytes(), prefix.as_bytes(), suffix.as_bytes());
+        if text.len() < prefix.len() + suffix.len() {
+            return false;
+        }
+        let (head, tail) = text.split_at(prefix.len());
+        let (mut body, end) = tail.split_at(tail.len() - suffix.len());
+        return head.eq_ignore_ascii_case(prefix)
+            && end.eq_ignore_ascii_case(suffix)
+            && middle.split('%').all(|part| match find_ascii_case(body, part.as_bytes()) {
+                Some(after) => {
+                    body = &body[after..];
+                    true
+                }
+                None => false,
+            });
+    }
     let t: Vec<char> = text.to_ascii_lowercase().chars().collect();
     let p: Vec<char> = pattern.to_ascii_lowercase().chars().collect();
     let (mut ti, mut pi) = (0usize, 0usize);
@@ -4364,7 +4395,7 @@ impl std::hash::Hash for GroupKey {
 // ============================================================================
 
 #[inline]
-fn alias_matches(table: &Option<String>, base_alias: &str) -> bool {
+pub(crate) fn alias_matches(table: &Option<String>, base_alias: &str) -> bool {
     match table {
         None => true,
         Some(t) => t.eq_ignore_ascii_case(base_alias),
@@ -5929,6 +5960,9 @@ fn execute_select_with_ctes(
             });
         if has_agg && !sel_eff.distinct {
             if let Some(res) = try_vectorized_group_by(db, &sel_eff, base_schema, base_alias)? {
+                return Ok(res);
+            }
+            if let Some(res) = try_aggregate(db, &sel_eff, base_schema, base_alias)? {
                 return Ok(res);
             }
         }

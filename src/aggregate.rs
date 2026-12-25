@@ -1,0 +1,1512 @@
+//! Single-table aggregates over decoded columns, for the shapes that `vector.rs` does not take:
+//! `COUNT(DISTINCT x)`, `SUM(a * b)`, `WHERE x <> 0`, `GROUP BY` an expression, and so on.
+//!
+//! Only the groups stay in memory. Groups keep the order of their first row, and sums that round
+//! add their rows in scan order, so results equal those of the row path in `sql.rs` bit for bit.
+//! `Plan::new` returns `None` for a query where that is not certain, and the row path runs it.
+
+use std::borrow::Cow;
+use std::cmp::Ordering;
+use std::fs::File;
+
+use crate::index::splitmix64;
+use crate::memory::{values_bytes, Held, ALLOC_BYTES};
+use crate::scan::{decoded_bytes, READ_AHEAD_BYTES};
+use crate::sql::{
+    alias_matches, cmp_matches, collect_expr_columns, default_expr_label, eval_expr_ctx,
+    extract_column_predicates, page_might_match, sql_like, substitute_select_aliases,
+    value_to_bool, AggFunc, BinOp, EvalSchema, Expr, SelectItem, SelectStmt,
+};
+use crate::storage::{read_pax_batch_from_file, PageMeta};
+use crate::types::{ColumnType, Error, Result, TableSchema, Value};
+use crate::vector::{ColumnBatch, ColumnVector, StrGroupMap, VecAggCol, VecAggKind};
+use crate::{Database, ScanMetrics};
+
+/// Integers up to this size convert to `f64` and add up without rounding.
+const EXACT_F64: u128 = 1 << 53;
+
+// ============================================================================
+// Plan
+// ============================================================================
+
+enum AggPlan {
+    Plain(VecAggKind),
+    /// `COUNT(DISTINCT column)`.
+    Distinct(usize),
+}
+
+/// Columns are numbered as in the table. Computed columns follow them.
+struct Plan<'a> {
+    schema: &'a TableSchema,
+    now: Option<std::time::SystemTime>,
+    filter: Option<Expr>,
+    /// The row path evaluates some conditions that `filter` can skip, so an error needs every row
+    /// to go through the same steps.
+    filter_may_fail: bool,
+    computed: Vec<(Expr, ColumnType)>,
+    keys: Vec<usize>,
+    aggs: Vec<AggPlan>,
+    /// Debug text of the expressions behind `keys` and `aggs`, to find equal ones.
+    key_names: Vec<String>,
+    agg_names: Vec<String>,
+    needed: Vec<bool>,
+}
+
+/// Rebuilds `expr` with `f` applied to each child. `None` for aggregates, windows and subqueries.
+fn map_children(expr: &Expr, f: &mut dyn FnMut(&Expr) -> Option<Expr>) -> Option<Expr> {
+    let mut boxed = |e: &Expr| f(e).map(Box::new);
+    Some(match expr {
+        Expr::Literal(_) | Expr::Column { .. } => expr.clone(),
+        Expr::UnaryNot(e) => Expr::UnaryNot(boxed(e)?),
+        Expr::UnaryNeg(e) => Expr::UnaryNeg(boxed(e)?),
+        Expr::Binary { left, op, right } => Expr::Binary {
+            left: boxed(left)?,
+            op: *op,
+            right: boxed(right)?,
+        },
+        Expr::IsNull { expr, negated } => Expr::IsNull {
+            expr: boxed(expr)?,
+            negated: *negated,
+        },
+        Expr::Between {
+            expr,
+            low,
+            high,
+            negated,
+        } => Expr::Between {
+            expr: boxed(expr)?,
+            low: boxed(low)?,
+            high: boxed(high)?,
+            negated: *negated,
+        },
+        Expr::InList {
+            expr,
+            list,
+            negated,
+        } => Expr::InList {
+            expr: boxed(expr)?,
+            list: list.iter().map(f).collect::<Option<_>>()?,
+            negated: *negated,
+        },
+        Expr::Case { whens, else_expr } => Expr::Case {
+            whens: whens
+                .iter()
+                .map(|(c, v)| Some((f(c)?, f(v)?)))
+                .collect::<Option<_>>()?,
+            else_expr: match else_expr {
+                Some(e) => Some(Box::new(f(e)?)),
+                None => None,
+            },
+        },
+        Expr::Cast { expr, target_type } => Expr::Cast {
+            expr: boxed(expr)?,
+            target_type: *target_type,
+        },
+        Expr::Function { func, args } => Expr::Function {
+            func: *func,
+            args: args.iter().map(f).collect::<Option<_>>()?,
+        },
+        Expr::Aggregate(_) | Expr::Window { .. } | Expr::InSubquery { .. } => return None,
+    })
+}
+
+fn column(name: String) -> Expr {
+    Expr::Column { table: None, name }
+}
+
+/// Rewrites every column to its name in the schema, without the table alias. `None` if the
+/// expression has a part that a row of this table cannot answer alone.
+fn canonical(expr: &Expr, schema: &TableSchema, alias: &str) -> Option<Expr> {
+    if let Expr::Column { table, name } = expr {
+        let idx = schema
+            .col_index(name)
+            .filter(|_| alias_matches(table, alias))?;
+        return Some(column(schema.columns[idx].name.clone()));
+    }
+    map_children(expr, &mut |e| canonical(e, schema, alias))
+}
+
+/// The only type that a canonical expression returns besides NULL, or `None` if it varies.
+fn static_type(expr: &Expr, schema: &TableSchema) -> Option<ColumnType> {
+    let numeric = |e: &Expr| {
+        static_type(e, schema).filter(|t| matches!(t, ColumnType::Integer | ColumnType::Real))
+    };
+    match expr {
+        Expr::Literal(Value::Integer(_)) => Some(ColumnType::Integer),
+        Expr::Literal(Value::Real(_)) => Some(ColumnType::Real),
+        Expr::Literal(Value::Text(_)) => Some(ColumnType::Text),
+        Expr::Column { name, .. } => Some(schema.columns[schema.col_index(name)?].col_type),
+        Expr::UnaryNeg(e) => numeric(e),
+        Expr::Binary {
+            left,
+            op: BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div,
+            right,
+        } => match (numeric(left)?, numeric(right)?) {
+            (ColumnType::Integer, ColumnType::Integer) => Some(ColumnType::Integer),
+            _ => Some(ColumnType::Real),
+        },
+        Expr::Binary { .. }
+        | Expr::UnaryNot(_)
+        | Expr::IsNull { .. }
+        | Expr::Between { .. }
+        | Expr::InList { .. }
+        | Expr::Function { .. } => Some(ColumnType::Integer),
+        Expr::Case { whens, else_expr } => {
+            let mut types = whens
+                .iter()
+                .map(|(_, v)| v)
+                .chain(else_expr.as_deref())
+                .filter(|v| !matches!(v, Expr::Literal(Value::Null)))
+                .map(|v| static_type(v, schema));
+            let first = types.next()??;
+            types.all(|t| t == Some(first)).then_some(first)
+        }
+        Expr::Cast { target_type, .. } => Some(*target_type),
+        _ => None,
+    }
+}
+
+/// Whether evaluating a canonical expression can end in an error.
+fn may_fail(expr: &Expr, schema: &TableSchema) -> bool {
+    match expr {
+        Expr::UnaryNeg(_) | Expr::Function { .. } | Expr::Binary { op: BinOp::Div, .. } => {
+            return true
+        }
+        Expr::Binary {
+            op: BinOp::Add | BinOp::Sub | BinOp::Mul,
+            ..
+        } if static_type(expr, schema).is_none() => {
+            return true;
+        }
+        _ => {}
+    }
+    let mut found = false;
+    map_children(expr, &mut |e| {
+        found |= may_fail(e, schema);
+        Some(Expr::Literal(Value::Null))
+    });
+    found
+}
+
+impl<'a> Plan<'a> {
+    /// Number of the column that holds `expr`, which must be canonical.
+    fn slot(&mut self, expr: &Expr) -> Option<(usize, ColumnType)> {
+        let t = static_type(expr, self.schema)?;
+        collect_expr_columns(expr, self.schema, &mut self.needed).ok()?;
+        if let Expr::Column { name, .. } = expr {
+            return Some((self.schema.col_index(name)?, t));
+        }
+        let name = format!("{:?}", expr);
+        let pos = self
+            .computed
+            .iter()
+            .position(|(e, _)| format!("{:?}", e) == name);
+        let pos = pos.unwrap_or_else(|| {
+            self.computed.push((expr.clone(), t));
+            self.computed.len() - 1
+        });
+        Some((self.schema.columns.len() + pos, t))
+    }
+
+    fn add_aggregate(&mut self, agg: &AggFunc, alias: &str) -> Option<usize> {
+        let schema = self.schema;
+        let mut arg = |e: &Expr| self.slot(&canonical(e, schema, alias)?);
+        let numeric =
+            |(slot, t)| matches!(t, ColumnType::Integer | ColumnType::Real).then_some(slot);
+        let plan = match agg {
+            AggFunc::CountStar => AggPlan::Plain(VecAggKind::CountStar),
+            AggFunc::Count(e, false) => AggPlan::Plain(VecAggKind::Count(arg(e)?.0)),
+            AggFunc::Count(e, true) => {
+                let (slot, t) = arg(e)?;
+                if t == ColumnType::Blob {
+                    return None;
+                }
+                AggPlan::Distinct(slot)
+            }
+            AggFunc::Sum(e) => AggPlan::Plain(VecAggKind::Sum(numeric(arg(e)?)?)),
+            AggFunc::Avg(e) => AggPlan::Plain(VecAggKind::Avg(numeric(arg(e)?)?)),
+            AggFunc::Min(e) => AggPlan::Plain(VecAggKind::Min(arg(e)?.0)),
+            AggFunc::Max(e) => AggPlan::Plain(VecAggKind::Max(arg(e)?.0)),
+            AggFunc::First(v, t) => AggPlan::Plain(VecAggKind::First {
+                val_col: arg(v)?.0,
+                ts_col: arg(t)?.0,
+            }),
+            AggFunc::Last(v, t) => AggPlan::Plain(VecAggKind::Last {
+                val_col: arg(v)?.0,
+                ts_col: arg(t)?.0,
+            }),
+        };
+        let name = match &plan {
+            AggPlan::Plain(kind) => format!("{:?}", kind),
+            AggPlan::Distinct(slot) => format!("distinct {}", slot),
+        };
+        Some(
+            self.agg_names
+                .iter()
+                .position(|n| *n == name)
+                .unwrap_or_else(|| {
+                    self.aggs.push(plan);
+                    self.agg_names.push(name);
+                    self.aggs.len() - 1
+                }),
+        )
+    }
+
+    /// Rewrites an expression of the SELECT list, HAVING or ORDER BY to read `k<n>` for group key
+    /// n and `a<n>` for aggregate n. `None` if it reads a column that is not a group key.
+    fn over_groups(&mut self, expr: &Expr, alias: &str) -> Option<Expr> {
+        if let Expr::Aggregate(agg) = expr {
+            return Some(column(format!("a{}", self.add_aggregate(agg, alias)?)));
+        }
+        if let Some(e) = canonical(expr, self.schema, alias) {
+            let name = format!("{:?}", e);
+            if let Some(pos) = self.key_names.iter().position(|k| *k == name) {
+                return Some(column(format!("k{}", pos)));
+            }
+        }
+        if matches!(expr, Expr::Column { .. }) {
+            return None;
+        }
+        map_children(expr, &mut |e| self.over_groups(e, alias))
+    }
+
+    /// Whether some sum may round, which makes its result depend on the order of the additions.
+    fn rounds(&self, db: &Database, pages: &[&PageMeta]) -> bool {
+        let columns = self.schema.columns.len();
+        let slot_type = |slot: usize| match slot.checked_sub(columns) {
+            Some(pos) => self.computed[pos].1,
+            None => self.schema.columns[slot].col_type,
+        };
+        self.aggs.iter().any(|agg| match *agg {
+            AggPlan::Plain(VecAggKind::Sum(slot)) => slot_type(slot) == ColumnType::Real,
+            AggPlan::Plain(VecAggKind::Avg(slot)) => {
+                slot_type(slot) == ColumnType::Real
+                    || slot >= columns
+                    || self
+                        .largest_sum(db, pages, slot)
+                        .map_or(true, |sum| sum > EXACT_F64)
+            }
+            _ => false,
+        })
+    }
+
+    /// Upper bound for the sum of the absolute values of an INTEGER column.
+    fn largest_sum(&self, db: &Database, pages: &[&PageMeta], col: usize) -> Option<u128> {
+        let mut sum = 0u128;
+        for page in pages {
+            let zone = page.zone_maps.get(col)?;
+            let (Some(Value::Integer(lo)), Some(Value::Integer(hi))) =
+                (&zone.min_val, &zone.max_val)
+            else {
+                return None;
+            };
+            sum += lo.unsigned_abs().max(hi.unsigned_abs()) as u128 * page.row_count as u128;
+        }
+        if let Some(hot) = db.hot_buffers.get(&self.schema.name.to_ascii_lowercase()) {
+            for row in hot.iter() {
+                if let Value::Integer(v) = row.values[col] {
+                    sum += v.unsigned_abs() as u128;
+                }
+            }
+        }
+        Some(sum)
+    }
+}
+
+// ============================================================================
+// Expressions over a batch
+// ============================================================================
+
+enum Operand<'a, T: Copy> {
+    Rows(Cow<'a, [T]>),
+    Const(T),
+}
+
+impl<T: Copy> Operand<'_, T> {
+    fn map<U: Copy>(&self, f: impl Fn(T) -> U) -> Operand<'static, U> {
+        match self {
+            Operand::Rows(v) => Operand::Rows(v.iter().map(|&x| f(x)).collect()),
+            Operand::Const(x) => Operand::Const(f(*x)),
+        }
+    }
+
+    fn zip<U: Copy>(&self, other: &Self, n: usize, f: impl Fn(T, T) -> U) -> Vec<U> {
+        match (self, other) {
+            (Operand::Rows(a), Operand::Rows(b)) => {
+                a.iter().zip(b.iter()).map(|(&x, &y)| f(x, y)).collect()
+            }
+            (Operand::Rows(a), &Operand::Const(y)) => a.iter().map(|&x| f(x, y)).collect(),
+            (&Operand::Const(x), Operand::Rows(b)) => b.iter().map(|&y| f(x, y)).collect(),
+            (&Operand::Const(x), &Operand::Const(y)) => vec![f(x, y); n],
+        }
+    }
+}
+
+enum Numbers<'a> {
+    Int(Operand<'a, i64>),
+    Real(Operand<'a, f64>),
+}
+
+/// One flag per row, or `None` if every row has a value.
+type Valid<'a> = Option<Cow<'a, [bool]>>;
+
+fn both<'a>(a: Valid<'a>, b: Valid<'a>) -> Valid<'a> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.iter().zip(b.iter()).map(|(&x, &y)| x && y).collect()),
+        (a, b) => a.or(b),
+    }
+}
+
+/// `column <op> literal`, with the operator as seen from the column.
+fn column_and_literal(expr: &Expr) -> Option<(&str, BinOp, &Value)> {
+    let Expr::Binary { left, op, right } = expr else {
+        return None;
+    };
+    match (left.as_ref(), right.as_ref()) {
+        (Expr::Column { name, .. }, Expr::Literal(v)) => Some((name, *op, v)),
+        (Expr::Literal(v), Expr::Column { name, .. }) => {
+            let flipped = match op {
+                BinOp::Eq | BinOp::Ne => *op,
+                BinOp::Lt => BinOp::Gt,
+                BinOp::Le => BinOp::Ge,
+                BinOp::Gt => BinOp::Lt,
+                BinOp::Ge => BinOp::Le,
+                _ => return None,
+            };
+            Some((name, flipped, v))
+        }
+        _ => None,
+    }
+}
+
+fn is_comparison(op: BinOp) -> bool {
+    matches!(
+        op,
+        BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
+    )
+}
+
+/// A test on the values of one TEXT column that rejects NULL.
+fn text_test(expr: &Expr) -> Option<(&str, Box<dyn Fn(&str) -> bool + '_>)> {
+    if let Expr::UnaryNot(inner) = expr {
+        let (name, BinOp::Like, Value::Text(pattern)) = column_and_literal(inner)? else {
+            return None;
+        };
+        return Some((name, Box::new(move |s| !sql_like(s, pattern))));
+    }
+    let (name, op, Value::Text(text)) = column_and_literal(expr)? else {
+        return None;
+    };
+    match op {
+        BinOp::Like => Some((name, Box::new(move |s| sql_like(s, text)))),
+        op if is_comparison(op) => Some((
+            name,
+            Box::new(move |s| {
+                let ord = s.cmp(text.as_str());
+                match op {
+                    BinOp::Eq => ord.is_eq(),
+                    BinOp::Ne => ord.is_ne(),
+                    BinOp::Lt => ord.is_lt(),
+                    BinOp::Le => ord.is_le(),
+                    BinOp::Gt => ord.is_gt(),
+                    _ => ord.is_ge(),
+                }
+            }),
+        )),
+        _ => None,
+    }
+}
+
+fn retain_valid(
+    sel: &mut Vec<usize>,
+    valid: &Option<Vec<bool>>,
+    mut keep: impl FnMut(usize) -> bool,
+) {
+    match valid {
+        Some(valid) => sel.retain(|&row| valid[row] && keep(row)),
+        None => sel.retain(|&row| keep(row)),
+    }
+}
+
+impl Plan<'_> {
+    /// Keeps the rows of `sel` for which `expr` is true.
+    fn filter(&self, expr: &Expr, batch: &ColumnBatch, mut sel: Vec<usize>) -> Result<Vec<usize>> {
+        if sel.is_empty() {
+            return Ok(sel);
+        }
+        let vector = |name: &str| batch.columns[self.schema.col_index(name)?].as_ref();
+        match expr {
+            Expr::Binary {
+                left,
+                op: BinOp::And,
+                right,
+            } => {
+                let sel = self.filter(left, batch, sel)?;
+                return self.filter(right, batch, sel);
+            }
+            Expr::Binary {
+                left,
+                op: BinOp::Or,
+                right,
+            } => {
+                let mut kept = self.filter(left, batch, sel.clone())?;
+                let mut taken = kept.iter().peekable();
+                sel.retain(|row| taken.next_if_eq(&row).is_none());
+                kept.extend(self.filter(right, batch, sel)?);
+                kept.sort_unstable();
+                return Ok(kept);
+            }
+            Expr::Between {
+                expr,
+                low,
+                high,
+                negated: false,
+            } if matches!(**expr, Expr::Column { .. }) => {
+                let bound = |op, bound: &Expr| Expr::Binary {
+                    left: expr.clone(),
+                    op,
+                    right: Box::new(bound.clone()),
+                };
+                let sel = self.filter(&bound(BinOp::Ge, low), batch, sel)?;
+                return self.filter(&bound(BinOp::Le, high), batch, sel);
+            }
+            Expr::InList {
+                expr,
+                list,
+                negated,
+            } => {
+                if let Expr::Column { name, .. } = expr.as_ref() {
+                    let ints: Option<Vec<i64>> = list
+                        .iter()
+                        .map(|e| {
+                            if let Expr::Literal(Value::Integer(v)) = e {
+                                Some(*v)
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    if let (Some(mut ints), Some(ColumnVector::Int64 { data, valid })) =
+                        (ints, vector(name))
+                    {
+                        // `x NOT IN ()` is true for NULL.
+                        if !ints.is_empty() {
+                            ints.sort_unstable();
+                            retain_valid(&mut sel, valid, |row| {
+                                ints.binary_search(&data[row]).is_ok() != *negated
+                            });
+                            return Ok(sel);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        if let Some((name, test)) = text_test(expr) {
+            match vector(name) {
+                Some(ColumnVector::Text { data, valid }) => {
+                    retain_valid(&mut sel, valid, |row| test(data.as_str_at(row)));
+                    return Ok(sel);
+                }
+                Some(ColumnVector::DictText { dict, codes, valid }) => {
+                    let mut known: Vec<Option<bool>> = vec![None; dict.len()];
+                    retain_valid(&mut sel, valid, |row| {
+                        let code = codes[row] as usize;
+                        match dict.get(code) {
+                            Some(s) => *known[code].get_or_insert_with(|| test(s)),
+                            None => false,
+                        }
+                    });
+                    return Ok(sel);
+                }
+                _ => {}
+            }
+        }
+        if let Some((name, op, literal)) = column_and_literal(expr) {
+            match (vector(name), literal) {
+                (Some(ColumnVector::Int64 { data, valid }), Value::Integer(v))
+                    if is_comparison(op) =>
+                {
+                    match op {
+                        BinOp::Eq => retain_valid(&mut sel, valid, |row| data[row] == *v),
+                        BinOp::Ne => retain_valid(&mut sel, valid, |row| data[row] != *v),
+                        BinOp::Lt => retain_valid(&mut sel, valid, |row| data[row] < *v),
+                        BinOp::Le => retain_valid(&mut sel, valid, |row| data[row] <= *v),
+                        BinOp::Gt => retain_valid(&mut sel, valid, |row| data[row] > *v),
+                        _ => retain_valid(&mut sel, valid, |row| data[row] >= *v),
+                    }
+                    return Ok(sel);
+                }
+                (Some(ColumnVector::Int64 { data, valid }), Value::Real(_))
+                    if is_comparison(op) =>
+                {
+                    retain_valid(&mut sel, valid, |row| {
+                        cmp_matches(op, &Value::Integer(data[row]), literal)
+                    });
+                    return Ok(sel);
+                }
+                (
+                    Some(ColumnVector::Float64 { data, valid }),
+                    Value::Integer(_) | Value::Real(_),
+                ) if is_comparison(op) => {
+                    retain_valid(&mut sel, valid, |row| {
+                        cmp_matches(op, &Value::Real(data[row]), literal)
+                    });
+                    return Ok(sel);
+                }
+                _ => {}
+            }
+        }
+        self.filter_rows(expr, batch, sel)
+    }
+
+    fn filter_rows(
+        &self,
+        expr: &Expr,
+        batch: &ColumnBatch,
+        mut sel: Vec<usize>,
+    ) -> Result<Vec<usize>> {
+        let kept = self.each_row(expr, batch, &sel, |v| Ok(value_to_bool(v)? == Some(true)))?;
+        let mut kept = kept.into_iter();
+        sel.retain(|_| kept.next() == Some(true));
+        Ok(sel)
+    }
+
+    /// Evaluates any expression with the evaluator of the row path, once per row of `sel`, or once
+    /// per distinct value if it reads a single dictionary column.
+    fn each_row<T: Clone>(
+        &self,
+        expr: &Expr,
+        batch: &ColumnBatch,
+        sel: &[usize],
+        convert: impl Fn(Value) -> Result<T>,
+    ) -> Result<Vec<T>> {
+        let mut used = vec![false; self.schema.columns.len()];
+        collect_expr_columns(expr, self.schema, &mut used)?;
+        let used: Vec<usize> = (0..used.len()).filter(|&c| used[c]).collect();
+        let names: Vec<String> = used
+            .iter()
+            .map(|&c| self.schema.columns[c].name.clone())
+            .collect();
+        let schema = EvalSchema::from_names("", &names).with_now(self.now);
+        let eval = |row: &[Value]| convert(eval_expr_ctx(expr, &schema, Some(row), None, None)?);
+        let value = |col: usize, row: usize| {
+            batch.columns[col]
+                .as_ref()
+                .map_or(Value::Null, |v| v.get_value(row))
+        };
+
+        if let [col] = used[..] {
+            if let Some(ColumnVector::DictText { dict, codes, valid }) = &batch.columns[col] {
+                let null = dict.len();
+                let mut known: Vec<Option<T>> = vec![None; null + 1];
+                return sel
+                    .iter()
+                    .map(|&row| {
+                        let is_null = valid.as_ref().is_some_and(|v| !v[row]);
+                        let code = if is_null {
+                            null
+                        } else {
+                            null.min(codes[row] as usize)
+                        };
+                        if known[code].is_none() {
+                            known[code] = Some(eval(&[value(col, row)])?);
+                        }
+                        Ok(known[code].clone().unwrap())
+                    })
+                    .collect();
+            }
+        }
+        let mut values = vec![Value::Null; used.len()];
+        sel.iter()
+            .map(|&row| {
+                for (v, &col) in values.iter_mut().zip(&used) {
+                    *v = value(col, row);
+                }
+                eval(&values)
+            })
+            .collect()
+    }
+
+    /// Column, literal and arithmetic on them, for every row of the batch. `None` for the rest.
+    fn numbers<'b>(
+        &self,
+        expr: &Expr,
+        batch: &'b ColumnBatch,
+    ) -> Result<Option<(Numbers<'b>, Valid<'b>)>> {
+        let n = batch.row_count;
+        Ok(match expr {
+            Expr::Literal(Value::Integer(v)) => Some((Numbers::Int(Operand::Const(*v)), None)),
+            Expr::Literal(Value::Real(v)) => Some((Numbers::Real(Operand::Const(*v)), None)),
+            Expr::Column { name, .. } => {
+                let col = self
+                    .schema
+                    .col_index(name)
+                    .and_then(|c| batch.columns[c].as_ref());
+                match col {
+                    Some(ColumnVector::Int64 { data, valid }) => Some((
+                        Numbers::Int(Operand::Rows(Cow::Borrowed(data))),
+                        valid.as_deref().map(Cow::Borrowed),
+                    )),
+                    Some(ColumnVector::Float64 { data, valid }) => Some((
+                        Numbers::Real(Operand::Rows(Cow::Borrowed(data))),
+                        valid.as_deref().map(Cow::Borrowed),
+                    )),
+                    _ => None,
+                }
+            }
+            Expr::Binary {
+                left,
+                op: op @ (BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div),
+                right,
+            } => {
+                let (Some((a, a_valid)), Some((b, b_valid))) =
+                    (self.numbers(left, batch)?, self.numbers(right, batch)?)
+                else {
+                    return Ok(None);
+                };
+                let mut valid = both(a_valid, b_valid);
+                let out = match (a, b) {
+                    (Numbers::Int(a), Numbers::Int(b)) => {
+                        Numbers::Int(Operand::Rows(Cow::Owned(match op {
+                            BinOp::Add => a.zip(&b, n, i64::wrapping_add),
+                            BinOp::Sub => a.zip(&b, n, i64::wrapping_sub),
+                            BinOp::Mul => a.zip(&b, n, i64::wrapping_mul),
+                            _ => {
+                                if a.zip(&b, n, |x, y| x == i64::MIN && y == -1)
+                                    .contains(&true)
+                                {
+                                    return Err(Error::Sql("Integer overflow in division".into()));
+                                }
+                                valid = both(valid, Some(Cow::Owned(a.zip(&b, n, |_, y| y != 0))));
+                                a.zip(&b, n, |x, y| if y == 0 { 0 } else { x / y })
+                            }
+                        })))
+                    }
+                    (a, b) => {
+                        let real = |x: Numbers<'b>| match x {
+                            Numbers::Int(x) => x.map(|v| v as f64),
+                            Numbers::Real(x) => x,
+                        };
+                        let (a, b) = (real(a), real(b));
+                        Numbers::Real(Operand::Rows(Cow::Owned(match op {
+                            BinOp::Add => a.zip(&b, n, |x, y| x + y),
+                            BinOp::Sub => a.zip(&b, n, |x, y| x - y),
+                            BinOp::Mul => a.zip(&b, n, |x, y| x * y),
+                            _ => {
+                                valid =
+                                    both(valid, Some(Cow::Owned(a.zip(&b, n, |_, y| y != 0.0))));
+                                a.zip(&b, n, |x, y| x / y)
+                            }
+                        })))
+                    }
+                };
+                Some((out, valid))
+            }
+            _ => None,
+        })
+    }
+
+    /// The values of `expr` for the rows of `sel`. The other rows hold nothing useful.
+    fn compute(
+        &self,
+        expr: &Expr,
+        t: ColumnType,
+        batch: &ColumnBatch,
+        sel: &[usize],
+    ) -> Result<ColumnVector> {
+        let n = batch.row_count;
+        if let Expr::Literal(v) = expr {
+            return Ok(ColumnVector::filled(t, Some(v), n));
+        }
+        if let Some((numbers, valid)) = self.numbers(expr, batch)? {
+            let valid = valid.map(Cow::into_owned);
+            return Ok(match numbers {
+                Numbers::Int(Operand::Rows(v)) => ColumnVector::Int64 {
+                    data: v.into_owned(),
+                    valid,
+                },
+                Numbers::Int(Operand::Const(v)) => ColumnVector::Int64 {
+                    data: vec![v; n],
+                    valid,
+                },
+                Numbers::Real(Operand::Rows(v)) => ColumnVector::Float64 {
+                    data: v.into_owned(),
+                    valid,
+                },
+                Numbers::Real(Operand::Const(v)) => ColumnVector::Float64 {
+                    data: vec![v; n],
+                    valid,
+                },
+            });
+        }
+        let mut values = vec![Value::Null; n];
+        for (&row, v) in sel.iter().zip(self.each_row(expr, batch, sel, Ok)?) {
+            values[row] = v;
+        }
+        Ok(ColumnVector::from_values(t, values))
+    }
+
+    /// Filters a batch and adds the computed columns to it. Returns the rows to aggregate.
+    fn prepare(&self, batch: &mut ColumnBatch, deleted: &[u32]) -> Result<Vec<usize>> {
+        let mut sel: Vec<usize> = (0..batch.row_count).collect();
+        if !deleted.is_empty() {
+            sel.retain(|&row| deleted.binary_search(&(row as u32)).is_err());
+        }
+        if let Some(filter) = &self.filter {
+            sel = if self.filter_may_fail {
+                self.filter_rows(filter, batch, sel)?
+            } else {
+                self.filter(filter, batch, sel)?
+            };
+        }
+        if !sel.is_empty() {
+            for (expr, t) in &self.computed {
+                let computed = self.compute(expr, *t, batch, &sel)?;
+                batch.columns.push(Some(computed));
+            }
+        }
+        Ok(sel)
+    }
+}
+
+// ============================================================================
+// Groups
+// ============================================================================
+
+/// Numbers distinct `(prev, value)` pairs in the order of their first row. A chain of these maps
+/// numbers keys of several columns, where `prev` is the number of the key without its last column.
+#[derive(Default)]
+struct PairMap {
+    pairs: Vec<Pair>,
+    slots: Vec<u32>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct Pair {
+    prev: u32,
+    null: bool,
+    /// An integer, the canonical bits of a REAL, or the number of a text.
+    code: i64,
+}
+
+const EMPTY: u32 = u32::MAX;
+
+impl PairMap {
+    #[inline]
+    fn slot_of(&self, pair: Pair) -> usize {
+        let h =
+            splitmix64(pair.code as u64 ^ splitmix64((pair.prev as u64) << 1 | pair.null as u64));
+        let mask = self.slots.len() - 1;
+        let mut i = h as usize & mask;
+        while self.slots[i] != EMPTY && self.pairs[self.slots[i] as usize] != pair {
+            i = (i + 1) & mask;
+        }
+        i
+    }
+
+    /// Returns the number of the pair and whether it is new.
+    #[inline]
+    fn insert(&mut self, pair: Pair) -> (u32, bool) {
+        if (self.pairs.len() + 1) * 3 > self.slots.len() * 2 {
+            self.slots = vec![EMPTY; (self.slots.len() * 2).max(64)];
+            for id in 0..self.pairs.len() {
+                let i = self.slot_of(self.pairs[id]);
+                self.slots[i] = id as u32;
+            }
+        }
+        let i = self.slot_of(pair);
+        if self.slots[i] != EMPTY {
+            return (self.slots[i], false);
+        }
+        let id = self.pairs.len() as u32;
+        self.slots[i] = id;
+        self.pairs.push(pair);
+        (id, true)
+    }
+
+    fn mem_bytes(&self) -> usize {
+        self.pairs.len() * std::mem::size_of::<Pair>() + self.slots.len() * 4
+    }
+}
+
+/// A set of `(prev, value)` pairs over one column.
+struct ValueMap {
+    slot: usize,
+    texts: StrGroupMap,
+    is_text: bool,
+    map: PairMap,
+}
+
+impl ValueMap {
+    fn new(slot: usize) -> Self {
+        ValueMap {
+            slot,
+            texts: StrGroupMap::new(),
+            is_text: false,
+            map: PairMap::default(),
+        }
+    }
+
+    /// Calls `f` with the map, the position in `sel` and the code of each selected row.
+    fn each_code(
+        &mut self,
+        batch: &ColumnBatch,
+        sel: &[usize],
+        mut f: impl FnMut(&mut PairMap, usize, Option<i64>),
+    ) {
+        let (texts, map) = (&mut self.texts, &mut self.map);
+        let rows = sel.iter().copied().enumerate();
+        let some = |valid: &Option<Vec<bool>>, row: usize| valid.as_ref().map_or(true, |v| v[row]);
+        match &batch.columns[self.slot] {
+            Some(ColumnVector::Int64 { data, valid }) => {
+                rows.for_each(|(i, row)| f(map, i, some(valid, row).then(|| data[row])));
+            }
+            Some(ColumnVector::Float64 { data, valid }) => rows.for_each(|(i, row)| {
+                let code = |v: f64| {
+                    if v.is_nan() {
+                        f64::NAN
+                    } else if v == 0.0 {
+                        0.0
+                    } else {
+                        v
+                    }
+                };
+                f(
+                    map,
+                    i,
+                    some(valid, row).then(|| code(data[row]).to_bits() as i64),
+                );
+            }),
+            Some(ColumnVector::Text { data, valid }) => {
+                self.is_text = true;
+                rows.for_each(|(i, row)| {
+                    f(
+                        map,
+                        i,
+                        some(valid, row).then(|| texts.get_or_insert(data.as_str_at(row)).0 as i64),
+                    );
+                });
+            }
+            Some(ColumnVector::DictText { dict, codes, valid }) => {
+                self.is_text = true;
+                let mut known: Vec<Option<i64>> = vec![None; dict.len()];
+                rows.for_each(|(i, row)| {
+                    let code = codes[row] as usize;
+                    let text = dict.get(code).filter(|_| some(valid, row));
+                    f(
+                        map,
+                        i,
+                        text.map(|s| {
+                            *known[code].get_or_insert_with(|| texts.get_or_insert(s).0 as i64)
+                        }),
+                    );
+                });
+            }
+            Some(ColumnVector::Blob { .. }) | None => rows.for_each(|(i, _)| f(map, i, None)),
+        }
+    }
+
+    /// Adds the pairs of `other`, with `prev` translated by `prevs`. Returns the new number of each
+    /// pair and whether it is new.
+    fn merge<'m>(
+        &'m mut self,
+        other: &'m ValueMap,
+        prevs: &'m [u32],
+    ) -> impl Iterator<Item = (u32, bool)> + 'm {
+        self.is_text |= other.is_text;
+        let texts: Vec<i64> = (0..other.texts.len())
+            .map(|id| {
+                self.texts
+                    .get_or_insert_with_hash(other.texts.key(id), other.texts.hash(id))
+                    .0 as i64
+            })
+            .collect();
+        other.map.pairs.iter().map(move |p| {
+            let code = if other.is_text && !p.null {
+                texts[p.code as usize]
+            } else {
+                p.code
+            };
+            self.map.insert(Pair {
+                prev: prevs[p.prev as usize],
+                null: p.null,
+                code,
+            })
+        })
+    }
+
+    fn mem_bytes(&self) -> usize {
+        self.map.mem_bytes() + self.texts.mem_bytes()
+    }
+}
+
+enum AggState {
+    Plain(VecAggKind, VecAggCol),
+    Distinct(ValueMap, Vec<i64>),
+}
+
+/// The groups of a query. Without GROUP BY there is always one group.
+struct Groups {
+    keys: Vec<ValueMap>,
+    aggs: Vec<AggState>,
+    gids: Vec<u32>,
+}
+
+impl Groups {
+    fn new(plan: &Plan) -> Self {
+        let mut groups = Groups {
+            keys: plan.keys.iter().map(|&slot| ValueMap::new(slot)).collect(),
+            aggs: plan
+                .aggs
+                .iter()
+                .map(|agg| match *agg {
+                    AggPlan::Plain(kind) => AggState::Plain(kind, VecAggCol::new(kind)),
+                    AggPlan::Distinct(slot) => AggState::Distinct(ValueMap::new(slot), Vec::new()),
+                })
+                .collect(),
+            gids: Vec::new(),
+        };
+        groups.resize();
+        groups
+    }
+
+    fn len(&self) -> usize {
+        self.keys.last().map_or(1, |k| k.map.pairs.len())
+    }
+
+    fn resize(&mut self) {
+        let len = self.len();
+        for agg in &mut self.aggs {
+            match agg {
+                AggState::Plain(_, col) => col.resize_empty(len),
+                AggState::Distinct(_, counts) => counts.resize(len, 0),
+            }
+        }
+    }
+
+    fn ingest(&mut self, batch: &ColumnBatch, sel: &[usize]) {
+        if sel.is_empty() {
+            return;
+        }
+        let mut gids = std::mem::take(&mut self.gids);
+        gids.clear();
+        gids.resize(sel.len(), 0);
+        for key in &mut self.keys {
+            key.each_code(batch, sel, |map, i, code| {
+                let pair = Pair {
+                    prev: gids[i],
+                    null: code.is_none(),
+                    code: code.unwrap_or(0),
+                };
+                gids[i] = map.insert(pair).0;
+            });
+        }
+        self.resize();
+        let rows = (sel.len() < batch.row_count).then_some(sel);
+        for agg in &mut self.aggs {
+            match agg {
+                AggState::Plain(kind, col) => {
+                    col.update_rows(*kind, batch, rows, &gids, false, None)
+                }
+                AggState::Distinct(values, counts) => {
+                    values.each_code(batch, sel, |map, i, code| {
+                        if let Some(code) = code {
+                            let new = map
+                                .insert(Pair {
+                                    prev: gids[i],
+                                    null: false,
+                                    code,
+                                })
+                                .1;
+                            counts[gids[i] as usize] += new as i64;
+                        }
+                    })
+                }
+            }
+        }
+        self.gids = gids;
+    }
+
+    /// Adds groups from later rows.
+    fn merge(&mut self, other: Groups) {
+        if !self.keys.is_empty() && self.len() == 0 {
+            *self = other;
+            return;
+        }
+        let mut gids = vec![0u32];
+        for (key, other_key) in self.keys.iter_mut().zip(&other.keys) {
+            gids = key.merge(other_key, &gids).map(|(id, _)| id).collect();
+        }
+        self.resize();
+        for (agg, other_agg) in self.aggs.iter_mut().zip(&other.aggs) {
+            match (agg, other_agg) {
+                (AggState::Plain(_, col), AggState::Plain(_, other_col)) => {
+                    col.merge_from_mapped(other_col, &gids)
+                }
+                (AggState::Distinct(values, counts), AggState::Distinct(other_values, _)) => {
+                    let owners = other_values.map.pairs.iter().map(|p| gids[p.prev as usize]);
+                    for (gid, (_, new)) in owners.zip(values.merge(other_values, &gids)) {
+                        counts[gid as usize] += new as i64;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn mem_bytes(&self) -> usize {
+        let keys: usize = self.keys.iter().map(ValueMap::mem_bytes).sum();
+        let aggs = self.aggs.iter().map(|agg| match agg {
+            AggState::Plain(_, col) => self.len() * std::mem::size_of::<Value>() + col.heap_bytes(),
+            AggState::Distinct(values, counts) => values.mem_bytes() + counts.len() * 8,
+        });
+        keys + aggs.sum::<usize>()
+    }
+
+    /// Code of group `gid` in key column `key`.
+    fn key_code(&self, key: usize, gid: usize) -> Option<i64> {
+        let mut id = gid;
+        for later in self.keys[key + 1..].iter().rev() {
+            id = later.map.pairs[id].prev as usize;
+        }
+        let pair = self.keys[key].map.pairs[id];
+        (!pair.null).then_some(pair.code)
+    }
+
+    /// Value number `slot` of a group, counting the keys first and then the aggregates.
+    fn value(&self, slot: usize, gid: usize) -> Value {
+        match self.keys.get(slot) {
+            Some(key) => match self.key_code(slot, gid) {
+                None => Value::Null,
+                Some(code) if key.is_text => Value::Text(key.texts.key(code as usize).to_owned()),
+                Some(code) => Value::Integer(code),
+            },
+            None => match &self.aggs[slot - self.keys.len()] {
+                AggState::Plain(_, col) => col.finalize_at(gid),
+                AggState::Distinct(_, counts) => Value::Integer(counts[gid]),
+            },
+        }
+    }
+
+    /// `Value::sql_cmp` of two groups on one value.
+    fn cmp(&self, slot: usize, a: usize, b: usize) -> Ordering {
+        match self.keys.get(slot) {
+            Some(key) if key.is_text => {
+                let text = |gid| {
+                    self.key_code(slot, gid)
+                        .map(|code| key.texts.key(code as usize))
+                };
+                text(a).cmp(&text(b))
+            }
+            Some(_) => self.key_code(slot, a).cmp(&self.key_code(slot, b)),
+            None => self.value(slot, a).sql_cmp(&self.value(slot, b)),
+        }
+    }
+}
+
+// ============================================================================
+// Execution
+// ============================================================================
+
+impl Database {
+    fn aggregate(
+        &mut self,
+        plan: &Plan,
+        where_clause: Option<&Expr>,
+    ) -> Result<(Groups, ScanMetrics)> {
+        let schema = plan.schema;
+        let idx = self
+            .find_table_idx(&schema.name)
+            .ok_or_else(|| Error::Schema(format!("No such table: '{}'", schema.name)))?;
+        let all_pages = &self.catalog.tables[idx].pages;
+        let mut metrics = ScanMetrics {
+            total_pages: all_pages.len(),
+            ..Default::default()
+        };
+        let mut pages: Vec<&PageMeta> = Vec::with_capacity(all_pages.len());
+        for page in all_pages.iter().map(|p| &**p).filter(|p| p.live_rows() > 0) {
+            let (zones, blooms) = where_clause.map_or((true, true), |expr| {
+                page_might_match(
+                    expr,
+                    schema,
+                    page.min_rowid,
+                    page.max_rowid,
+                    page.row_count,
+                    &page.zone_maps,
+                    &page.blooms,
+                )
+            });
+            if !zones {
+                metrics.pruned_by_zonemap += 1;
+            } else if !blooms {
+                metrics.pruned_by_bloom += 1;
+            } else {
+                pages.push(page);
+            }
+        }
+        metrics.pages_scanned = pages.len();
+
+        let what = format!("GROUP BY on '{}'", schema.name);
+        let page_bytes = |page: &PageMeta| decoded_bytes(page, schema, Some(&plan.needed));
+        let load = |file: &mut File, page: &PageMeta| -> Result<(ColumnBatch, Vec<usize>)> {
+            let mut batch = read_pax_batch_from_file(file, schema, page, &plan.needed, false)?;
+            let sel = plan.prepare(&mut batch, &page.deleted_slots)?;
+            Ok((batch, sel))
+        };
+        let rounds = plan.rounds(self, &pages);
+        let (path, memory) = (&self.path, &self.memory);
+        let largest = || pages.iter().map(|p| page_bytes(p)).max().unwrap_or(0);
+        let rows: usize = pages.iter().map(|p| p.row_count as usize).sum();
+        let workers = if pages.len() >= 4 || rows >= 16_384 {
+            memory.workers(self.pool.worker_count().min(pages.len()), largest)
+        } else {
+            1
+        };
+        metrics.parallel_workers = workers;
+
+        let mut groups = Groups::new(plan);
+        let mut groups_held = memory.hold();
+        if workers == 1 {
+            let mut page_held = memory.hold();
+            for page in &pages {
+                page_held.set(&what, || page_bytes(page))?;
+                let mut batch = self
+                    .storage
+                    .read_pax_batch(schema, page, &plan.needed, false)?;
+                let sel = plan.prepare(&mut batch, &page.deleted_slots)?;
+                groups.ingest(&batch, &sel);
+                groups_held.set(&what, || groups.mem_bytes())?;
+            }
+        } else if rounds {
+            // Workers decode, and this thread adds the rows up in scan order.
+            let read_ahead = memory.share(READ_AHEAD_BYTES);
+            let mut pages_held = memory.hold();
+            let mut rest = &pages[..];
+            while !rest.is_empty() {
+                let mut bytes = 0;
+                let fits = rest.iter().take(workers).take_while(|page| {
+                    bytes += page_bytes(page);
+                    bytes <= read_ahead
+                });
+                let (window, tail) = rest.split_at(fits.count().max(1));
+                rest = tail;
+                pages_held.set(&what, || window.iter().map(|p| page_bytes(p)).sum())?;
+                let loaded = self
+                    .pool
+                    .execute_indexed(window, |_, page| load(&mut File::open(path)?, page));
+                for batch in loaded {
+                    let (batch, sel) = batch?;
+                    groups.ingest(&batch, &sel);
+                }
+                groups_held.set(&what, || groups.mem_bytes())?;
+            }
+        } else {
+            let shard_len = pages.len().div_ceil(workers);
+            let shards: Vec<&[&PageMeta]> = pages.chunks(shard_len).collect();
+            let parts = self
+                .pool
+                .execute_indexed(&shards, |_, shard| -> Result<(Groups, Held)> {
+                    let mut part = Groups::new(plan);
+                    let (mut page_held, mut held) = (memory.hold(), memory.hold());
+                    let mut file = File::open(path)?;
+                    for page in *shard {
+                        page_held.set(&what, || page_bytes(page))?;
+                        let (batch, sel) = load(&mut file, page)?;
+                        part.ingest(&batch, &sel);
+                        held.set(&what, || part.mem_bytes())?;
+                    }
+                    Ok((part, held))
+                });
+            for part in parts {
+                let (part, held) = part?;
+                groups.merge(part);
+                groups_held.absorb(held);
+            }
+        }
+
+        if let Some(hot) = self.hot_buffers.get(&schema.name.to_ascii_lowercase()) {
+            for rows in hot.chunks() {
+                let columns = schema.columns.iter().enumerate().map(|(c, col)| {
+                    let values = || rows.iter().map(|r| r.values[c].clone()).collect();
+                    plan.needed[c].then(|| ColumnVector::from_values(col.col_type, values()))
+                });
+                let mut batch = ColumnBatch {
+                    row_count: rows.len(),
+                    rowids: Vec::new(),
+                    columns: columns.collect(),
+                };
+                let sel = plan.prepare(&mut batch, &[])?;
+                groups.ingest(&batch, &sel);
+            }
+        }
+        groups_held.set(&what, || groups.mem_bytes())?;
+        Ok((groups, metrics))
+    }
+}
+
+/// An output or sort column: a value of the group, or an expression over them for every group.
+enum Output {
+    Slot(usize),
+    Values(Vec<Value>),
+}
+
+/// Runs a single-table aggregate, or returns `None` if the row path has to.
+pub(crate) fn try_aggregate(
+    db: &mut Database,
+    sel: &SelectStmt,
+    schema: &TableSchema,
+    alias: &str,
+) -> Result<Option<(Vec<String>, Vec<Vec<Value>>, String)>> {
+    match run(db, sel, schema, alias) {
+        // The row path decides which statements fail, and with which message.
+        Err(Error::Sql(_)) => Ok(None),
+        other => other,
+    }
+}
+
+fn run(
+    db: &mut Database,
+    sel: &SelectStmt,
+    schema: &TableSchema,
+    alias: &str,
+) -> Result<Option<(Vec<String>, Vec<Vec<Value>>, String)>> {
+    let mut plan = Plan {
+        schema,
+        now: db.stmt_now(),
+        filter: None,
+        filter_may_fail: false,
+        computed: Vec::new(),
+        keys: Vec::new(),
+        aggs: Vec::new(),
+        key_names: Vec::new(),
+        agg_names: Vec::new(),
+        needed: vec![false; schema.columns.len()],
+    };
+    let Some((items, having, order)) = compile(db, &mut plan, sel, alias)? else {
+        return Ok(None);
+    };
+    let (groups, metrics) = db.aggregate(&plan, plan.filter.as_ref())?;
+
+    let slots = plan.keys.len() + plan.aggs.len();
+    let names: Vec<String> = (0..plan.keys.len())
+        .map(|k| format!("k{}", k))
+        .chain((0..plan.aggs.len()).map(|a| format!("a{}", a)))
+        .collect();
+    let group_schema = EvalSchema::from_names("", &names).with_now(plan.now);
+    let output = |expr: &Expr| -> Result<Output> {
+        if let Expr::Column { name, .. } = expr {
+            if let Some(slot) = names.iter().position(|n| n == name) {
+                return Ok(Output::Slot(slot));
+            }
+        }
+        let mut used = vec![false; slots];
+        mark_slots(expr, &names, &mut used);
+        let mut row = vec![Value::Null; slots];
+        let values = (0..groups.len()).map(|gid| {
+            for slot in (0..slots).filter(|&s| used[s]) {
+                row[slot] = groups.value(slot, gid);
+            }
+            eval_expr_ctx(expr, &group_schema, Some(&row), None, None)
+        });
+        Ok(Output::Values(values.collect::<Result<_>>()?))
+    };
+    let mut held = db.memory().hold();
+    let mut output = |expr: &Expr| -> Result<Output> {
+        let out = output(expr)?;
+        held.add("The GROUP BY result", || match &out {
+            Output::Slot(_) => 0,
+            Output::Values(values) => values_bytes(values),
+        })?;
+        Ok(out)
+    };
+
+    let mut gids: Vec<usize> = (0..groups.len()).collect();
+    if let Some(having) = &having {
+        let having = output(having)?;
+        let mut kept = Vec::new();
+        for gid in gids {
+            let v = match &having {
+                Output::Slot(slot) => groups.value(*slot, gid),
+                Output::Values(values) => values[gid].clone(),
+            };
+            if value_to_bool(v)? == Some(true) {
+                kept.push(gid);
+            }
+        }
+        gids = kept;
+    }
+    let items = items.iter().map(&mut output).collect::<Result<Vec<_>>>()?;
+    let order = order
+        .iter()
+        .map(|(expr, asc)| Ok((output(expr)?, *asc)))
+        .collect::<Result<Vec<_>>>()?;
+
+    let start = sel.offset.unwrap_or(0).min(gids.len());
+    let end = sel
+        .limit
+        .map_or(gids.len(), |l| start.saturating_add(l).min(gids.len()));
+    if !order.is_empty() {
+        // Ties keep the order of the first rows, as the stable sort of the row path does.
+        let by_order = |&a: &usize, &b: &usize| {
+            for (key, asc) in &order {
+                let ord = match key {
+                    Output::Slot(slot) => groups.cmp(*slot, a, b),
+                    Output::Values(values) => values[a].sql_cmp(&values[b]),
+                };
+                if ord.is_ne() {
+                    return if *asc { ord } else { ord.reverse() };
+                }
+            }
+            a.cmp(&b)
+        };
+        if end > 0 && end < gids.len() {
+            gids.select_nth_unstable_by(end - 1, by_order);
+            gids.truncate(end);
+        }
+        gids.sort_unstable_by(by_order);
+    }
+    let mut rows = Vec::with_capacity(end - start);
+    for &gid in &gids[start..end] {
+        let row: Vec<Value> = items
+            .iter()
+            .map(|item| match item {
+                Output::Slot(slot) => groups.value(*slot, gid),
+                Output::Values(values) => values[gid].clone(),
+            })
+            .collect();
+        held.add("The GROUP BY result", || values_bytes(&row) + ALLOC_BYTES)?;
+        rows.push(row);
+    }
+
+    let labels = sel.items.iter().filter_map(|item| match item {
+        SelectItem::Expr { expr, alias } => {
+            Some(alias.clone().unwrap_or_else(|| default_expr_label(expr)))
+        }
+        SelectItem::Wildcard(_) => None,
+    });
+    let parallel = match metrics.parallel_workers {
+        0 | 1 => String::new(),
+        n => format!(" | PARALLEL (workers={})", n),
+    };
+    let text = format!(
+        "COLUMNAR SCAN + HASH AGGREGATE '{}' (group_by={}){} | total_pages={} | pruned: zonemap={} bloom={} | scanned={} -> {} groups",
+        schema.name,
+        sel.group_by.len(),
+        parallel,
+        metrics.total_pages,
+        metrics.pruned_by_zonemap,
+        metrics.pruned_by_bloom,
+        metrics.pages_scanned,
+        rows.len()
+    );
+    Ok(Some((labels.collect(), rows, text)))
+}
+
+fn mark_slots(expr: &Expr, names: &[String], used: &mut [bool]) {
+    if let Expr::Column { name, .. } = expr {
+        if let Some(slot) = names.iter().position(|n| n == name) {
+            used[slot] = true;
+        }
+    }
+    map_children(expr, &mut |e| {
+        mark_slots(e, names, used);
+        Some(e.clone())
+    });
+}
+
+type Compiled = (Vec<Expr>, Option<Expr>, Vec<(Expr, bool)>);
+
+/// Fills `plan` and returns the SELECT list, HAVING and ORDER BY over the groups.
+fn compile(
+    db: &Database,
+    plan: &mut Plan,
+    sel: &SelectStmt,
+    alias: &str,
+) -> Result<Option<Compiled>> {
+    let schema = plan.schema;
+    if !sel.joins.is_empty() || sel.distinct {
+        return Ok(None);
+    }
+    let names = EvalSchema::from_single(alias, schema);
+    if let Some(expr) = &sel.where_clause {
+        let Some(filter) = canonical(expr, schema, alias) else {
+            return Ok(None);
+        };
+        // An index reads fewer pages.
+        if db
+            .match_index_plan(&schema.name, &extract_column_predicates(expr))
+            .is_some()
+        {
+            return Ok(None);
+        }
+        collect_expr_columns(&filter, schema, &mut plan.needed)?;
+        plan.filter_may_fail = may_fail(&filter, schema);
+        plan.filter = Some(filter);
+    }
+    for expr in &sel.group_by {
+        let resolved = substitute_select_aliases(expr, &sel.items, &names, false)?;
+        // `-0.0` and `0.0` are one group, whose value is that of its first row, so a REAL key
+        // would need more than the pair maps hold.
+        let key = canonical(&resolved, schema, alias).and_then(|key| {
+            let (slot, t) = plan.slot(&key)?;
+            matches!(t, ColumnType::Integer | ColumnType::Text).then_some((slot, key))
+        });
+        let Some((slot, key)) = key else {
+            return Ok(None);
+        };
+        plan.keys.push(slot);
+        plan.key_names.push(format!("{:?}", key));
+    }
+
+    let mut items = Vec::with_capacity(sel.items.len());
+    for item in &sel.items {
+        let SelectItem::Expr { expr, .. } = item else {
+            return Ok(None);
+        };
+        let Some(expr) = plan.over_groups(expr, alias) else {
+            return Ok(None);
+        };
+        items.push(expr);
+    }
+    let mut over_groups = |expr: &Expr| -> Result<Option<Expr>> {
+        let resolved = substitute_select_aliases(expr, &sel.items, &names, true)?;
+        Ok(plan.over_groups(&resolved, alias))
+    };
+    let having = match &sel.having {
+        None => None,
+        Some(expr) => match over_groups(expr)? {
+            None => return Ok(None),
+            some => some,
+        },
+    };
+    let mut order = Vec::with_capacity(sel.order_by.len());
+    for (expr, asc) in &sel.order_by {
+        // A bare name is an alias of the SELECT list first and one of its columns second.
+        let mut item = None;
+        if let Expr::Column { table: None, name } = expr {
+            let is_alias = |i: &SelectItem| matches!(i, SelectItem::Expr { alias: Some(a), .. } if a.eq_ignore_ascii_case(name));
+            let is_column = |i: &SelectItem| {
+                matches!(i, SelectItem::Expr { alias: None, expr: Expr::Column { name: c, .. } }
+                    if c.eq_ignore_ascii_case(name))
+            };
+            item = sel.items.iter().position(is_alias);
+            if item.is_none() {
+                let mut columns = (0..items.len()).filter(|&i| is_column(&sel.items[i]));
+                item = columns.next();
+                if columns.next().is_some() {
+                    return Ok(None);
+                }
+            }
+        }
+        let resolved = match item {
+            Some(pos) => items[pos].clone(),
+            None => match over_groups(expr)? {
+                Some(expr) => expr,
+                None => return Ok(None),
+            },
+        };
+        order.push((resolved, *asc));
+    }
+    Ok(Some((items, having, order)))
+}

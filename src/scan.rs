@@ -7,7 +7,7 @@ use crate::types::{ColumnType, Error, Result, Row, TableSchema, Value};
 use crate::Database;
 
 /// Limit on the estimated decoded size of the pages read ahead by one scan.
-const READ_AHEAD_BYTES: usize = 32 << 20;
+pub(crate) const READ_AHEAD_BYTES: usize = 32 << 20;
 
 /// Decoded size of a page in memory, estimated from its metadata. With `needed`, only those
 /// columns are decoded.
