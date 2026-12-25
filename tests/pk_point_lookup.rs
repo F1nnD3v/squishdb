@@ -57,6 +57,7 @@ fn assert_same(mut run: impl FnMut(&str) -> Vec<QueryResult>, ids: impl IntoIter
 }
 
 const DDL: &str = "CREATE TABLE t (a TEXT, id INTEGER PRIMARY KEY, b REAL, c BLOB)";
+const DDL_WIDE: &str = "CREATE TABLE t (a TEXT, id INTEGER PRIMARY KEY, b REAL, c BLOB";
 
 fn batch(ids: impl IntoIterator<Item = i64>) -> Vec<Vec<Value>> {
     ids.into_iter()
@@ -173,4 +174,29 @@ fn mvcc_snapshots_keep_their_rows() {
     assert!(name(&mut reader, 20).is_empty());
     assert_eq!(name(&mut reader, 41).len(), 1);
     assert_same(|q| reader.execute(q).unwrap(), 1..=42);
+}
+
+#[test]
+fn a_wide_table_beyond_512_cached_columns_matches_a_scan() {
+    let dir = TestDir::new("wide");
+    let mut db = Database::open_with_options(dir.file(), options(16)).unwrap();
+    let extra: String = (0..20).map(|c| format!(", c{c} {}", ["TEXT", "INTEGER"][c % 2])).collect();
+    db.execute(&format!("{DDL_WIDE}{extra});")).unwrap();
+    let row = |i: i64| {
+        let text = move |c: i64| if (i + c) % 7 == 0 { Value::Null } else { Value::Text(format!("{i}-{c}")) };
+        let extra = (0..20).map(move |c| if c % 2 == 0 { text(c) } else { Value::Integer(i * c) });
+        [Value::Text(format!("name {i}")), Value::Integer(i), Value::Real(0.5), Value::Null].into_iter().chain(extra)
+    };
+    // 60 pages with 24 columns.
+    db.bulk_insert("t", (0..960).map(|i| row(i).collect()).collect()).unwrap();
+    let ids = || (0..960).step_by(7);
+    let mut check = |sql: &str| {
+        db.execute(sql).unwrap();
+        // The second pass reads the cache.
+        assert_same(|q| db.execute(q).unwrap(), ids().chain(ids()));
+    };
+    check("");
+    check("UPDATE t SET c2 = 'new', c3 = -1 WHERE id % 14 = 0; DELETE FROM t WHERE id BETWEEN 100 AND 200;");
+    check("ALTER TABLE t DROP COLUMN c5;");
+    check("VACUUM;");
 }
