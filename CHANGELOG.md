@@ -4,6 +4,12 @@ All notable changes to SquishDB are listed here. The format follows Keep a Chang
 
 ## [Unreleased]
 
+## [0.6.0-alpha.1] - 2026-12-25
+
+This release writes format 5 (`SQSHDB05`), as `v0.5.0-alpha.1` to `v0.5.0-alpha.3` do, and those releases can open its files. It upgrades `SQSHDB04` files when it opens them for writing. That upgrade cannot be reversed, so copy such a file first.
+
+Rust code that builds `DbOptions` or `TableEntry` values, or matches every `Error` variant, may need changes. `LIKE` returns other rows for some text with accented letters. See "Changed" and "Fixed".
+
 ### Added
 
 - `squishdb import` and `squishdb export` CLI commands for CSV, TSV, Parquet, and Arrow IPC files.

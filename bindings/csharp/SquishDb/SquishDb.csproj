@@ -7,7 +7,7 @@
     <AssemblyName>SquishDb.Net</AssemblyName>
     <RootNamespace>SquishDb</RootNamespace>
     <PackageId>SquishDb</PackageId>
-    <Version>0.5.0-alpha.3</Version>
+    <Version>0.6.0-alpha.1</Version>
     <Authors>F1nnD3v</Authors>
     <Description>Embedded single-file SQL database in Rust with PAX-v4 columnar compression via P/Invoke.</Description>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>

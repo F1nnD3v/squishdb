@@ -6,7 +6,7 @@
 
 SquishDB is a single-file embedded SQL database written in Rust. It stores rows in 16,384-row columnar pages and picks the smallest lossless codec for each column on each page. On our five synthetic relational datasets, in original row order with the balanced profile, files come out 7.3x smaller overall than vacuumed SQLite files. Four datasets shrink by 5.4x to 18.7x and the UUID dataset by 1.96x. Each file is also smaller than Parquet at Zstd level 9 in the same row order, by 0.2% for article text and 1.3x to 3.8x for the rest. SquishDB has bit-exact round-trips for integers, IEEE-754 floats, text, and blobs.
 
-This release is `v0.5.0-alpha.3` (`SQSHDB05`). Existing `SQSHDB04` databases migrate forward automatically on open. Keep separate backups if you put production data in an alpha release. Read the [documentation](https://f1nnd3v.github.io/squishdb/) and [CHANGELOG.md](CHANGELOG.md).
+This release is `v0.6.0-alpha.1` (`SQSHDB05`). Existing `SQSHDB04` databases migrate forward automatically on open. Keep separate backups if you put production data in an alpha release. Read the [documentation](https://f1nnd3v.github.io/squishdb/) and [CHANGELOG.md](CHANGELOG.md).
 
 For full CLI flags, Rust API examples, SQL syntax, and tuning notes, read [docs/GUIDE.md](docs/GUIDE.md). For Python, TypeScript/JavaScript, Java/Kotlin, C#/.NET, Go, C, and C++ bindings, read [docs/BINDINGS.md](docs/BINDINGS.md).
 
@@ -30,15 +30,15 @@ You can also download release archives and binding packages (Python `.whl`, npm 
 
 ### Install with Cargo
 
-Build the released version from its Git tag. crates.io does not have `0.5.0-alpha.3`.
+Build the released version from its Git tag. crates.io does not have `0.6.0-alpha.1`.
 
 ```bash
-cargo install --git https://github.com/F1nnD3v/squishdb --tag v0.5.0-alpha.3 squishdb
+cargo install --git https://github.com/F1nnD3v/squishdb --tag v0.6.0-alpha.1 squishdb
 ```
 
 ### Run the released CLI
 
-These commands work in `v0.5.0-alpha.3`. The migration example expects your own SQLite file at `legacy.sqlite` with a `readings` table.
+These commands work in `v0.6.0-alpha.1`. The migration example expects your own SQLite file at `legacy.sqlite` with a `readings` table.
 
 <!-- smoke: released -->
 ```bash
@@ -66,9 +66,9 @@ squishdb sensors.sqdb
 squishdb stats sensors.sqdb
 ```
 
-### Try unreleased features from main
+### Import, check, and analyze files
 
-`v0.5.0-alpha.3` does not have `squishdb import`, `squishdb export`, `squishdb check`, `squishdb analyze`, `migrate --verify`, `TIME_BUCKET`, `NOW`, `FIRST`, `LAST`, `CAST`, `INSERT ... SELECT`, or `GROUP BY` on a `SELECT` alias. That CLI treats `import`, `export`, `check`, and `analyze` as database file names and opens the REPL. Build `main` to use them:
+These commands are new in `v0.6.0-alpha.1`. The examples use the path of a source build, so that your shell does not run an older `squishdb` from your `PATH`. With an installed release, type `squishdb` instead:
 
 ```bash
 git clone https://github.com/F1nnD3v/squishdb.git
@@ -76,7 +76,7 @@ cd squishdb
 cargo build --release
 ```
 
-Cargo writes the CLI to `./target/release/squishdb`, or `.\target\release\squishdb.exe` on Windows. Use that path so your shell does not run an older `squishdb` from your `PATH`. The default build reads and writes CSV and TSV:
+Cargo writes the CLI to `./target/release/squishdb`, or `.\target\release\squishdb.exe` on Windows. The default build reads and writes CSV and TSV:
 
 <!-- smoke: main -->
 ```bash
@@ -123,7 +123,7 @@ Import into a new table infers INTEGER, REAL, or TEXT for each CSV column and ke
 
 ### Verify a SQLite migration
 
-This also needs a build of `main`. `squishdb migrate --verify` writes to a temporary file, reopens it, compares every row and index entry with the SQLite source, and only then replaces the destination. This example creates a source file with 100,000 rows:
+`squishdb migrate --verify` writes to a temporary file, reopens it, compares every row and index entry with the SQLite source, and only then replaces the destination. This example creates a source file with 100,000 rows:
 
 ```bash
 python3 - <<'EOF'
@@ -156,7 +156,7 @@ Add the released crate to `Cargo.toml` from its Git tag:
 
 ```toml
 [dependencies]
-squishdb = { git = "https://github.com/F1nnD3v/squishdb", tag = "v0.5.0-alpha.3" }
+squishdb = { git = "https://github.com/F1nnD3v/squishdb", tag = "v0.6.0-alpha.1" }
 ```
 
 Single-handle usage:

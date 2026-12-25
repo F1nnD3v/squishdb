@@ -40,7 +40,7 @@
   <main id="main" class="wrap">
     <article class="article">
       <h1>How SquishDB stores SQL databases 6x to 19.4x smaller than SQLite in pure Rust</h1>
-      <p class="byline">Written for v0.5.0-alpha.3. File paths link to the source on GitHub.</p>
+      <p class="byline">Written for v0.6.0-alpha.1. File paths link to the source on GitHub.</p>
 
       <p>Take 150,000 sensor readings from 64 devices. In a vacuumed SQLite file they use 7.82 MB, or 54.7 bytes per row. In SquishDB they use 0.40 MB, or 2.8 bytes per row, and every value comes back bit for bit.</p>
       <p>SquishDB is an embedded SQL database that keeps everything in one file, like SQLite. The difference in size comes from how it lays out a page and how it encodes each column.</p>
@@ -201,7 +201,7 @@ curl -fsSL https://f1nnd3v.github.io/squishdb/install.sh | sh
 irm https://f1nnd3v.github.io/squishdb/install.ps1 | iex
 
 squishdb migrate copy.sqlite copy.sqdb</code></pre>
-      <p>You can also build the release with <code>cargo install --git https://github.com/F1nnD3v/squishdb --tag v0.5.0-alpha.3 squishdb</code>, or download archives from the <a href="https://github.com/F1nnD3v/squishdb/releases">releases page</a>. If your ratio is poor or a value comes back wrong, open a <a href="https://github.com/F1nnD3v/squishdb/issues">GitHub issue</a> with the table schema.</p>
+      <p>You can also build the release with <code>cargo install --git https://github.com/F1nnD3v/squishdb --tag v0.6.0-alpha.1 squishdb</code>, or download archives from the <a href="https://github.com/F1nnD3v/squishdb/releases">releases page</a>. If your ratio is poor or a value comes back wrong, open a <a href="https://github.com/F1nnD3v/squishdb/issues">GitHub issue</a> with the table schema.</p>
     </article>
   </main>
 
