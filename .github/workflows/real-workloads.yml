@@ -4,8 +4,6 @@ name: Real workloads
 # docs/BENCHMARKS.md describes how to publish them.
 on:
   workflow_dispatch:
-  push:
-    branches: ["bench/40-real-workloads"]
 
 permissions:
   contents: read

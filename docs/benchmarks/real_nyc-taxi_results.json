@@ -1,0 +1,6053 @@
+{
+  "verified": true,
+  "run": {
+    "mode": "full",
+    "started_utc": "2026-12-25T01:56:14+00:00",
+    "commit": "7fe64178c407cb69d64fd7ecc77e325ac09e6a03",
+    "uncommitted_changes": false,
+    "hardware": {
+      "cpu": "AMD EPYC 9V45 96-Core Processor",
+      "logical_cores": 4,
+      "ram_bytes": 16759398400
+    },
+    "os": "Linux-7.0.0-1024-azure-x86_64-with-glibc2.43",
+    "versions": {
+      "python": "3.12.16",
+      "rustc": "rustc 1.101.0 (4fe83d837 2026-12-22)"
+    },
+    "quantiles": {
+      "method": "linear interpolation between order statistics (Hyndman-Fan type 7)",
+      "min_samples_above_percentile": 10
+    },
+    "cache_conditions": {
+      "warm_connection": {
+        "measured": true,
+        "series": [
+          "warm_query_ms",
+          "warm_execute_ms"
+        ],
+        "meaning": "The connection has already run the warmup queries."
+      },
+      "fresh_process": {
+        "measured": true,
+        "series": [
+          "open_ms",
+          "open_and_first_query_ms"
+        ],
+        "meaning": "The first query of a new process. The run has just written the file and does not empty the OS file cache, so the file is probably still in memory."
+      },
+      "cold_os_cache": {
+        "measured": false,
+        "meaning": "Not measured. Emptying the OS file cache needs administrator rights."
+      }
+    },
+    "command": "python3 benchmarks/real_world.py --preset nyc-taxi",
+    "sizes": {
+      "rounds": 5,
+      "samples": 4,
+      "load_rounds": 3
+    },
+    "timeout_s": 120
+  },
+  "preset": "nyc-taxi",
+  "dataset": {
+    "dataset": "NYC TLC yellow taxi trip records, January 2024",
+    "licence": "NYC.gov terms of use, no separate data licence. The TLC does not guarantee accuracy or completeness.",
+    "schema_mapping": "Timestamps are INTEGER epochs in seconds. The run fails if that loses precision. tpep_pickup_datetime is the column ts. Integers, booleans and dates (days since 1970-01-01) are INTEGER, floats and decimals are REAL, text is TEXT.",
+    "selection": "Every row of the file, with the few trips whose timestamps lie outside the month.",
+    "data_kind": "real",
+    "disclaimer": null,
+    "scale": 1.0,
+    "limit": null,
+    "sources": [
+      {
+        "url": "https://d37ci6vzurychx.cloudfront.net/trip-data/yellow_tripdata_2024-01.parquet",
+        "published": "2024-03-21",
+        "downloaded": "2026-12-25",
+        "bytes": 49961641,
+        "sha256": "c4d59da7bbc8abaeeeb1727947ee93d9891a71acb42854bd80db1571b2030510",
+        "pinned": true
+      }
+    ],
+    "tables": [
+      {
+        "name": "trips",
+        "rows": 2964624,
+        "columns": [
+          [
+            "VendorID",
+            "INTEGER"
+          ],
+          [
+            "tpep_dropoff_datetime",
+            "INTEGER"
+          ],
+          [
+            "passenger_count",
+            "INTEGER"
+          ],
+          [
+            "trip_distance",
+            "REAL"
+          ],
+          [
+            "RatecodeID",
+            "INTEGER"
+          ],
+          [
+            "store_and_fwd_flag",
+            "TEXT"
+          ],
+          [
+            "PULocationID",
+            "INTEGER"
+          ],
+          [
+            "DOLocationID",
+            "INTEGER"
+          ],
+          [
+            "payment_type",
+            "INTEGER"
+          ],
+          [
+            "fare_amount",
+            "REAL"
+          ],
+          [
+            "extra",
+            "REAL"
+          ],
+          [
+            "mta_tax",
+            "REAL"
+          ],
+          [
+            "tip_amount",
+            "REAL"
+          ],
+          [
+            "tolls_amount",
+            "REAL"
+          ],
+          [
+            "improvement_surcharge",
+            "REAL"
+          ],
+          [
+            "total_amount",
+            "REAL"
+          ],
+          [
+            "congestion_surcharge",
+            "REAL"
+          ],
+          [
+            "Airport_fee",
+            "REAL"
+          ],
+          [
+            "ts",
+            "INTEGER"
+          ]
+        ],
+        "sha256": "ea61bd1986a372203f35fd9553857cd58ab5e945785700b6a629d62a80974db4"
+      }
+    ]
+  },
+  "sizes_bytes": {
+    "sqlite": 258113536,
+    "duckdb": 69480448,
+    "parquet": 37818623,
+    "squishdb": 33767085
+  },
+  "bytes_divided_by_squishdb_bytes": {
+    "sqlite": 7.643938942316164,
+    "duckdb": 2.0576383184986207,
+    "parquet": 1.119984831382395,
+    "squishdb": 1.0
+  },
+  "squish_profile": "balanced",
+  "parquet_options": {
+    "compression": "zstd",
+    "compression_level": 9,
+    "row_group_size": 1048576,
+    "use_dictionary": true
+  },
+  "load": {
+    "sqlite": {
+      "load_ms": {
+        "samples": [
+          7267.17935,
+          6904.465732,
+          7148.603571
+        ],
+        "summary": {
+          "n": 3,
+          "min": 6904.465732,
+          "median": 7148.603571,
+          "p95": null,
+          "p99": null,
+          "max": 7267.17935
+        }
+      },
+      "peak_rss_bytes": {
+        "samples": [
+          218370048,
+          216793088,
+          214904832
+        ],
+        "summary": {
+          "n": 3,
+          "min": 214904832,
+          "median": 216793088,
+          "p95": null,
+          "p99": null,
+          "max": 218370048
+        }
+      },
+      "file_bytes": {
+        "samples": [
+          258113536,
+          258113536,
+          258113536
+        ],
+        "summary": {
+          "n": 3,
+          "min": 258113536,
+          "median": 258113536,
+          "p95": null,
+          "p99": null,
+          "max": 258113536
+        }
+      }
+    },
+    "duckdb": {
+      "load_ms": {
+        "samples": [
+          882.482642,
+          877.719076,
+          865.065397
+        ],
+        "summary": {
+          "n": 3,
+          "min": 865.065397,
+          "median": 877.719076,
+          "p95": null,
+          "p99": null,
+          "max": 882.482642
+        }
+      },
+      "peak_rss_bytes": {
+        "samples": [
+          598769664,
+          589381632,
+          554307584
+        ],
+        "summary": {
+          "n": 3,
+          "min": 554307584,
+          "median": 589381632,
+          "p95": null,
+          "p99": null,
+          "max": 598769664
+        }
+      },
+      "file_bytes": {
+        "samples": [
+          69480448,
+          69480448,
+          69480448
+        ],
+        "summary": {
+          "n": 3,
+          "min": 69480448,
+          "median": 69480448,
+          "p95": null,
+          "p99": null,
+          "max": 69480448
+        }
+      }
+    },
+    "parquet": {
+      "load_ms": {
+        "samples": [
+          1489.8662070000057
+        ],
+        "summary": {
+          "n": 1,
+          "min": 1489.8662070000057,
+          "median": 1489.8662070000057,
+          "p95": null,
+          "p99": null,
+          "max": 1489.8662070000057
+        }
+      },
+      "file_bytes": {
+        "samples": [
+          37818623
+        ],
+        "summary": {
+          "n": 1,
+          "min": 37818623,
+          "median": 37818623,
+          "p95": null,
+          "p99": null,
+          "max": 37818623
+        }
+      }
+    },
+    "squishdb": {
+      "load_ms": {
+        "samples": [
+          2923.0874120000008,
+          2834.611936999991,
+          2781.9976870000005
+        ],
+        "summary": {
+          "n": 3,
+          "min": 2781.9976870000005,
+          "median": 2834.611936999991,
+          "p95": null,
+          "p99": null,
+          "max": 2923.0874120000008
+        }
+      },
+      "peak_rss_bytes": {
+        "samples": [
+          90734592,
+          90669056,
+          90238976
+        ],
+        "summary": {
+          "n": 3,
+          "min": 90238976,
+          "median": 90669056,
+          "p95": null,
+          "p99": null,
+          "max": 90734592
+        }
+      },
+      "file_bytes": {
+        "samples": [
+          33767085,
+          33767085,
+          33767085
+        ],
+        "summary": {
+          "n": 3,
+          "min": 33767085,
+          "median": 33767085,
+          "p95": null,
+          "p99": null,
+          "max": 33767085
+        }
+      }
+    }
+  },
+  "queries": [
+    {
+      "name": "full scan aggregate",
+      "kind": "full scan",
+      "rewrites": [],
+      "sql": {
+        "sqlite": "SELECT COUNT(*), AVG(fare_amount), SUM(trip_distance) FROM trips",
+        "duckdb": "SELECT COUNT(*), AVG(fare_amount), SUM(trip_distance) FROM trips",
+        "parquet": "SELECT COUNT(*), AVG(fare_amount), SUM(trip_distance) FROM trips",
+        "squishdb": "SELECT COUNT(*), AVG(fare_amount), SUM(trip_distance) FROM trips"
+      },
+      "status": {
+        "sqlite": "verified",
+        "duckdb": "verified",
+        "parquet": "verified",
+        "squishdb": "verified"
+      },
+      "timeout_s": 120,
+      "result_rows": 1,
+      "latency": {
+        "warmup_queries": 1,
+        "samples_per_round": [
+          4,
+          4,
+          4,
+          4,
+          4
+        ],
+        "order": [
+          [
+            "sqlite",
+            "duckdb",
+            "parquet",
+            "squishdb"
+          ],
+          [
+            "squishdb",
+            "parquet",
+            "duckdb",
+            "sqlite"
+          ],
+          [
+            "sqlite",
+            "duckdb",
+            "parquet",
+            "squishdb"
+          ],
+          [
+            "squishdb",
+            "parquet",
+            "duckdb",
+            "sqlite"
+          ],
+          [
+            "sqlite",
+            "duckdb",
+            "parquet",
+            "squishdb"
+          ]
+        ],
+        "engines": {
+          "sqlite": {
+            "settings": {
+              "version": "3.46.1",
+              "workers": 1,
+              "read_transaction": "one per connection",
+              "cache_size": -2000,
+              "page_size": 4096,
+              "journal_mode": "delete",
+              "read_only": true,
+              "prepared_statements": false
+            },
+            "open_ms": {
+              "samples": [
+                0.158579,
+                0.151027,
+                0.182354,
+                0.147843,
+                0.125589
+              ],
+              "summary": {
+                "n": 5,
+                "min": 0.125589,
+                "median": 0.151027,
+                "p95": null,
+                "p99": null,
+                "max": 0.182354
+              }
+            },
+            "open_and_first_query_ms": {
+              "samples": [
+                199.54686,
+                216.608036,
+                197.414418,
+                204.782681,
+                207.601921
+              ],
+              "summary": {
+                "n": 5,
+                "min": 197.414418,
+                "median": 204.782681,
+                "p95": null,
+                "p99": null,
+                "max": 216.608036
+              }
+            },
+            "warm_query_ms": {
+              "samples": [
+                194.854623,
+                197.067992,
+                197.356896,
+                198.427326,
+                200.335572,
+                196.40521,
+                200.498096,
+                193.827042,
+                196.206741,
+                199.741858,
+                203.030185,
+                200.419919,
+                204.96224,
+                205.416043,
+                198.541563,
+                204.301166,
+                203.045587,
+                201.674936,
+                199.441547,
+                199.13157
+              ],
+              "summary": {
+                "n": 20,
+                "min": 193.827042,
+                "median": 199.5917025,
+                "p95": null,
+                "p99": null,
+                "max": 205.416043
+              }
+            },
+            "warm_execute_ms": {
+              "samples": [
+                194.840241,
+                197.055803,
+                197.345969,
+                198.411692,
+                200.322482,
+                196.392992,
+                200.485127,
+                193.817928,
+                196.198929,
+                199.734006,
+                203.021612,
+                200.410004,
+                204.954829,
+                205.409683,
+                198.534192,
+                204.295277,
+                203.039698,
+                201.669458,
+                199.429619,
+                199.124289
+              ],
+              "summary": {
+                "n": 20,
+                "min": 193.817928,
+                "median": 199.5818125,
+                "p95": null,
+                "p99": null,
+                "max": 205.409683
+              }
+            },
+            "rows": {
+              "samples": [
+                4,
+                4,
+                4,
+                4,
+                4
+              ],
+              "summary": {
+                "n": 5,
+                "min": 4,
+                "median": 4,
+                "p95": null,
+                "p99": null,
+                "max": 4
+              }
+            },
+            "rss_before_open_bytes": {
+              "samples": [
+                23044096,
+                23060480,
+                22958080,
+                23064576,
+                22921216
+              ],
+              "summary": {
+                "n": 5,
+                "min": 22921216,
+                "median": 23044096,
+                "p95": null,
+                "p99": null,
+                "max": 23064576
+              }
+            },
+            "peak_rss_bytes": {
+              "samples": [
+                25673728,
+                25690112,
+                25534464,
+                25694208,
+                25591808
+              ],
+              "summary": {
+                "n": 5,
+                "min": 25534464,
+                "median": 25673728,
+                "p95": null,
+                "p99": null,
+                "max": 25694208
+              }
+            },
+            "process_ms": {
+              "samples": [
+                1028.151803,
+                1048.009664,
+                1036.733985,
+                1058.189135,
+                1052.137233
+              ],
+              "summary": {
+                "n": 5,
+                "min": 1028.151803,
+                "median": 1048.009664,
+                "p95": null,
+                "p99": null,
+                "max": 1058.189135
+              }
+            }
+          },
+          "duckdb": {
+            "settings": {
+              "version": "2.0.1",
+              "query_engine": "DuckDB",
+              "workers": 4,
+              "memory_limit": "12.4 GiB",
+              "read_only": true,
+              "prepared_statements": false
+            },
+            "open_ms": {
+              "samples": [
+                14.018062,
+                14.69292,
+                14.047238,
+                14.147749,
+                13.74281
+              ],
+              "summary": {
+                "n": 5,
+                "min": 13.74281,
+                "median": 14.047238,
+                "p95": null,
+                "p99": null,
+                "max": 14.69292
+              }
+            },
+            "open_and_first_query_ms": {
+              "samples": [
+                20.911409,
+                21.498827000000002,
+                20.591301,
+                20.964652,
+                20.046962
+              ],
+              "summary": {
+                "n": 5,
+                "min": 20.046962,
+                "median": 20.911409,
+                "p95": null,
+                "p99": null,
+                "max": 21.498827000000002
+              }
+            },
+            "warm_query_ms": {
+              "samples": [
+                3.616098,
+                3.455938,
+                3.347154,
+                3.246583,
+                3.387255,
+                3.250098,
+                3.103829,
+                3.246082,
+                3.169407,
+                2.95877,
+                2.993092,
+                3.842149,
+                3.181065,
+                3.007704,
+                2.937368,
+                2.847763,
+                3.044569,
+                2.803127,
+                2.902445,
+                2.821984
+              ],
+              "summary": {
+                "n": 20,
+                "min": 2.803127,
+                "median": 3.1366180000000004,
+                "p95": null,
+                "p99": null,
+                "max": 3.842149
+              }
+            },
+            "warm_execute_ms": {
+              "samples": [
+                3.552843,
+                3.3975,
+                3.297349,
+                3.203839,
+                3.334425,
+                3.202557,
+                3.054284,
+                3.188716,
+                3.115165,
+                2.909937,
+                2.942756,
+                3.794037,
+                3.126302,
+                2.969817,
+                2.897939,
+                2.807573,
+                2.990457,
+                2.764669,
+                2.862635,
+                2.783276
+              ],
+              "summary": {
+                "n": 20,
+                "min": 2.764669,
+                "median": 3.0847245,
+                "p95": null,
+                "p99": null,
+                "max": 3.794037
+              }
+            },
+            "rows": {
+              "samples": [
+                4,
+                4,
+                4,
+                4,
+                4
+              ],
+              "summary": {
+                "n": 5,
+                "min": 4,
+                "median": 4,
+                "p95": null,
+                "p99": null,
+                "max": 4
+              }
+            },
+            "rss_before_open_bytes": {
+              "samples": [
+                49098752,
+                49115136,
+                49074176,
+                49102848,
+                49061888
+              ],
+              "summary": {
+                "n": 5,
+                "min": 49061888,
+                "median": 49098752,
+                "p95": null,
+                "p99": null,
+                "max": 49115136
+              }
+            },
+            "peak_rss_bytes": {
+              "samples": [
+                104161280,
+                104206336,
+                104136704,
+                103997440,
+                103997440
+              ],
+              "summary": {
+                "n": 5,
+                "min": 103997440,
+                "median": 104136704,
+                "p95": null,
+                "p99": null,
+                "max": 104206336
+              }
+            },
+            "process_ms": {
+              "samples": [
+                128.120117,
+                130.749838,
+                124.214949,
+                126.079885,
+                120.495385
+              ],
+              "summary": {
+                "n": 5,
+                "min": 120.495385,
+                "median": 126.079885,
+                "p95": null,
+                "p99": null,
+                "max": 130.749838
+              }
+            }
+          },
+          "parquet": {
+            "settings": {
+              "version": "2.0.1",
+              "query_engine": "DuckDB",
+              "workers": 4,
+              "memory_limit": "12.4 GiB",
+              "read_only": true,
+              "prepared_statements": false
+            },
+            "open_ms": {
+              "samples": [
+                14.866549,
+                15.296455,
+                15.373112,
+                15.021013,
+                15.389647
+              ],
+              "summary": {
+                "n": 5,
+                "min": 14.866549,
+                "median": 15.296455,
+                "p95": null,
+                "p99": null,
+                "max": 15.389647
+              }
+            },
+            "open_and_first_query_ms": {
+              "samples": [
+                25.513131,
+                26.897897999999998,
+                26.772888000000002,
+                27.102315,
+                27.458721
+              ],
+              "summary": {
+                "n": 5,
+                "min": 25.513131,
+                "median": 26.897897999999998,
+                "p95": null,
+                "p99": null,
+                "max": 27.458721
+              }
+            },
+            "warm_query_ms": {
+              "samples": [
+                9.258584,
+                9.170773,
+                8.614776,
+                8.659593,
+                9.881336,
+                9.107357,
+                9.262831,
+                8.87001,
+                9.014268,
+                8.799956,
+                8.623631,
+                8.990022,
+                8.707176,
+                8.17779,
+                8.674216,
+                8.044259,
+                8.95593,
+                10.01988,
+                8.695449,
+                8.207895
+              ],
+              "summary": {
+                "n": 20,
+                "min": 8.044259,
+                "median": 8.834983000000001,
+                "p95": null,
+                "p99": null,
+                "max": 10.01988
+              }
+            },
+            "warm_execute_ms": {
+              "samples": [
+                9.1693,
+                9.053486,
+                8.513914,
+                8.57132,
+                9.761616,
+                8.979104,
+                9.154228,
+                8.752193,
+                8.936171,
+                8.713526,
+                8.53652,
+                8.907278,
+                8.589228,
+                8.087384,
+                8.602448,
+                7.960333,
+                8.858834,
+                9.957196,
+                8.620286,
+                8.141926
+              ],
+              "summary": {
+                "n": 20,
+                "min": 7.960333,
+                "median": 8.7328595,
+                "p95": null,
+                "p99": null,
+                "max": 9.957196
+              }
+            },
+            "rows": {
+              "samples": [
+                4,
+                4,
+                4,
+                4,
+                4
+              ],
+              "summary": {
+                "n": 5,
+                "min": 4,
+                "median": 4,
+                "p95": null,
+                "p99": null,
+                "max": 4
+              }
+            },
+            "rss_before_open_bytes": {
+              "samples": [
+                49057792,
+                49057792,
+                48996352,
+                48967680,
+                49102848
+              ],
+              "summary": {
+                "n": 5,
+                "min": 48967680,
+                "median": 49057792,
+                "p95": null,
+                "p99": null,
+                "max": 49102848
+              }
+            },
+            "peak_rss_bytes": {
+              "samples": [
+                107741184,
+                112173056,
+                109621248,
+                108437504,
+                108335104
+              ],
+              "summary": {
+                "n": 5,
+                "min": 107741184,
+                "median": 108437504,
+                "p95": null,
+                "p99": null,
+                "max": 112173056
+              }
+            },
+            "process_ms": {
+              "samples": [
+                157.635606,
+                161.149992,
+                155.108507,
+                152.985924,
+                157.557791
+              ],
+              "summary": {
+                "n": 5,
+                "min": 152.985924,
+                "median": 157.557791,
+                "p95": null,
+                "p99": null,
+                "max": 161.149992
+              }
+            }
+          },
+          "squishdb": {
+            "settings": {
+              "version": "0.5.0-alpha.3",
+              "workers": 4,
+              "read_only": true,
+              "prepared_statements": false
+            },
+            "open_ms": {
+              "samples": [
+                0.74485,
+                0.742316,
+                0.754345,
+                0.708525,
+                0.695175
+              ],
+              "summary": {
+                "n": 5,
+                "min": 0.695175,
+                "median": 0.742316,
+                "p95": null,
+                "p99": null,
+                "max": 0.754345
+              }
+            },
+            "open_and_first_query_ms": {
+              "samples": [
+                25.786291,
+                25.487942,
+                24.617747,
+                24.226327,
+                23.50302
+              ],
+              "summary": {
+                "n": 5,
+                "min": 23.50302,
+                "median": 24.617747,
+                "p95": null,
+                "p99": null,
+                "max": 25.786291
+              }
+            },
+            "warm_query_ms": {
+              "samples": [
+                24.170852,
+                23.832723,
+                23.773264,
+                24.133986,
+                24.434358,
+                24.429801,
+                24.368949,
+                24.334398,
+                23.20339,
+                22.963179,
+                22.73784,
+                22.648875,
+                23.490031,
+                23.581499,
+                23.617022,
+                23.601459,
+                22.652732,
+                22.553523,
+                22.44522,
+                22.446782
+              ],
+              "summary": {
+                "n": 20,
+                "min": 22.44522,
+                "median": 23.591479,
+                "p95": null,
+                "p99": null,
+                "max": 24.434358
+              }
+            },
+            "warm_execute_ms": {
+              "samples": [
+                24.131844,
+                23.799133,
+                23.745071,
+                24.108869,
+                24.405345,
+                24.402921,
+                24.340326,
+                24.305945,
+                23.185933,
+                22.949188,
+                22.723929,
+                22.635686,
+                23.472054,
+                23.566867,
+                23.60235,
+                23.586456,
+                22.634304,
+                22.53845,
+                22.431039,
+                22.433693
+              ],
+              "summary": {
+                "n": 20,
+                "min": 22.431039,
+                "median": 23.5766615,
+                "p95": null,
+                "p99": null,
+                "max": 24.405345
+              }
+            },
+            "rows": {
+              "samples": [
+                4,
+                4,
+                4,
+                4,
+                4
+              ],
+              "summary": {
+                "n": 5,
+                "min": 4,
+                "median": 4,
+                "p95": null,
+                "p99": null,
+                "max": 4
+              }
+            },
+            "rss_before_open_bytes": {
+              "samples": [
+                26394624,
+                26365952,
+                26390528,
+                26341376,
+                26378240
+              ],
+              "summary": {
+                "n": 5,
+                "min": 26341376,
+                "median": 26378240,
+                "p95": null,
+                "p99": null,
+                "max": 26394624
+              }
+            },
+            "peak_rss_bytes": {
+              "samples": [
+                31019008,
+                30990336,
+                30887936,
+                30887936,
+                31002624
+              ],
+              "summary": {
+                "n": 5,
+                "min": 30887936,
+                "median": 30990336,
+                "p95": null,
+                "p99": null,
+                "max": 31019008
+              }
+            },
+            "process_ms": {
+              "samples": [
+                180.481316,
+                182.54541,
+                173.698317,
+                175.128879,
+                168.398856
+              ],
+              "summary": {
+                "n": 5,
+                "min": 168.398856,
+                "median": 175.128879,
+                "p95": null,
+                "p99": null,
+                "max": 182.54541
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "time range, 1/12 of the rows, >= AND <=",
+      "kind": "filter",
+      "rewrites": [],
+      "sql": {
+        "sqlite": "SELECT COUNT(*), AVG(fare_amount), MIN(fare_amount), MAX(fare_amount) FROM trips WHERE ts >= 1705186701 AND ts <= 1705431544",
+        "duckdb": "SELECT COUNT(*), AVG(fare_amount), MIN(fare_amount), MAX(fare_amount) FROM trips WHERE ts >= 1705186701 AND ts <= 1705431544",
+        "parquet": "SELECT COUNT(*), AVG(fare_amount), MIN(fare_amount), MAX(fare_amount) FROM trips WHERE ts >= 1705186701 AND ts <= 1705431544",
+        "squishdb": "SELECT COUNT(*), AVG(fare_amount), MIN(fare_amount), MAX(fare_amount) FROM trips WHERE ts >= 1705186701 AND ts <= 1705431544"
+      },
+      "status": {
+        "sqlite": "verified",
+        "duckdb": "verified",
+        "parquet": "verified",
+        "squishdb": "verified"
+      },
+      "timeout_s": 120,
+      "result_rows": 1,
+      "latency": {
+        "warmup_queries": 1,
+        "samples_per_round": [
+          4,
+          4,
+          4,
+          4,
+          4
+        ],
+        "order": [
+          [
+            "sqlite",
+            "duckdb",
+            "parquet",
+            "squishdb"
+          ],
+          [
+            "squishdb",
+            "parquet",
+            "duckdb",
+            "sqlite"
+          ],
+          [
+            "sqlite",
+            "duckdb",
+            "parquet",
+            "squishdb"
+          ],
+          [
+            "squishdb",
+            "parquet",
+            "duckdb",
+            "sqlite"
+          ],
+          [
+            "sqlite",
+            "duckdb",
+            "parquet",
+            "squishdb"
+          ]
+        ],
+        "engines": {
+          "sqlite": {
+            "settings": {
+              "version": "3.46.1",
+              "workers": 1,
+              "read_transaction": "one per connection",
+              "cache_size": -2000,
+              "page_size": 4096,
+              "journal_mode": "delete",
+              "read_only": true,
+              "prepared_statements": false
+            },
+            "open_ms": {
+              "samples": [
+                0.142395,
+                0.135644,
+                0.125338,
+                0.134302,
+                0.133871
+              ],
+              "summary": {
+                "n": 5,
+                "min": 0.125338,
+                "median": 0.134302,
+                "p95": null,
+                "p99": null,
+                "max": 0.142395
+              }
+            },
+            "open_and_first_query_ms": {
+              "samples": [
+                178.18588699999998,
+                182.907798,
+                177.974382,
+                183.865063,
+                175.561333
+              ],
+              "summary": {
+                "n": 5,
+                "min": 175.561333,
+                "median": 178.18588699999998,
+                "p95": null,
+                "p99": null,
+                "max": 183.865063
+              }
+            },
+            "warm_query_ms": {
+              "samples": [
+                177.676591,
+                173.375912,
+                171.660632,
+                172.257329,
+                179.071825,
+                179.404244,
+                179.803114,
+                177.002692,
+                179.10936,
+                176.001887,
+                185.664258,
+                185.061753,
+                177.069602,
+                175.331268,
+                176.283971,
+                176.422679,
+                174.729704,
+                174.830595,
+                175.223826,
+                174.733089
+              ],
+              "summary": {
+                "n": 20,
+                "min": 171.660632,
+                "median": 176.35332499999998,
+                "p95": null,
+                "p99": null,
+                "max": 185.664258
+              }
+            },
+            "warm_execute_ms": {
+              "samples": [
+                177.668699,
+                173.370835,
+                171.656676,
+                172.2513,
+                179.06199,
+                179.397454,
+                179.795042,
+                176.995802,
+                179.103712,
+                175.994325,
+                185.656467,
+                185.056816,
+                177.064625,
+                175.327172,
+                176.275358,
+                176.414627,
+                174.723655,
+                174.826569,
+                175.218368,
+                174.724936
+              ],
+              "summary": {
+                "n": 20,
+                "min": 171.656676,
+                "median": 176.3449925,
+                "p95": null,
+                "p99": null,
+                "max": 185.656467
+              }
+            },
+            "rows": {
+              "samples": [
+                4,
+                4,
+                4,
+                4,
+                4
+              ],
+              "summary": {
+                "n": 5,
+                "min": 4,
+                "median": 4,
+                "p95": null,
+                "p99": null,
+                "max": 4
+              }
+            },
+            "rss_before_open_bytes": {
+              "samples": [
+                22896640,
+                23080960,
+                22847488,
+                23048192,
+                22896640
+              ],
+              "summary": {
+                "n": 5,
+                "min": 22847488,
+                "median": 22896640,
+                "p95": null,
+                "p99": null,
+                "max": 23080960
+              }
+            },
+            "peak_rss_bytes": {
+              "samples": [
+                25665536,
+                25640960,
+                25571328,
+                25608192,
+                25620480
+              ],
+              "summary": {
+                "n": 5,
+                "min": 25571328,
+                "median": 25620480,
+                "p95": null,
+                "p99": null,
+                "max": 25665536
+              }
+            },
+            "process_ms": {
+              "samples": [
+                912.815672,
+                937.17905,
+                943.116265,
+                928.895197,
+                916.331
+              ],
+              "summary": {
+                "n": 5,
+                "min": 912.815672,
+                "median": 928.895197,
+                "p95": null,
+                "p99": null,
+                "max": 943.116265
+              }
+            }
+          },
+          "duckdb": {
+            "settings": {
+              "version": "2.0.1",
+              "query_engine": "DuckDB",
+              "workers": 4,
+              "memory_limit": "12.4 GiB",
+              "read_only": true,
+              "prepared_statements": false
+            },
+            "open_ms": {
+              "samples": [
+                13.757973,
+                13.884954,
+                14.471365,
+                14.264274,
+                13.987948
+              ],
+              "summary": {
+                "n": 5,
+                "min": 13.757973,
+                "median": 13.987948,
+                "p95": null,
+                "p99": null,
+                "max": 14.471365
+              }
+            },
+            "open_and_first_query_ms": {
+              "samples": [
+                17.805861,
+                17.763989000000002,
+                18.598743,
+                18.381502,
+                17.868595
+              ],
+              "summary": {
+                "n": 5,
+                "min": 17.763989000000002,
+                "median": 17.868595,
+                "p95": null,
+                "p99": null,
+                "max": 18.598743
+              }
+            },
+            "warm_query_ms": {
+              "samples": [
+                1.491994,
+                1.201768,
+                1.161868,
+                1.154978,
+                1.305203,
+                1.209078,
+                1.181718,
+                1.174116,
+                1.542109,
+                1.391723,
+                1.290751,
+                1.262109,
+                1.340166,
+                1.262269,
+                1.18981,
+                1.207836,
+                1.492846,
+                1.221758,
+                1.160796,
+                1.169248
+              ],
+              "summary": {
+                "n": 20,
+                "min": 1.154978,
+                "median": 1.215418,
+                "p95": null,
+                "p99": null,
+                "max": 1.542109
+              }
+            },
+            "warm_execute_ms": {
+              "samples": [
+                1.436931,
+                1.159785,
+                1.121417,
+                1.114797,
+                1.254918,
+                1.144121,
+                1.140796,
+                1.13074,
+                1.468639,
+                1.341938,
+                1.242979,
+                1.212644,
+                1.280366,
+                1.199514,
+                1.147696,
+                1.162698,
+                1.408659,
+                1.171963,
+                1.120385,
+                1.127115
+              ],
+              "summary": {
+                "n": 20,
+                "min": 1.114797,
+                "median": 1.1673305,
+                "p95": null,
+                "p99": null,
+                "max": 1.468639
+              }
+            },
+            "rows": {
+              "samples": [
+                4,
+                4,
+                4,
+                4,
+                4
+              ],
+              "summary": {
+                "n": 5,
+                "min": 4,
+                "median": 4,
+                "p95": null,
+                "p99": null,
+                "max": 4
+              }
+            },
+            "rss_before_open_bytes": {
+              "samples": [
+                49111040,
+                48988160,
+                49098752,
+                49131520,
+                49041408
+              ],
+              "summary": {
+                "n": 5,
+                "min": 48988160,
+                "median": 49098752,
+                "p95": null,
+                "p99": null,
+                "max": 49131520
+              }
+            },
+            "peak_rss_bytes": {
+              "samples": [
+                94400512,
+                94437376,
+                94523392,
+                94289920,
+                94474240
+              ],
+              "summary": {
+                "n": 5,
+                "min": 94289920,
+                "median": 94437376,
+                "p95": null,
+                "p99": null,
+                "max": 94523392
+              }
+            },
+            "process_ms": {
+              "samples": [
+                108.737225,
+                111.846807,
+                113.94292,
+                113.170373,
+                109.441179
+              ],
+              "summary": {
+                "n": 5,
+                "min": 108.737225,
+                "median": 111.846807,
+                "p95": null,
+                "p99": null,
+                "max": 113.94292
+              }
+            }
+          },
+          "parquet": {
+            "settings": {
+              "version": "2.0.1",
+              "query_engine": "DuckDB",
+              "workers": 4,
+              "memory_limit": "12.4 GiB",
+              "read_only": true,
+              "prepared_statements": false
+            },
+            "open_ms": {
+              "samples": [
+                16.45259,
+                15.161895,
+                15.021682,
+                15.23239,
+                14.570695
+              ],
+              "summary": {
+                "n": 5,
+                "min": 14.570695,
+                "median": 15.161895,
+                "p95": null,
+                "p99": null,
+                "max": 16.45259
+              }
+            },
+            "open_and_first_query_ms": {
+              "samples": [
+                37.727004,
+                34.82148,
+                36.718209,
+                34.333758,
+                31.121227
+              ],
+              "summary": {
+                "n": 5,
+                "min": 31.121227,
+                "median": 34.82148,
+                "p95": null,
+                "p99": null,
+                "max": 37.727004
+              }
+            },
+            "warm_query_ms": {
+              "samples": [
+                25.155125,
+                23.775581,
+                21.07272,
+                15.338335,
+                16.480969,
+                16.152285,
+                15.373644,
+                13.644017,
+                16.289509,
+                15.699307,
+                15.587798,
+                15.302475,
+                17.390094,
+                16.173014,
+                14.194424,
+                16.275308,
+                15.414363,
+                15.018428,
+                16.040895,
+                15.54505
+              ],
+              "summary": {
+                "n": 20,
+                "min": 13.644017,
+                "median": 15.870100999999998,
+                "p95": null,
+                "p99": null,
+                "max": 25.155125
+              }
+            },
+            "warm_execute_ms": {
+              "samples": [
+                24.575714,
+                23.494218,
+                20.965289,
+                15.203553,
+                16.382351,
+                16.035088,
+                15.266082,
+                13.531768,
+                16.174997,
+                15.587809,
+                15.488689,
+                15.196295,
+                17.297555,
+                16.062147,
+                14.091499,
+                16.185373,
+                15.310286,
+                14.938148,
+                15.936668,
+                15.441674
+              ],
+              "summary": {
+                "n": 20,
+                "min": 13.531768,
+                "median": 15.762238499999999,
+                "p95": null,
+                "p99": null,
+                "max": 24.575714
+              }
+            },
+            "rows": {
+              "samples": [
+                4,
+                4,
+                4,
+                4,
+                4
+              ],
+              "summary": {
+                "n": 5,
+                "min": 4,
+                "median": 4,
+                "p95": null,
+                "p99": null,
+                "max": 4
+              }
+            },
+            "rss_before_open_bytes": {
+              "samples": [
+                49131520,
+                49094656,
+                49111040,
+                49094656,
+                49111040
+              ],
+              "summary": {
+                "n": 5,
+                "min": 49094656,
+                "median": 49111040,
+                "p95": null,
+                "p99": null,
+                "max": 49131520
+              }
+            },
+            "peak_rss_bytes": {
+              "samples": [
+                125349888,
+                124936192,
+                123092992,
+                127344640,
+                125222912
+              ],
+              "summary": {
+                "n": 5,
+                "min": 123092992,
+                "median": 125222912,
+                "p95": null,
+                "p99": null,
+                "max": 127344640
+              }
+            },
+            "process_ms": {
+              "samples": [
+                221.451787,
+                191.511049,
+                193.912429,
+                193.820666,
+                183.361555
+              ],
+              "summary": {
+                "n": 5,
+                "min": 183.361555,
+                "median": 193.820666,
+                "p95": null,
+                "p99": null,
+                "max": 221.451787
+              }
+            }
+          },
+          "squishdb": {
+            "settings": {
+              "version": "0.5.0-alpha.3",
+              "workers": 4,
+              "read_only": true,
+              "prepared_statements": false
+            },
+            "open_ms": {
+              "samples": [
+                0.701936,
+                0.886143,
+                0.743178,
+                0.697549,
+                0.707394
+              ],
+              "summary": {
+                "n": 5,
+                "min": 0.697549,
+                "median": 0.707394,
+                "p95": null,
+                "p99": null,
+                "max": 0.886143
+              }
+            },
+            "open_and_first_query_ms": {
+              "samples": [
+                6.686698,
+                8.1843,
+                6.732115,
+                6.509771000000001,
+                6.504233
+              ],
+              "summary": {
+                "n": 5,
+                "min": 6.504233,
+                "median": 6.686698,
+                "p95": null,
+                "p99": null,
+                "max": 8.1843
+              }
+            },
+            "warm_query_ms": {
+              "samples": [
+                5.601905,
+                7.434092,
+                5.542326,
+                5.580333,
+                5.653684,
+                5.580273,
+                5.563718,
+                5.580723,
+                6.101557,
+                5.743358,
+                5.754144,
+                5.763338,
+                5.951571,
+                5.888146,
+                5.895386,
+                5.856558,
+                5.294152,
+                5.549376,
+                5.59823,
+                5.247513
+              ],
+              "summary": {
+                "n": 20,
+                "min": 5.247513,
+                "median": 5.6277945,
+                "p95": null,
+                "p99": null,
+                "max": 7.434092
+              }
+            },
+            "warm_execute_ms": {
+              "samples": [
+                5.574654,
+                7.417627,
+                5.526973,
+                5.566763,
+                5.635947,
+                5.565861,
+                5.550108,
+                5.566803,
+                6.080205,
+                5.727975,
+                5.740333,
+                5.748957,
+                5.932973,
+                5.873254,
+                5.881485,
+                5.842097,
+                5.276676,
+                5.536276,
+                5.583397,
+                5.235154
+              ],
+              "summary": {
+                "n": 20,
+                "min": 5.235154,
+                "median": 5.609672,
+                "p95": null,
+                "p99": null,
+                "max": 7.417627
+              }
+            },
+            "rows": {
+              "samples": [
+                4,
+                4,
+                4,
+                4,
+                4
+              ],
+              "summary": {
+                "n": 5,
+                "min": 4,
+                "median": 4,
+                "p95": null,
+                "p99": null,
+                "max": 4
+              }
+            },
+            "rss_before_open_bytes": {
+              "samples": [
+                26329088,
+                26275840,
+                26390528,
+                26353664,
+                26378240
+              ],
+              "summary": {
+                "n": 5,
+                "min": 26275840,
+                "median": 26353664,
+                "p95": null,
+                "p99": null,
+                "max": 26390528
+              }
+            },
+            "peak_rss_bytes": {
+              "samples": [
+                31281152,
+                30978048,
+                31031296,
+                31092736,
+                31105024
+              ],
+              "summary": {
+                "n": 5,
+                "min": 30978048,
+                "median": 31092736,
+                "p95": null,
+                "p99": null,
+                "max": 31281152
+              }
+            },
+            "process_ms": {
+              "samples": [
+                85.269202,
+                84.876852,
+                86.215168,
+                85.107903,
+                81.924675
+              ],
+              "summary": {
+                "n": 5,
+                "min": 81.924675,
+                "median": 85.107903,
+                "p95": null,
+                "p99": null,
+                "max": 86.215168
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "the same time range, BETWEEN",
+      "kind": "filter",
+      "rewrites": [],
+      "sql": {
+        "sqlite": "SELECT COUNT(*), AVG(fare_amount), MIN(fare_amount), MAX(fare_amount) FROM trips WHERE ts BETWEEN 1705186701 AND 1705431544",
+        "duckdb": "SELECT COUNT(*), AVG(fare_amount), MIN(fare_amount), MAX(fare_amount) FROM trips WHERE ts BETWEEN 1705186701 AND 1705431544",
+        "parquet": "SELECT COUNT(*), AVG(fare_amount), MIN(fare_amount), MAX(fare_amount) FROM trips WHERE ts BETWEEN 1705186701 AND 1705431544",
+        "squishdb": "SELECT COUNT(*), AVG(fare_amount), MIN(fare_amount), MAX(fare_amount) FROM trips WHERE ts BETWEEN 1705186701 AND 1705431544"
+      },
+      "status": {
+        "sqlite": "verified",
+        "duckdb": "verified",
+        "parquet": "verified",
+        "squishdb": "verified"
+      },
+      "timeout_s": 120,
+      "result_rows": 1,
+      "latency": {
+        "warmup_queries": 1,
+        "samples_per_round": [
+          4,
+          4,
+          4,
+          4,
+          4
+        ],
+        "order": [
+          [
+            "sqlite",
+            "duckdb",
+            "parquet",
+            "squishdb"
+          ],
+          [
+            "squishdb",
+            "parquet",
+            "duckdb",
+            "sqlite"
+          ],
+          [
+            "sqlite",
+            "duckdb",
+            "parquet",
+            "squishdb"
+          ],
+          [
+            "squishdb",
+            "parquet",
+            "duckdb",
+            "sqlite"
+          ],
+          [
+            "sqlite",
+            "duckdb",
+            "parquet",
+            "squishdb"
+          ]
+        ],
+        "engines": {
+          "sqlite": {
+            "settings": {
+              "version": "3.46.1",
+              "workers": 1,
+              "read_transaction": "one per connection",
+              "cache_size": -2000,
+              "page_size": 4096,
+              "journal_mode": "delete",
+              "read_only": true,
+              "prepared_statements": false
+            },
+            "open_ms": {
+              "samples": [
+                0.128774,
+                0.145519,
+                0.135644,
+                0.147151,
+                0.151548
+              ],
+              "summary": {
+                "n": 5,
+                "min": 0.128774,
+                "median": 0.145519,
+                "p95": null,
+                "p99": null,
+                "max": 0.151548
+              }
+            },
+            "open_and_first_query_ms": {
+              "samples": [
+                175.73129,
+                174.250693,
+                172.81494400000003,
+                173.382937,
+                172.769906
+              ],
+              "summary": {
+                "n": 5,
+                "min": 172.769906,
+                "median": 173.382937,
+                "p95": null,
+                "p99": null,
+                "max": 175.73129
+              }
+            },
+            "warm_query_ms": {
+              "samples": [
+                171.307466,
+                173.047303,
+                169.27523,
+                172.768233,
+                170.289806,
+                169.604524,
+                169.512496,
+                169.959799,
+                171.080575,
+                169.090863,
+                175.364043,
+                174.798003,
+                174.227196,
+                173.316458,
+                173.712623,
+                173.661887,
+                174.447757,
+                173.673685,
+                174.443431,
+                174.197061
+              ],
+              "summary": {
+                "n": 20,
+                "min": 169.090863,
+                "median": 173.1818805,
+                "p95": null,
+                "p99": null,
+                "max": 175.364043
+              }
+            },
+            "warm_execute_ms": {
+              "samples": [
+                171.298433,
+                173.037458,
+                169.268109,
+                172.761683,
+                170.284888,
+                169.600208,
+                169.505265,
+                169.952829,
+                171.075437,
+                169.087277,
+                175.359266,
+                174.791444,
+                174.21656,
+                173.308716,
+                173.705892,
+                173.651701,
+                174.437622,
+                173.665312,
+                174.437122,
+                174.192184
+              ],
+              "summary": {
+                "n": 20,
+                "min": 169.087277,
+                "median": 173.173087,
+                "p95": null,
+                "p99": null,
+                "max": 175.359266
+              }
+            },
+            "rows": {
+              "samples": [
+                4,
+                4,
+                4,
+                4,
+                4
+              ],
+              "summary": {
+                "n": 5,
+                "min": 4,
+                "median": 4,
+                "p95": null,
+                "p99": null,
+                "max": 4
+              }
+            },
+            "rss_before_open_bytes": {
+              "samples": [
+                23060480,
+                22945792,
+                22949888,
+                23048192,
+                22732800
+              ],
+              "summary": {
+                "n": 5,
+                "min": 22732800,
+                "median": 22949888,
+                "p95": null,
+                "p99": null,
+                "max": 23060480
+              }
+            },
+            "peak_rss_bytes": {
+              "samples": [
+                25636864,
+                25579520,
+                25526272,
+                25677824,
+                25505792
+              ],
+              "summary": {
+                "n": 5,
+                "min": 25505792,
+                "median": 25579520,
+                "p95": null,
+                "p99": null,
+                "max": 25677824
+              }
+            },
+            "process_ms": {
+              "samples": [
+                901.393044,
+                892.453549,
+                902.179048,
+                908.702366,
+                909.740085
+              ],
+              "summary": {
+                "n": 5,
+                "min": 892.453549,
+                "median": 902.179048,
+                "p95": null,
+                "p99": null,
+                "max": 909.740085
+              }
+            }
+          },
+          "duckdb": {
+            "settings": {
+              "version": "2.0.1",
+              "query_engine": "DuckDB",
+              "workers": 4,
+              "memory_limit": "12.4 GiB",
+              "read_only": true,
+              "prepared_statements": false
+            },
+            "open_ms": {
+              "samples": [
+                14.005854,
+                14.52094,
+                14.232981,
+                14.004092,
+                14.313727
+              ],
+              "summary": {
+                "n": 5,
+                "min": 14.004092,
+                "median": 14.232981,
+                "p95": null,
+                "p99": null,
+                "max": 14.52094
+              }
+            },
+            "open_and_first_query_ms": {
+              "samples": [
+                17.930086,
+                18.512904,
+                18.17917,
+                17.928759,
+                18.417423
+              ],
+              "summary": {
+                "n": 5,
+                "min": 17.928759,
+                "median": 18.17917,
+                "p95": null,
+                "p99": null,
+                "max": 18.512904
+              }
+            },
+            "warm_query_ms": {
+              "samples": [
+                1.274887,
+                1.26327,
+                1.197781,
+                1.181707,
+                1.232063,
+                1.170791,
+                1.195738,
+                1.206324,
+                1.267475,
+                1.260384,
+                1.215036,
+                1.206583,
+                1.333704,
+                1.308116,
+                1.32435,
+                1.206022,
+                1.499563,
+                1.306483,
+                1.198281,
+                1.180584
+              ],
+              "summary": {
+                "n": 20,
+                "min": 1.170791,
+                "median": 1.2235494999999998,
+                "p95": null,
+                "p99": null,
+                "max": 1.499563
+              }
+            },
+            "warm_execute_ms": {
+              "samples": [
+                1.229789,
+                1.196199,
+                1.154927,
+                1.137831,
+                1.189008,
+                1.129469,
+                1.14355,
+                1.154947,
+                1.222287,
+                1.192372,
+                1.161926,
+                1.161806,
+                1.280634,
+                1.256949,
+                1.281505,
+                1.163318,
+                1.412893,
+                1.255586,
+                1.154905,
+                1.138891
+              ],
+              "summary": {
+                "n": 20,
+                "min": 1.129469,
+                "median": 1.176163,
+                "p95": null,
+                "p99": null,
+                "max": 1.412893
+              }
+            },
+            "rows": {
+              "samples": [
+                4,
+                4,
+                4,
+                4,
+                4
+              ],
+              "summary": {
+                "n": 5,
+                "min": 4,
+                "median": 4,
+                "p95": null,
+                "p99": null,
+                "max": 4
+              }
+            },
+            "rss_before_open_bytes": {
+              "samples": [
+                49061888,
+                49115136,
+                49082368,
+                49061888,
+                49094656
+              ],
+              "summary": {
+                "n": 5,
+                "min": 49061888,
+                "median": 49082368,
+                "p95": null,
+                "p99": null,
+                "max": 49115136
+              }
+            },
+            "peak_rss_bytes": {
+              "samples": [
+                94396416,
+                94306304,
+                94437376,
+                94347264,
+                94384128
+              ],
+              "summary": {
+                "n": 5,
+                "min": 94306304,
+                "median": 94384128,
+                "p95": null,
+                "p99": null,
+                "max": 94437376
+              }
+            },
+            "process_ms": {
+              "samples": [
+                110.407423,
+                111.76234,
+                113.844107,
+                111.133845,
+                113.67286
+              ],
+              "summary": {
+                "n": 5,
+                "min": 110.407423,
+                "median": 111.76234,
+                "p95": null,
+                "p99": null,
+                "max": 113.844107
+              }
+            }
+          },
+          "parquet": {
+            "settings": {
+              "version": "2.0.1",
+              "query_engine": "DuckDB",
+              "workers": 4,
+              "memory_limit": "12.4 GiB",
+              "read_only": true,
+              "prepared_statements": false
+            },
+            "open_ms": {
+              "samples": [
+                14.509222,
+                15.027071,
+                15.078947,
+                14.875161,
+                14.911155
+              ],
+              "summary": {
+                "n": 5,
+                "min": 14.509222,
+                "median": 14.911155,
+                "p95": null,
+                "p99": null,
+                "max": 15.078947
+              }
+            },
+            "open_and_first_query_ms": {
+              "samples": [
+                32.988765,
+                35.144662,
+                35.662254000000004,
+                34.533498,
+                33.704944
+              ],
+              "summary": {
+                "n": 5,
+                "min": 32.988765,
+                "median": 34.533498,
+                "p95": null,
+                "p99": null,
+                "max": 35.662254000000004
+              }
+            },
+            "warm_query_ms": {
+              "samples": [
+                15.418399,
+                13.472743,
+                15.630999,
+                14.246667,
+                16.25671,
+                15.864786,
+                15.455985,
+                13.648257,
+                15.762374,
+                16.912292,
+                16.300623,
+                15.733911,
+                15.748874,
+                14.96172,
+                13.898744,
+                15.815664,
+                15.721112,
+                15.238282,
+                16.062029,
+                13.700686
+              ],
+              "summary": {
+                "n": 20,
+                "min": 13.472743,
+                "median": 15.6760555,
+                "p95": null,
+                "p99": null,
+                "max": 16.912292
+              }
+            },
+            "warm_execute_ms": {
+              "samples": [
+                15.310086,
+                13.374716,
+                15.527674,
+                14.126056,
+                16.146764,
+                15.730123,
+                15.353201,
+                13.555267,
+                15.656925,
+                16.822216,
+                16.190778,
+                15.62001,
+                15.644637,
+                14.852997,
+                13.778173,
+                15.684267,
+                15.597757,
+                15.142268,
+                15.952775,
+                13.602839
+              ],
+              "summary": {
+                "n": 20,
+                "min": 13.374716,
+                "median": 15.5627155,
+                "p95": null,
+                "p99": null,
+                "max": 16.822216
+              }
+            },
+            "rows": {
+              "samples": [
+                4,
+                4,
+                4,
+                4,
+                4
+              ],
+              "summary": {
+                "n": 5,
+                "min": 4,
+                "median": 4,
+                "p95": null,
+                "p99": null,
+                "max": 4
+              }
+            },
+            "rss_before_open_bytes": {
+              "samples": [
+                49053696,
+                49094656,
+                49078272,
+                49004544,
+                49053696
+              ],
+              "summary": {
+                "n": 5,
+                "min": 49004544,
+                "median": 49053696,
+                "p95": null,
+                "p99": null,
+                "max": 49094656
+              }
+            },
+            "peak_rss_bytes": {
+              "samples": [
+                129101824,
+                124174336,
+                125399040,
+                125030400,
+                121233408
+              ],
+              "summary": {
+                "n": 5,
+                "min": 121233408,
+                "median": 125030400,
+                "p95": null,
+                "p99": null,
+                "max": 129101824
+              }
+            },
+            "process_ms": {
+              "samples": [
+                186.547828,
+                190.99071,
+                195.498597,
+                188.614864,
+                188.077417
+              ],
+              "summary": {
+                "n": 5,
+                "min": 186.547828,
+                "median": 188.614864,
+                "p95": null,
+                "p99": null,
+                "max": 195.498597
+              }
+            }
+          },
+          "squishdb": {
+            "settings": {
+              "version": "0.5.0-alpha.3",
+              "workers": 4,
+              "read_only": true,
+              "prepared_statements": false
+            },
+            "open_ms": {
+              "samples": [
+                0.745291,
+                0.774996,
+                0.74533,
+                0.691879,
+                0.712901
+              ],
+              "summary": {
+                "n": 5,
+                "min": 0.691879,
+                "median": 0.745291,
+                "p95": null,
+                "p99": null,
+                "max": 0.774996
+              }
+            },
+            "open_and_first_query_ms": {
+              "samples": [
+                6.789741,
+                6.440507,
+                6.712967,
+                6.1478470000000005,
+                6.634118000000001
+              ],
+              "summary": {
+                "n": 5,
+                "min": 6.1478470000000005,
+                "median": 6.634118000000001,
+                "p95": null,
+                "p99": null,
+                "max": 6.789741
+              }
+            },
+            "warm_query_ms": {
+              "samples": [
+                5.834104,
+                5.796818,
+                5.821085,
+                5.829938,
+                5.800594,
+                5.753403,
+                5.716227,
+                5.735786,
+                5.708447,
+                5.322999,
+                5.72369,
+                5.713565,
+                5.726885,
+                5.694085,
+                5.625002,
+                5.675047,
+                5.716169,
+                5.764381,
+                5.614185,
+                5.60434
+              ],
+              "summary": {
+                "n": 20,
+                "min": 5.322999,
+                "median": 5.719958500000001,
+                "p95": null,
+                "p99": null,
+                "max": 5.834104
+              }
+            },
+            "warm_execute_ms": {
+              "samples": [
+                5.816027,
+                5.782787,
+                5.807064,
+                5.814795,
+                5.783308,
+                5.739131,
+                5.702657,
+                5.722166,
+                5.691021,
+                5.309458,
+                5.709348,
+                5.699875,
+                5.708457,
+                5.679393,
+                5.612122,
+                5.661096,
+                5.698863,
+                5.748718,
+                5.599974,
+                5.590229
+              ],
+              "summary": {
+                "n": 20,
+                "min": 5.309458,
+                "median": 5.705557000000001,
+                "p95": null,
+                "p99": null,
+                "max": 5.816027
+              }
+            },
+            "rows": {
+              "samples": [
+                4,
+                4,
+                4,
+                4,
+                4
+              ],
+              "summary": {
+                "n": 5,
+                "min": 4,
+                "median": 4,
+                "p95": null,
+                "p99": null,
+                "max": 4
+              }
+            },
+            "rss_before_open_bytes": {
+              "samples": [
+                26337280,
+                26337280,
+                26390528,
+                26357760,
+                26361856
+              ],
+              "summary": {
+                "n": 5,
+                "min": 26337280,
+                "median": 26357760,
+                "p95": null,
+                "p99": null,
+                "max": 26390528
+              }
+            },
+            "peak_rss_bytes": {
+              "samples": [
+                31051776,
+                31059968,
+                30965760,
+                31080448,
+                31076352
+              ],
+              "summary": {
+                "n": 5,
+                "min": 30965760,
+                "median": 31059968,
+                "p95": null,
+                "p99": null,
+                "max": 31080448
+              }
+            },
+            "process_ms": {
+              "samples": [
+                85.230146,
+                86.373196,
+                84.726216,
+                84.186505,
+                84.597222
+              ],
+              "summary": {
+                "n": 5,
+                "min": 84.186505,
+                "median": 84.726216,
+                "p95": null,
+                "p99": null,
+                "max": 86.373196
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "GROUP BY payment_type",
+      "kind": "grouped aggregate",
+      "rewrites": [],
+      "sql": {
+        "sqlite": "SELECT payment_type, COUNT(*), AVG(fare_amount) FROM trips GROUP BY payment_type",
+        "duckdb": "SELECT payment_type, COUNT(*), AVG(fare_amount) FROM trips GROUP BY payment_type",
+        "parquet": "SELECT payment_type, COUNT(*), AVG(fare_amount) FROM trips GROUP BY payment_type",
+        "squishdb": "SELECT payment_type, COUNT(*), AVG(fare_amount) FROM trips GROUP BY payment_type"
+      },
+      "status": {
+        "sqlite": "verified",
+        "duckdb": "verified",
+        "parquet": "verified",
+        "squishdb": "verified"
+      },
+      "timeout_s": 120,
+      "result_rows": 5,
+      "latency": {
+        "warmup_queries": 1,
+        "samples_per_round": [
+          4,
+          4,
+          4,
+          4,
+          4
+        ],
+        "order": [
+          [
+            "sqlite",
+            "duckdb",
+            "parquet",
+            "squishdb"
+          ],
+          [
+            "squishdb",
+            "parquet",
+            "duckdb",
+            "sqlite"
+          ],
+          [
+            "sqlite",
+            "duckdb",
+            "parquet",
+            "squishdb"
+          ],
+          [
+            "squishdb",
+            "parquet",
+            "duckdb",
+            "sqlite"
+          ],
+          [
+            "sqlite",
+            "duckdb",
+            "parquet",
+            "squishdb"
+          ]
+        ],
+        "engines": {
+          "sqlite": {
+            "settings": {
+              "version": "3.46.1",
+              "workers": 1,
+              "read_transaction": "one per connection",
+              "cache_size": -2000,
+              "page_size": 4096,
+              "journal_mode": "delete",
+              "read_only": true,
+              "prepared_statements": false
+            },
+            "open_ms": {
+              "samples": [
+                0.128313,
+                0.149786,
+                0.145869,
+                0.144617,
+                0.128934
+              ],
+              "summary": {
+                "n": 5,
+                "min": 0.128313,
+                "median": 0.144617,
+                "p95": null,
+                "p99": null,
+                "max": 0.149786
+              }
+            },
+            "open_and_first_query_ms": {
+              "samples": [
+                613.5790370000001,
+                595.579712,
+                604.8242029999999,
+                606.0647590000001,
+                592.9293399999999
+              ],
+              "summary": {
+                "n": 5,
+                "min": 592.9293399999999,
+                "median": 604.8242029999999,
+                "p95": null,
+                "p99": null,
+                "max": 613.5790370000001
+              }
+            },
+            "warm_query_ms": {
+              "samples": [
+                610.846939,
+                608.992046,
+                606.817005,
+                595.205481,
+                587.906692,
+                603.706423,
+                591.880979,
+                587.787672,
+                607.080818,
+                607.524625,
+                615.039848,
+                627.843573,
+                616.127927,
+                602.244189,
+                592.742118,
+                597.699114,
+                586.543996,
+                595.295689,
+                593.493809,
+                610.565905
+              ],
+              "summary": {
+                "n": 20,
+                "min": 586.543996,
+                "median": 602.975306,
+                "p95": null,
+                "p99": null,
+                "max": 627.843573
+              }
+            },
+            "warm_execute_ms": {
+              "samples": [
+                360.835906,
+                356.09213,
+                353.239039,
+                347.099024,
+                347.635815,
+                352.016723,
+                354.077332,
+                348.13836,
+                359.903154,
+                354.812578,
+                358.753906,
+                365.53903,
+                360.174341,
+                359.870141,
+                348.269944,
+                354.506254,
+                347.480908,
+                351.112089,
+                350.323033,
+                360.133787
+              ],
+              "summary": {
+                "n": 20,
+                "min": 347.099024,
+                "median": 354.291793,
+                "p95": null,
+                "p99": null,
+                "max": 365.53903
+              }
+            },
+            "rows": {
+              "samples": [
+                20,
+                20,
+                20,
+                20,
+                20
+              ],
+              "summary": {
+                "n": 5,
+                "min": 20,
+                "median": 20,
+                "p95": null,
+                "p99": null,
+                "max": 20
+              }
+            },
+            "rss_before_open_bytes": {
+              "samples": [
+                22945792,
+                22880256,
+                22904832,
+                22921216,
+                22994944
+              ],
+              "summary": {
+                "n": 5,
+                "min": 22880256,
+                "median": 22921216,
+                "p95": null,
+                "p99": null,
+                "max": 22994944
+              }
+            },
+            "peak_rss_bytes": {
+              "samples": [
+                27770880,
+                27918336,
+                27897856,
+                27914240,
+                27897856
+              ],
+              "summary": {
+                "n": 5,
+                "min": 27770880,
+                "median": 27897856,
+                "p95": null,
+                "p99": null,
+                "max": 27918336
+              }
+            },
+            "process_ms": {
+              "samples": [
+                3077.386477,
+                3008.445325,
+                3102.889352,
+                3055.410776,
+                3019.276482
+              ],
+              "summary": {
+                "n": 5,
+                "min": 3008.445325,
+                "median": 3055.410776,
+                "p95": null,
+                "p99": null,
+                "max": 3102.889352
+              }
+            }
+          },
+          "duckdb": {
+            "settings": {
+              "version": "2.0.1",
+              "query_engine": "DuckDB",
+              "workers": 4,
+              "memory_limit": "12.4 GiB",
+              "read_only": true,
+              "prepared_statements": false
+            },
+            "open_ms": {
+              "samples": [
+                13.766866,
+                13.677191,
+                14.221167,
+                14.471284,
+                14.266266
+              ],
+              "summary": {
+                "n": 5,
+                "min": 13.677191,
+                "median": 14.221167,
+                "p95": null,
+                "p99": null,
+                "max": 14.471284
+              }
+            },
+            "open_and_first_query_ms": {
+              "samples": [
+                21.046865,
+                20.772242,
+                21.837321,
+                21.914047,
+                21.708379
+              ],
+              "summary": {
+                "n": 5,
+                "min": 20.772242,
+                "median": 21.708379,
+                "p95": null,
+                "p99": null,
+                "max": 21.914047
+              }
+            },
+            "warm_query_ms": {
+              "samples": [
+                4.306166,
+                4.154889,
+                4.050592,
+                4.047888,
+                4.170032,
+                4.558246,
+                3.970402,
+                3.973926,
+                4.198795,
+                4.189531,
+                4.210242,
+                4.195159,
+                4.604359,
+                4.555141,
+                4.125014,
+                4.161068,
+                4.398275,
+                4.240057,
+                4.096531,
+                4.110101
+              ],
+              "summary": {
+                "n": 20,
+                "min": 3.970402,
+                "median": 4.1797815,
+                "p95": null,
+                "p99": null,
+                "max": 4.604359
+              }
+            },
+            "warm_execute_ms": {
+              "samples": [
+                4.238475,
+                4.089721,
+                4.000327,
+                3.988169,
+                4.107448,
+                4.495381,
+                3.91637,
+                3.933145,
+                4.153977,
+                4.14225,
+                4.161238,
+                4.150341,
+                4.55166,
+                4.512306,
+                4.07614,
+                4.118073,
+                4.332335,
+                4.181429,
+                4.054638,
+                4.063201
+              ],
+              "summary": {
+                "n": 20,
+                "min": 3.91637,
+                "median": 4.1301615,
+                "p95": null,
+                "p99": null,
+                "max": 4.55166
+              }
+            },
+            "rows": {
+              "samples": [
+                20,
+                20,
+                20,
+                20,
+                20
+              ],
+              "summary": {
+                "n": 5,
+                "min": 20,
+                "median": 20,
+                "p95": null,
+                "p99": null,
+                "max": 20
+              }
+            },
+            "rss_before_open_bytes": {
+              "samples": [
+                49115136,
+                49127424,
+                49115136,
+                48984064,
+                49086464
+              ],
+              "summary": {
+                "n": 5,
+                "min": 48984064,
+                "median": 49115136,
+                "p95": null,
+                "p99": null,
+                "max": 49127424
+              }
+            },
+            "peak_rss_bytes": {
+              "samples": [
+                99549184,
+                99336192,
+                99446784,
+                99160064,
+                99282944
+              ],
+              "summary": {
+                "n": 5,
+                "min": 99160064,
+                "median": 99336192,
+                "p95": null,
+                "p99": null,
+                "max": 99549184
+              }
+            },
+            "process_ms": {
+              "samples": [
+                126.327288,
+                126.286587,
+                131.427186,
+                130.09335,
+                131.221435
+              ],
+              "summary": {
+                "n": 5,
+                "min": 126.286587,
+                "median": 130.09335,
+                "p95": null,
+                "p99": null,
+                "max": 131.427186
+              }
+            }
+          },
+          "parquet": {
+            "settings": {
+              "version": "2.0.1",
+              "query_engine": "DuckDB",
+              "workers": 4,
+              "memory_limit": "12.4 GiB",
+              "read_only": true,
+              "prepared_statements": false
+            },
+            "open_ms": {
+              "samples": [
+                14.644525,
+                14.706539,
+                14.820219,
+                14.848857,
+                15.460082
+              ],
+              "summary": {
+                "n": 5,
+                "min": 14.644525,
+                "median": 14.820219,
+                "p95": null,
+                "p99": null,
+                "max": 15.460082
+              }
+            },
+            "open_and_first_query_ms": {
+              "samples": [
+                32.383328999999996,
+                31.810404,
+                32.389592,
+                32.822448,
+                34.345659999999995
+              ],
+              "summary": {
+                "n": 5,
+                "min": 31.810404,
+                "median": 32.389592,
+                "p95": null,
+                "p99": null,
+                "max": 34.345659999999995
+              }
+            },
+            "warm_query_ms": {
+              "samples": [
+                15.280532,
+                14.972188,
+                14.106652,
+                15.026259,
+                15.818381,
+                14.394791,
+                14.531556,
+                14.916435,
+                15.745986,
+                15.323115,
+                15.061482,
+                14.608159,
+                15.549736,
+                15.392919,
+                15.111296,
+                14.798275,
+                15.379992,
+                14.871777,
+                14.664235,
+                14.358035
+              ],
+              "summary": {
+                "n": 20,
+                "min": 14.106652,
+                "median": 14.9992235,
+                "p95": null,
+                "p99": null,
+                "max": 15.818381
+              }
+            },
+            "warm_execute_ms": {
+              "samples": [
+                15.187372,
+                14.888743,
+                14.044699,
+                14.947982,
+                15.746483,
+                14.318376,
+                14.451596,
+                14.840811,
+                15.682891,
+                15.249764,
+                14.983024,
+                14.545485,
+                15.485289,
+                15.32002,
+                15.045868,
+                14.732076,
+                15.299551,
+                14.809523,
+                14.602081,
+                14.298245
+              ],
+              "summary": {
+                "n": 20,
+                "min": 14.044699,
+                "median": 14.9183625,
+                "p95": null,
+                "p99": null,
+                "max": 15.746483
+              }
+            },
+            "rows": {
+              "samples": [
+                20,
+                20,
+                20,
+                20,
+                20
+              ],
+              "summary": {
+                "n": 5,
+                "min": 20,
+                "median": 20,
+                "p95": null,
+                "p99": null,
+                "max": 20
+              }
+            },
+            "rss_before_open_bytes": {
+              "samples": [
+                49049600,
+                49061888,
+                49119232,
+                49131520,
+                49115136
+              ],
+              "summary": {
+                "n": 5,
+                "min": 49049600,
+                "median": 49115136,
+                "p95": null,
+                "p99": null,
+                "max": 49131520
+              }
+            },
+            "peak_rss_bytes": {
+              "samples": [
+                99700736,
+                99573760,
+                99401728,
+                98222080,
+                98222080
+              ],
+              "summary": {
+                "n": 5,
+                "min": 98222080,
+                "median": 99401728,
+                "p95": null,
+                "p99": null,
+                "max": 99700736
+              }
+            },
+            "process_ms": {
+              "samples": [
+                180.674818,
+                180.719025,
+                185.069429,
+                182.268246,
+                185.738549
+              ],
+              "summary": {
+                "n": 5,
+                "min": 180.674818,
+                "median": 182.268246,
+                "p95": null,
+                "p99": null,
+                "max": 185.738549
+              }
+            }
+          },
+          "squishdb": {
+            "settings": {
+              "version": "0.5.0-alpha.3",
+              "workers": 4,
+              "read_only": true,
+              "prepared_statements": false
+            },
+            "open_ms": {
+              "samples": [
+                0.699061,
+                0.686192,
+                0.71793,
+                0.705301,
+                0.736277
+              ],
+              "summary": {
+                "n": 5,
+                "min": 0.686192,
+                "median": 0.705301,
+                "p95": null,
+                "p99": null,
+                "max": 0.736277
+              }
+            },
+            "open_and_first_query_ms": {
+              "samples": [
+                17.931118,
+                17.959622,
+                18.613594,
+                18.257578,
+                18.477690000000003
+              ],
+              "summary": {
+                "n": 5,
+                "min": 17.931118,
+                "median": 18.257578,
+                "p95": null,
+                "p99": null,
+                "max": 18.613594
+              }
+            },
+            "warm_query_ms": {
+              "samples": [
+                15.238659,
+                15.152179,
+                14.960902,
+                15.087312,
+                15.25266,
+                15.921477,
+                14.836835,
+                14.90006,
+                18.136235,
+                16.764002,
+                14.870354,
+                14.831606,
+                15.88511,
+                15.70506,
+                15.230806,
+                15.058216,
+                16.054155,
+                16.40965,
+                15.43248,
+                15.414243
+              ],
+              "summary": {
+                "n": 20,
+                "min": 14.831606,
+                "median": 15.2456595,
+                "p95": null,
+                "p99": null,
+                "max": 18.136235
+              }
+            },
+            "warm_execute_ms": {
+              "samples": [
+                15.209926,
+                15.126851,
+                14.935314,
+                15.063096,
+                15.223346,
+                15.89023,
+                14.811036,
+                14.87342,
+                18.104767,
+                16.736601,
+                14.844775,
+                14.805727,
+                15.854674,
+                15.677118,
+                15.204807,
+                15.032737,
+                16.024851,
+                16.382139,
+                15.406781,
+                15.388064
+              ],
+              "summary": {
+                "n": 20,
+                "min": 14.805727,
+                "median": 15.216636,
+                "p95": null,
+                "p99": null,
+                "max": 18.104767
+              }
+            },
+            "rows": {
+              "samples": [
+                20,
+                20,
+                20,
+                20,
+                20
+              ],
+              "summary": {
+                "n": 5,
+                "min": 20,
+                "median": 20,
+                "p95": null,
+                "p99": null,
+                "max": 20
+              }
+            },
+            "rss_before_open_bytes": {
+              "samples": [
+                26324992,
+                26374144,
+                26374144,
+                26365952,
+                26378240
+              ],
+              "summary": {
+                "n": 5,
+                "min": 26324992,
+                "median": 26374144,
+                "p95": null,
+                "p99": null,
+                "max": 26378240
+              }
+            },
+            "peak_rss_bytes": {
+              "samples": [
+                30855168,
+                30920704,
+                30904320,
+                30896128,
+                30822400
+              ],
+              "summary": {
+                "n": 5,
+                "min": 30822400,
+                "median": 30896128,
+                "p95": null,
+                "p99": null,
+                "max": 30920704
+              }
+            },
+            "process_ms": {
+              "samples": [
+                135.103238,
+                133.222289,
+                139.338914,
+                134.10979,
+                139.366045
+              ],
+              "summary": {
+                "n": 5,
+                "min": 133.222289,
+                "median": 135.103238,
+                "p95": null,
+                "p99": null,
+                "max": 139.366045
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "GROUP BY PULocationID",
+      "kind": "grouped aggregate",
+      "rewrites": [],
+      "sql": {
+        "sqlite": "SELECT PULocationID, COUNT(*), AVG(fare_amount) FROM trips GROUP BY PULocationID",
+        "duckdb": "SELECT PULocationID, COUNT(*), AVG(fare_amount) FROM trips GROUP BY PULocationID",
+        "parquet": "SELECT PULocationID, COUNT(*), AVG(fare_amount) FROM trips GROUP BY PULocationID",
+        "squishdb": "SELECT PULocationID, COUNT(*), AVG(fare_amount) FROM trips GROUP BY PULocationID"
+      },
+      "status": {
+        "sqlite": "verified",
+        "duckdb": "verified",
+        "parquet": "verified",
+        "squishdb": "verified"
+      },
+      "timeout_s": 120,
+      "result_rows": 260,
+      "latency": {
+        "warmup_queries": 1,
+        "samples_per_round": [
+          4,
+          4,
+          4,
+          4,
+          4
+        ],
+        "order": [
+          [
+            "sqlite",
+            "duckdb",
+            "parquet",
+            "squishdb"
+          ],
+          [
+            "squishdb",
+            "parquet",
+            "duckdb",
+            "sqlite"
+          ],
+          [
+            "sqlite",
+            "duckdb",
+            "parquet",
+            "squishdb"
+          ],
+          [
+            "squishdb",
+            "parquet",
+            "duckdb",
+            "sqlite"
+          ],
+          [
+            "sqlite",
+            "duckdb",
+            "parquet",
+            "squishdb"
+          ]
+        ],
+        "engines": {
+          "sqlite": {
+            "settings": {
+              "version": "3.46.1",
+              "workers": 1,
+              "read_transaction": "one per connection",
+              "cache_size": -2000,
+              "page_size": 4096,
+              "journal_mode": "delete",
+              "read_only": true,
+              "prepared_statements": false
+            },
+            "open_ms": {
+              "samples": [
+                0.13314,
+                0.137217,
+                0.161713,
+                0.14644,
+                0.143175
+              ],
+              "summary": {
+                "n": 5,
+                "min": 0.13314,
+                "median": 0.143175,
+                "p95": null,
+                "p99": null,
+                "max": 0.161713
+              }
+            },
+            "open_and_first_query_ms": {
+              "samples": [
+                787.6374890000001,
+                775.966023,
+                786.960836,
+                765.025637,
+                776.427991
+              ],
+              "summary": {
+                "n": 5,
+                "min": 765.025637,
+                "median": 776.427991,
+                "p95": null,
+                "p99": null,
+                "max": 787.6374890000001
+              }
+            },
+            "warm_query_ms": {
+              "samples": [
+                789.524637,
+                814.632696,
+                777.451727,
+                763.975493,
+                757.67894,
+                759.323044,
+                780.846194,
+                786.085136,
+                781.585054,
+                780.494594,
+                776.851169,
+                769.523463,
+                773.864071,
+                783.477199,
+                777.737546,
+                772.993716,
+                781.875156,
+                779.490729,
+                792.810366,
+                810.181466
+              ],
+              "summary": {
+                "n": 20,
+                "min": 757.67894,
+                "median": 779.9926614999999,
+                "p95": null,
+                "p99": null,
+                "max": 814.632696
+              }
+            },
+            "warm_execute_ms": {
+              "samples": [
+                518.524706,
+                545.945436,
+                509.107303,
+                498.830753,
+                498.484131,
+                495.541053,
+                515.894824,
+                519.025295,
+                517.347868,
+                508.35972,
+                517.09699,
+                500.762283,
+                509.55055,
+                522.992487,
+                509.356849,
+                504.585743,
+                518.84288,
+                514.219975,
+                518.209387,
+                538.26097
+              ],
+              "summary": {
+                "n": 20,
+                "min": 495.541053,
+                "median": 515.0573995,
+                "p95": null,
+                "p99": null,
+                "max": 545.945436
+              }
+            },
+            "rows": {
+              "samples": [
+                1040,
+                1040,
+                1040,
+                1040,
+                1040
+              ],
+              "summary": {
+                "n": 5,
+                "min": 1040,
+                "median": 1040,
+                "p95": null,
+                "p99": null,
+                "max": 1040
+              }
+            },
+            "rss_before_open_bytes": {
+              "samples": [
+                23035904,
+                22970368,
+                22872064,
+                22831104,
+                23056384
+              ],
+              "summary": {
+                "n": 5,
+                "min": 22831104,
+                "median": 22970368,
+                "p95": null,
+                "p99": null,
+                "max": 23056384
+              }
+            },
+            "peak_rss_bytes": {
+              "samples": [
+                27906048,
+                27901952,
+                27938816,
+                27795456,
+                27926528
+              ],
+              "summary": {
+                "n": 5,
+                "min": 27795456,
+                "median": 27906048,
+                "p95": null,
+                "p99": null,
+                "max": 27938816
+              }
+            },
+            "process_ms": {
+              "samples": [
+                3974.678227,
+                3900.045074,
+                3937.628764,
+                3914.187031,
+                3983.374594
+              ],
+              "summary": {
+                "n": 5,
+                "min": 3900.045074,
+                "median": 3937.628764,
+                "p95": null,
+                "p99": null,
+                "max": 3983.374594
+              }
+            }
+          },
+          "duckdb": {
+            "settings": {
+              "version": "2.0.1",
+              "query_engine": "DuckDB",
+              "workers": 4,
+              "memory_limit": "12.4 GiB",
+              "read_only": true,
+              "prepared_statements": false
+            },
+            "open_ms": {
+              "samples": [
+                14.264961,
+                14.005371,
+                13.90241,
+                13.70277,
+                16.266189
+              ],
+              "summary": {
+                "n": 5,
+                "min": 13.70277,
+                "median": 14.005371,
+                "p95": null,
+                "p99": null,
+                "max": 16.266189
+              }
+            },
+            "open_and_first_query_ms": {
+              "samples": [
+                24.770736999999997,
+                24.116563,
+                23.90896,
+                23.859344999999998,
+                28.271007
+              ],
+              "summary": {
+                "n": 5,
+                "min": 23.859344999999998,
+                "median": 24.116563,
+                "p95": null,
+                "p99": null,
+                "max": 28.271007
+              }
+            },
+            "warm_query_ms": {
+              "samples": [
+                6.682223,
+                6.392347,
+                6.285787,
+                6.313859,
+                6.382932,
+                6.159327,
+                5.95545,
+                6.087439,
+                6.387617,
+                6.362429,
+                5.998362,
+                6.118322,
+                6.297292,
+                6.075037,
+                6.033154,
+                6.042838,
+                7.642246,
+                7.452882,
+                7.664765,
+                8.082113
+              ],
+              "summary": {
+                "n": 20,
+                "min": 5.95545,
+                "median": 6.3055755,
+                "p95": null,
+                "p99": null,
+                "max": 8.082113
+              }
+            },
+            "warm_execute_ms": {
+              "samples": [
+                6.591387,
+                6.323113,
+                6.213167,
+                6.246998,
+                6.305646,
+                6.084394,
+                5.883341,
+                6.00167,
+                6.304252,
+                6.288578,
+                5.932333,
+                6.049078,
+                6.22288,
+                6.008457,
+                5.962848,
+                5.97744,
+                7.519882,
+                7.293582,
+                7.491304,
+                7.851716
+              ],
+              "summary": {
+                "n": 20,
+                "min": 5.883341,
+                "median": 6.234939,
+                "p95": null,
+                "p99": null,
+                "max": 7.851716
+              }
+            },
+            "rows": {
+              "samples": [
+                1040,
+                1040,
+                1040,
+                1040,
+                1040
+              ],
+              "summary": {
+                "n": 5,
+                "min": 1040,
+                "median": 1040,
+                "p95": null,
+                "p99": null,
+                "max": 1040
+              }
+            },
+            "rss_before_open_bytes": {
+              "samples": [
+                49012736,
+                49106944,
+                49090560,
+                49016832,
+                49106944
+              ],
+              "summary": {
+                "n": 5,
+                "min": 49012736,
+                "median": 49090560,
+                "p95": null,
+                "p99": null,
+                "max": 49106944
+              }
+            },
+            "peak_rss_bytes": {
+              "samples": [
+                105119744,
+                105029632,
+                105148416,
+                104730624,
+                105558016
+              ],
+              "summary": {
+                "n": 5,
+                "min": 104730624,
+                "median": 105119744,
+                "p95": null,
+                "p99": null,
+                "max": 105558016
+              }
+            },
+            "process_ms": {
+              "samples": [
+                142.683042,
+                140.266816,
+                140.374965,
+                139.083884,
+                176.523351
+              ],
+              "summary": {
+                "n": 5,
+                "min": 139.083884,
+                "median": 140.374965,
+                "p95": null,
+                "p99": null,
+                "max": 176.523351
+              }
+            }
+          },
+          "parquet": {
+            "settings": {
+              "version": "2.0.1",
+              "query_engine": "DuckDB",
+              "workers": 4,
+              "memory_limit": "12.4 GiB",
+              "read_only": true,
+              "prepared_statements": false
+            },
+            "open_ms": {
+              "samples": [
+                14.525343,
+                15.3808,
+                15.094843,
+                14.688432,
+                16.052237
+              ],
+              "summary": {
+                "n": 5,
+                "min": 14.525343,
+                "median": 15.094843,
+                "p95": null,
+                "p99": null,
+                "max": 16.052237
+              }
+            },
+            "open_and_first_query_ms": {
+              "samples": [
+                28.850524,
+                30.684914,
+                30.118519,
+                29.377365,
+                32.560891
+              ],
+              "summary": {
+                "n": 5,
+                "min": 28.850524,
+                "median": 30.118519,
+                "p95": null,
+                "p99": null,
+                "max": 32.560891
+              }
+            },
+            "warm_query_ms": {
+              "samples": [
+                12.227005,
+                12.647864,
+                12.60256,
+                12.532579,
+                13.772831,
+                14.237219,
+                13.477747,
+                12.704303,
+                12.670286,
+                12.914414,
+                13.147124,
+                13.120894,
+                13.109887,
+                12.455183,
+                13.195737,
+                13.363508,
+                14.469987,
+                14.957851,
+                14.756187,
+                14.595916
+              ],
+              "summary": {
+                "n": 20,
+                "min": 12.227005,
+                "median": 13.134008999999999,
+                "p95": null,
+                "p99": null,
+                "max": 14.957851
+              }
+            },
+            "warm_execute_ms": {
+              "samples": [
+                12.133013,
+                12.543517,
+                12.505744,
+                12.442183,
+                13.675034,
+                14.136919,
+                13.375323,
+                12.608529,
+                12.557126,
+                12.798199,
+                13.037339,
+                13.035435,
+                13.007694,
+                12.359479,
+                13.09845,
+                13.27132,
+                14.290457,
+                14.795546,
+                14.610498,
+                14.430227
+              ],
+              "summary": {
+                "n": 20,
+                "min": 12.133013,
+                "median": 13.036387,
+                "p95": null,
+                "p99": null,
+                "max": 14.795546
+              }
+            },
+            "rows": {
+              "samples": [
+                1040,
+                1040,
+                1040,
+                1040,
+                1040
+              ],
+              "summary": {
+                "n": 5,
+                "min": 1040,
+                "median": 1040,
+                "p95": null,
+                "p99": null,
+                "max": 1040
+              }
+            },
+            "rss_before_open_bytes": {
+              "samples": [
+                48996352,
+                49119232,
+                49045504,
+                49012736,
+                49041408
+              ],
+              "summary": {
+                "n": 5,
+                "min": 48996352,
+                "median": 49041408,
+                "p95": null,
+                "p99": null,
+                "max": 49119232
+              }
+            },
+            "peak_rss_bytes": {
+              "samples": [
+                104493056,
+                106299392,
+                102895616,
+                104386560,
+                102952960
+              ],
+              "summary": {
+                "n": 5,
+                "min": 102895616,
+                "median": 104386560,
+                "p95": null,
+                "p99": null,
+                "max": 106299392
+              }
+            },
+            "process_ms": {
+              "samples": [
+                172.279419,
+                177.549497,
+                173.301598,
+                174.14734,
+                204.301638
+              ],
+              "summary": {
+                "n": 5,
+                "min": 172.279419,
+                "median": 174.14734,
+                "p95": null,
+                "p99": null,
+                "max": 204.301638
+              }
+            }
+          },
+          "squishdb": {
+            "settings": {
+              "version": "0.5.0-alpha.3",
+              "workers": 4,
+              "read_only": true,
+              "prepared_statements": false
+            },
+            "open_ms": {
+              "samples": [
+                0.77747,
+                0.705532,
+                0.710439,
+                0.704991,
+                0.805011
+              ],
+              "summary": {
+                "n": 5,
+                "min": 0.704991,
+                "median": 0.710439,
+                "p95": null,
+                "p99": null,
+                "max": 0.805011
+              }
+            },
+            "open_and_first_query_ms": {
+              "samples": [
+                27.957602,
+                27.260883000000003,
+                26.577363000000002,
+                26.846528,
+                30.012267
+              ],
+              "summary": {
+                "n": 5,
+                "min": 26.577363000000002,
+                "median": 27.260883000000003,
+                "p95": null,
+                "p99": null,
+                "max": 30.012267
+              }
+            },
+            "warm_query_ms": {
+              "samples": [
+                27.271929,
+                28.396251,
+                29.003114,
+                31.401924,
+                26.225816,
+                25.270188,
+                25.401556,
+                25.465142,
+                33.280524,
+                25.129506,
+                25.488224,
+                25.603257,
+                25.977501,
+                27.245778,
+                26.882281,
+                27.094821,
+                28.067201,
+                26.789389,
+                26.73706,
+                31.469028
+              ],
+              "summary": {
+                "n": 20,
+                "min": 25.129506,
+                "median": 26.835835,
+                "p95": null,
+                "p99": null,
+                "max": 33.280524
+              }
+            },
+            "warm_execute_ms": {
+              "samples": [
+                26.39495,
+                27.406943,
+                28.001057,
+                30.354388,
+                25.381245,
+                24.419388,
+                24.56018,
+                24.610656,
+                32.440761,
+                24.261029,
+                24.671836,
+                24.764927,
+                25.144047,
+                26.319745,
+                25.944441,
+                26.179965,
+                27.131624,
+                25.883156,
+                25.813561,
+                30.537056
+              ],
+              "summary": {
+                "n": 20,
+                "min": 24.261029,
+                "median": 25.9137985,
+                "p95": null,
+                "p99": null,
+                "max": 32.440761
+              }
+            },
+            "rows": {
+              "samples": [
+                1040,
+                1040,
+                1040,
+                1040,
+                1040
+              ],
+              "summary": {
+                "n": 5,
+                "min": 1040,
+                "median": 1040,
+                "p95": null,
+                "p99": null,
+                "max": 1040
+              }
+            },
+            "rss_before_open_bytes": {
+              "samples": [
+                26312704,
+                26337280,
+                26353664,
+                26341376,
+                26337280
+              ],
+              "summary": {
+                "n": 5,
+                "min": 26312704,
+                "median": 26337280,
+                "p95": null,
+                "p99": null,
+                "max": 26353664
+              }
+            },
+            "peak_rss_bytes": {
+              "samples": [
+                31481856,
+                31506432,
+                31522816,
+                31510528,
+                31506432
+              ],
+              "summary": {
+                "n": 5,
+                "min": 31481856,
+                "median": 31506432,
+                "p95": null,
+                "p99": null,
+                "max": 31522816
+              }
+            },
+            "process_ms": {
+              "samples": [
+                207.34281,
+                185.80705,
+                191.438606,
+                192.821316,
+                208.575478
+              ],
+              "summary": {
+                "n": 5,
+                "min": 185.80705,
+                "median": 192.821316,
+                "p95": null,
+                "p99": null,
+                "max": 208.575478
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "3600 s time buckets",
+      "kind": "time bucket",
+      "rewrites": [],
+      "sql": {
+        "sqlite": "SELECT (ts / 3600 * 3600) AS bucket, COUNT(*), AVG(fare_amount), MIN(fare_amount), MAX(fare_amount) FROM trips GROUP BY (ts / 3600 * 3600)",
+        "duckdb": "SELECT (ts // 3600 * 3600) AS bucket, COUNT(*), AVG(fare_amount), MIN(fare_amount), MAX(fare_amount) FROM trips GROUP BY (ts // 3600 * 3600)",
+        "parquet": "SELECT (ts // 3600 * 3600) AS bucket, COUNT(*), AVG(fare_amount), MIN(fare_amount), MAX(fare_amount) FROM trips GROUP BY (ts // 3600 * 3600)",
+        "squishdb": "SELECT TIME_BUCKET(3600, ts) AS bucket, COUNT(*), AVG(fare_amount), MIN(fare_amount), MAX(fare_amount) FROM trips GROUP BY TIME_BUCKET(3600, ts)"
+      },
+      "status": {
+        "sqlite": "verified",
+        "duckdb": "verified",
+        "parquet": "verified",
+        "squishdb": "verified"
+      },
+      "timeout_s": 120,
+      "result_rows": 749,
+      "latency": {
+        "warmup_queries": 1,
+        "samples_per_round": [
+          4,
+          4,
+          4,
+          4,
+          4
+        ],
+        "order": [
+          [
+            "sqlite",
+            "duckdb",
+            "parquet",
+            "squishdb"
+          ],
+          [
+            "squishdb",
+            "parquet",
+            "duckdb",
+            "sqlite"
+          ],
+          [
+            "sqlite",
+            "duckdb",
+            "parquet",
+            "squishdb"
+          ],
+          [
+            "squishdb",
+            "parquet",
+            "duckdb",
+            "sqlite"
+          ],
+          [
+            "sqlite",
+            "duckdb",
+            "parquet",
+            "squishdb"
+          ]
+        ],
+        "engines": {
+          "sqlite": {
+            "settings": {
+              "version": "3.46.1",
+              "workers": 1,
+              "read_transaction": "one per connection",
+              "cache_size": -2000,
+              "page_size": 4096,
+              "journal_mode": "delete",
+              "read_only": true,
+              "prepared_statements": false
+            },
+            "open_ms": {
+              "samples": [
+                0.135283,
+                0.176085,
+                0.155544,
+                0.155504,
+                0.144878
+              ],
+              "summary": {
+                "n": 5,
+                "min": 0.135283,
+                "median": 0.155504,
+                "p95": null,
+                "p99": null,
+                "max": 0.176085
+              }
+            },
+            "open_and_first_query_ms": {
+              "samples": [
+                773.4991749999999,
+                786.896893,
+                779.012535,
+                797.150079,
+                802.304313
+              ],
+              "summary": {
+                "n": 5,
+                "min": 773.4991749999999,
+                "median": 786.896893,
+                "p95": null,
+                "p99": null,
+                "max": 802.304313
+              }
+            },
+            "warm_query_ms": {
+              "samples": [
+                767.939052,
+                767.252849,
+                774.88042,
+                784.755953,
+                789.082791,
+                763.620813,
+                793.692575,
+                770.15346,
+                767.359178,
+                767.016195,
+                768.478684,
+                777.43161,
+                772.971652,
+                768.351783,
+                846.092854,
+                775.681489,
+                781.514653,
+                771.938189,
+                769.848976,
+                764.383355
+              ],
+              "summary": {
+                "n": 20,
+                "min": 763.620813,
+                "median": 771.0458245,
+                "p95": null,
+                "p99": null,
+                "max": 846.092854
+              }
+            },
+            "warm_execute_ms": {
+              "samples": [
+                391.469643,
+                388.206804,
+                395.031448,
+                390.829538,
+                404.301992,
+                387.788874,
+                406.927871,
+                393.753947,
+                390.692432,
+                390.788688,
+                392.134382,
+                396.224454,
+                394.772941,
+                393.943292,
+                451.633024,
+                394.730467,
+                394.029969,
+                393.534333,
+                392.724185,
+                388.603547
+              ],
+              "summary": {
+                "n": 20,
+                "min": 387.788874,
+                "median": 393.64414,
+                "p95": null,
+                "p99": null,
+                "max": 451.633024
+              }
+            },
+            "rows": {
+              "samples": [
+                2996,
+                2996,
+                2996,
+                2996,
+                2996
+              ],
+              "summary": {
+                "n": 5,
+                "min": 2996,
+                "median": 2996,
+                "p95": null,
+                "p99": null,
+                "max": 2996
+              }
+            },
+            "rss_before_open_bytes": {
+              "samples": [
+                22859776,
+                22876160,
+                23056384,
+                23072768,
+                22913024
+              ],
+              "summary": {
+                "n": 5,
+                "min": 22859776,
+                "median": 22913024,
+                "p95": null,
+                "p99": null,
+                "max": 23072768
+              }
+            },
+            "peak_rss_bytes": {
+              "samples": [
+                28090368,
+                28147712,
+                28188672,
+                28151808,
+                28143616
+              ],
+              "summary": {
+                "n": 5,
+                "min": 28090368,
+                "median": 28147712,
+                "p95": null,
+                "p99": null,
+                "max": 28188672
+              }
+            },
+            "process_ms": {
+              "samples": [
+                3909.891363,
+                3947.673655,
+                3902.077076,
+                4003.808317,
+                3931.753514
+              ],
+              "summary": {
+                "n": 5,
+                "min": 3902.077076,
+                "median": 3931.753514,
+                "p95": null,
+                "p99": null,
+                "max": 4003.808317
+              }
+            }
+          },
+          "duckdb": {
+            "settings": {
+              "version": "2.0.1",
+              "query_engine": "DuckDB",
+              "workers": 4,
+              "memory_limit": "12.4 GiB",
+              "read_only": true,
+              "prepared_statements": false
+            },
+            "open_ms": {
+              "samples": [
+                14.811377,
+                14.754882,
+                14.208792,
+                14.730751,
+                14.204155
+              ],
+              "summary": {
+                "n": 5,
+                "min": 14.204155,
+                "median": 14.730751,
+                "p95": null,
+                "p99": null,
+                "max": 14.811377
+              }
+            },
+            "open_and_first_query_ms": {
+              "samples": [
+                31.972935,
+                30.07857,
+                30.126424,
+                30.28749,
+                30.239854
+              ],
+              "summary": {
+                "n": 5,
+                "min": 30.07857,
+                "median": 30.239854,
+                "p95": null,
+                "p99": null,
+                "max": 31.972935
+              }
+            },
+            "warm_query_ms": {
+              "samples": [
+                12.028161,
+                11.632527,
+                11.615841,
+                12.018672,
+                11.818176,
+                11.665557,
+                11.437874,
+                11.465826,
+                12.232719,
+                11.770974,
+                11.745527,
+                11.843834,
+                11.779548,
+                11.561289,
+                11.585466,
+                11.581089,
+                12.331598,
+                11.666328,
+                11.597394,
+                11.793298
+              ],
+              "summary": {
+                "n": 20,
+                "min": 11.437874,
+                "median": 11.7059275,
+                "p95": null,
+                "p99": null,
+                "max": 12.331598
+              }
+            },
+            "warm_execute_ms": {
+              "samples": [
+                11.784695,
+                11.370092,
+                11.381168,
+                11.717279,
+                11.570684,
+                11.417093,
+                11.210372,
+                11.178534,
+                11.952367,
+                11.494489,
+                11.481499,
+                11.509862,
+                11.521229,
+                11.32249,
+                11.312806,
+                11.333396,
+                12.056284,
+                11.411675,
+                11.353968,
+                11.54844
+              ],
+              "summary": {
+                "n": 20,
+                "min": 11.178534,
+                "median": 11.449296,
+                "p95": null,
+                "p99": null,
+                "max": 12.056284
+              }
+            },
+            "rows": {
+              "samples": [
+                2996,
+                2996,
+                2996,
+                2996,
+                2996
+              ],
+              "summary": {
+                "n": 5,
+                "min": 2996,
+                "median": 2996,
+                "p95": null,
+                "p99": null,
+                "max": 2996
+              }
+            },
+            "rss_before_open_bytes": {
+              "samples": [
+                48959488,
+                49086464,
+                49106944,
+                49094656,
+                48959488
+              ],
+              "summary": {
+                "n": 5,
+                "min": 48959488,
+                "median": 49086464,
+                "p95": null,
+                "p99": null,
+                "max": 49106944
+              }
+            },
+            "peak_rss_bytes": {
+              "samples": [
+                110292992,
+                110452736,
+                110247936,
+                110276608,
+                110256128
+              ],
+              "summary": {
+                "n": 5,
+                "min": 110247936,
+                "median": 110276608,
+                "p95": null,
+                "p99": null,
+                "max": 110452736
+              }
+            },
+            "process_ms": {
+              "samples": [
+                181.066572,
+                179.002728,
+                180.548064,
+                178.376207,
+                177.077306
+              ],
+              "summary": {
+                "n": 5,
+                "min": 177.077306,
+                "median": 179.002728,
+                "p95": null,
+                "p99": null,
+                "max": 181.066572
+              }
+            }
+          },
+          "parquet": {
+            "settings": {
+              "version": "2.0.1",
+              "query_engine": "DuckDB",
+              "workers": 4,
+              "memory_limit": "12.4 GiB",
+              "read_only": true,
+              "prepared_statements": false
+            },
+            "open_ms": {
+              "samples": [
+                15.813495,
+                15.930201,
+                15.560584,
+                15.908408,
+                15.2052
+              ],
+              "summary": {
+                "n": 5,
+                "min": 15.2052,
+                "median": 15.813495,
+                "p95": null,
+                "p99": null,
+                "max": 15.930201
+              }
+            },
+            "open_and_first_query_ms": {
+              "samples": [
+                51.436640999999995,
+                52.319103999999996,
+                52.013733,
+                52.071586,
+                51.872543
+              ],
+              "summary": {
+                "n": 5,
+                "min": 51.436640999999995,
+                "median": 52.013733,
+                "p95": null,
+                "p99": null,
+                "max": 52.319103999999996
+              }
+            },
+            "warm_query_ms": {
+              "samples": [
+                33.598045,
+                32.625532,
+                32.539213,
+                32.51119,
+                32.626053,
+                33.285405,
+                32.499462,
+                32.798972,
+                35.498679,
+                32.576449,
+                33.026776,
+                34.508455,
+                33.060657,
+                32.811682,
+                32.29858,
+                32.604751,
+                32.912875,
+                33.107774,
+                34.166591,
+                32.29797
+              ],
+              "summary": {
+                "n": 20,
+                "min": 32.29797,
+                "median": 32.805327,
+                "p95": null,
+                "p99": null,
+                "max": 35.498679
+              }
+            },
+            "warm_execute_ms": {
+              "samples": [
+                33.24253,
+                32.298951,
+                32.190508,
+                32.1119,
+                32.289817,
+                32.938063,
+                32.157868,
+                32.427093,
+                35.171046,
+                32.226603,
+                32.67048,
+                34.165098,
+                32.725823,
+                32.476548,
+                31.958008,
+                32.264038,
+                32.564331,
+                32.774472,
+                33.842914,
+                31.970658
+              ],
+              "summary": {
+                "n": 20,
+                "min": 31.958008,
+                "median": 32.4518205,
+                "p95": null,
+                "p99": null,
+                "max": 35.171046
+              }
+            },
+            "rows": {
+              "samples": [
+                2996,
+                2996,
+                2996,
+                2996,
+                2996
+              ],
+              "summary": {
+                "n": 5,
+                "min": 2996,
+                "median": 2996,
+                "p95": null,
+                "p99": null,
+                "max": 2996
+              }
+            },
+            "rss_before_open_bytes": {
+              "samples": [
+                49037312,
+                49115136,
+                49000448,
+                49053696,
+                49090560
+              ],
+              "summary": {
+                "n": 5,
+                "min": 49000448,
+                "median": 49053696,
+                "p95": null,
+                "p99": null,
+                "max": 49115136
+              }
+            },
+            "peak_rss_bytes": {
+              "samples": [
+                123850752,
+                128733184,
+                131809280,
+                125411328,
+                124354560
+              ],
+              "summary": {
+                "n": 5,
+                "min": 123850752,
+                "median": 125411328,
+                "p95": null,
+                "p99": null,
+                "max": 131809280
+              }
+            },
+            "process_ms": {
+              "samples": [
+                289.329812,
+                286.657082,
+                293.141697,
+                284.89989,
+                283.80035
+              ],
+              "summary": {
+                "n": 5,
+                "min": 283.80035,
+                "median": 286.657082,
+                "p95": null,
+                "p99": null,
+                "max": 293.141697
+              }
+            }
+          },
+          "squishdb": {
+            "settings": {
+              "version": "0.5.0-alpha.3",
+              "workers": 4,
+              "read_only": true,
+              "prepared_statements": false
+            },
+            "open_ms": {
+              "samples": [
+                0.812201,
+                0.786023,
+                0.809217,
+                0.780173,
+                0.780324
+              ],
+              "summary": {
+                "n": 5,
+                "min": 0.780173,
+                "median": 0.786023,
+                "p95": null,
+                "p99": null,
+                "max": 0.812201
+              }
+            },
+            "open_and_first_query_ms": {
+              "samples": [
+                31.31442,
+                32.126322,
+                31.456894000000002,
+                36.004404,
+                32.061504
+              ],
+              "summary": {
+                "n": 5,
+                "min": 31.31442,
+                "median": 32.061504,
+                "p95": null,
+                "p99": null,
+                "max": 36.004404
+              }
+            },
+            "warm_query_ms": {
+              "samples": [
+                29.854284,
+                29.693592,
+                30.955911,
+                31.204435,
+                30.233925,
+                30.199974,
+                30.022016,
+                30.099342,
+                29.533812,
+                29.624629,
+                29.53229,
+                29.640242,
+                29.830037,
+                29.659522,
+                29.611509,
+                29.687603,
+                29.381203,
+                29.323957,
+                29.720734,
+                29.611699
+              ],
+              "summary": {
+                "n": 20,
+                "min": 29.323957,
+                "median": 29.6905975,
+                "p95": null,
+                "p99": null,
+                "max": 31.204435
+              }
+            },
+            "warm_execute_ms": {
+              "samples": [
+                25.646434,
+                25.441025,
+                26.478968,
+                26.830636,
+                26.050273,
+                26.065235,
+                25.92245,
+                25.987367,
+                25.397761,
+                25.551402,
+                25.345863,
+                25.466053,
+                25.646685,
+                25.504081,
+                25.498342,
+                25.605333,
+                25.23059,
+                25.266975,
+                25.596851,
+                25.43673
+              ],
+              "summary": {
+                "n": 20,
+                "min": 25.23059,
+                "median": 25.5741265,
+                "p95": null,
+                "p99": null,
+                "max": 26.830636
+              }
+            },
+            "rows": {
+              "samples": [
+                2996,
+                2996,
+                2996,
+                2996,
+                2996
+              ],
+              "summary": {
+                "n": 5,
+                "min": 2996,
+                "median": 2996,
+                "p95": null,
+                "p99": null,
+                "max": 2996
+              }
+            },
+            "rss_before_open_bytes": {
+              "samples": [
+                26382336,
+                26284032,
+                26398720,
+                26275840,
+                26365952
+              ],
+              "summary": {
+                "n": 5,
+                "min": 26275840,
+                "median": 26365952,
+                "p95": null,
+                "p99": null,
+                "max": 26398720
+              }
+            },
+            "peak_rss_bytes": {
+              "samples": [
+                31711232,
+                31465472,
+                31772672,
+                31318016,
+                31449088
+              ],
+              "summary": {
+                "n": 5,
+                "min": 31318016,
+                "median": 31465472,
+                "p95": null,
+                "p99": null,
+                "max": 31772672
+              }
+            },
+            "process_ms": {
+              "samples": [
+                217.212229,
+                215.717952,
+                213.731305,
+                217.475707,
+                211.637348
+              ],
+              "summary": {
+                "n": 5,
+                "min": 211.637348,
+                "median": 215.717952,
+                "p95": null,
+                "p99": null,
+                "max": 217.475707
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "text equality on store_and_fwd_flag",
+      "kind": "filter",
+      "rewrites": [],
+      "sql": {
+        "sqlite": "SELECT COUNT(*), AVG(fare_amount) FROM trips WHERE store_and_fwd_flag = 'Y'",
+        "duckdb": "SELECT COUNT(*), AVG(fare_amount) FROM trips WHERE store_and_fwd_flag = 'Y'",
+        "parquet": "SELECT COUNT(*), AVG(fare_amount) FROM trips WHERE store_and_fwd_flag = 'Y'",
+        "squishdb": "SELECT COUNT(*), AVG(fare_amount) FROM trips WHERE store_and_fwd_flag = 'Y'"
+      },
+      "status": {
+        "sqlite": "verified",
+        "duckdb": "verified",
+        "parquet": "verified",
+        "squishdb": "verified"
+      },
+      "timeout_s": 120,
+      "result_rows": 1,
+      "latency": {
+        "warmup_queries": 1,
+        "samples_per_round": [
+          4,
+          4,
+          4,
+          4,
+          4
+        ],
+        "order": [
+          [
+            "sqlite",
+            "duckdb",
+            "parquet",
+            "squishdb"
+          ],
+          [
+            "squishdb",
+            "parquet",
+            "duckdb",
+            "sqlite"
+          ],
+          [
+            "sqlite",
+            "duckdb",
+            "parquet",
+            "squishdb"
+          ],
+          [
+            "squishdb",
+            "parquet",
+            "duckdb",
+            "sqlite"
+          ],
+          [
+            "sqlite",
+            "duckdb",
+            "parquet",
+            "squishdb"
+          ]
+        ],
+        "engines": {
+          "sqlite": {
+            "settings": {
+              "version": "3.46.1",
+              "workers": 1,
+              "read_transaction": "one per connection",
+              "cache_size": -2000,
+              "page_size": 4096,
+              "journal_mode": "delete",
+              "read_only": true,
+              "prepared_statements": false
+            },
+            "open_ms": {
+              "samples": [
+                0.160351,
+                0.145539,
+                0.178519,
+                0.17266,
+                0.161273
+              ],
+              "summary": {
+                "n": 5,
+                "min": 0.145539,
+                "median": 0.161273,
+                "p95": null,
+                "p99": null,
+                "max": 0.178519
+              }
+            },
+            "open_and_first_query_ms": {
+              "samples": [
+                124.220132,
+                126.54535,
+                123.74138199999999,
+                129.00805,
+                130.965925
+              ],
+              "summary": {
+                "n": 5,
+                "min": 123.74138199999999,
+                "median": 126.54535,
+                "p95": null,
+                "p99": null,
+                "max": 130.965925
+              }
+            },
+            "warm_query_ms": {
+              "samples": [
+                122.543821,
+                122.710661,
+                122.721738,
+                122.860217,
+                121.666391,
+                122.072301,
+                122.437291,
+                122.395818,
+                123.242402,
+                122.520426,
+                124.483098,
+                123.222191,
+                129.222362,
+                129.424296,
+                128.908971,
+                132.414012,
+                129.250274,
+                129.485177,
+                129.142262,
+                130.387454
+              ],
+              "summary": {
+                "n": 20,
+                "min": 121.666391,
+                "median": 123.23229649999999,
+                "p95": null,
+                "p99": null,
+                "max": 132.414012
+              }
+            },
+            "warm_execute_ms": {
+              "samples": [
+                122.533936,
+                122.702609,
+                122.713415,
+                122.852475,
+                121.653983,
+                122.062066,
+                122.424892,
+                122.387435,
+                123.232497,
+                122.512213,
+                124.475967,
+                123.21472,
+                129.209673,
+                129.410625,
+                128.898135,
+                132.404217,
+                129.238366,
+                129.474611,
+                129.133809,
+                130.374755
+              ],
+              "summary": {
+                "n": 20,
+                "min": 121.653983,
+                "median": 123.2236085,
+                "p95": null,
+                "p99": null,
+                "max": 132.404217
+              }
+            },
+            "rows": {
+              "samples": [
+                4,
+                4,
+                4,
+                4,
+                4
+              ],
+              "summary": {
+                "n": 5,
+                "min": 4,
+                "median": 4,
+                "p95": null,
+                "p99": null,
+                "max": 4
+              }
+            },
+            "rss_before_open_bytes": {
+              "samples": [
+                22900736,
+                23052288,
+                22761472,
+                22994944,
+                22904832
+              ],
+              "summary": {
+                "n": 5,
+                "min": 22761472,
+                "median": 22904832,
+                "p95": null,
+                "p99": null,
+                "max": 23052288
+              }
+            },
+            "peak_rss_bytes": {
+              "samples": [
+                25673728,
+                25612288,
+                25534464,
+                25665536,
+                25628672
+              ],
+              "summary": {
+                "n": 5,
+                "min": 25534464,
+                "median": 25628672,
+                "p95": null,
+                "p99": null,
+                "max": 25673728
+              }
+            },
+            "process_ms": {
+              "samples": [
+                658.333904,
+                656.904835,
+                657.444356,
+                691.697317,
+                693.033898
+              ],
+              "summary": {
+                "n": 5,
+                "min": 656.904835,
+                "median": 658.333904,
+                "p95": null,
+                "p99": null,
+                "max": 693.033898
+              }
+            }
+          },
+          "duckdb": {
+            "settings": {
+              "version": "2.0.1",
+              "query_engine": "DuckDB",
+              "workers": 4,
+              "memory_limit": "12.4 GiB",
+              "read_only": true,
+              "prepared_statements": false
+            },
+            "open_ms": {
+              "samples": [
+                14.377406,
+                13.797664,
+                14.299328,
+                14.892968,
+                15.097195
+              ],
+              "summary": {
+                "n": 5,
+                "min": 13.797664,
+                "median": 14.377406,
+                "p95": null,
+                "p99": null,
+                "max": 15.097195
+              }
+            },
+            "open_and_first_query_ms": {
+              "samples": [
+                20.792455,
+                19.446058999999998,
+                21.848383,
+                21.048716,
+                21.728088
+              ],
+              "summary": {
+                "n": 5,
+                "min": 19.446058999999998,
+                "median": 21.048716,
+                "p95": null,
+                "p99": null,
+                "max": 21.848383
+              }
+            },
+            "warm_query_ms": {
+              "samples": [
+                3.169037,
+                2.976718,
+                2.768625,
+                2.763787,
+                2.628434,
+                2.577077,
+                2.538038,
+                2.573862,
+                3.891077,
+                4.047634,
+                3.157309,
+                2.884208,
+                3.145811,
+                2.964589,
+                2.863546,
+                2.937328,
+                3.05837,
+                2.796285,
+                2.746531,
+                2.736966
+              ],
+              "summary": {
+                "n": 20,
+                "min": 2.538038,
+                "median": 2.8738770000000002,
+                "p95": null,
+                "p99": null,
+                "max": 4.047634
+              }
+            },
+            "warm_execute_ms": {
+              "samples": [
+                3.113133,
+                2.934865,
+                2.727713,
+                2.721644,
+                2.583796,
+                2.535674,
+                2.497897,
+                2.517387,
+                3.821753,
+                3.971189,
+                3.109567,
+                2.843767,
+                3.080163,
+                2.916917,
+                2.816365,
+                2.883056,
+                2.99228,
+                2.748534,
+                2.703877,
+                2.694022
+              ],
+              "summary": {
+                "n": 20,
+                "min": 2.497897,
+                "median": 2.830066,
+                "p95": null,
+                "p99": null,
+                "max": 3.971189
+              }
+            },
+            "rows": {
+              "samples": [
+                4,
+                4,
+                4,
+                4,
+                4
+              ],
+              "summary": {
+                "n": 5,
+                "min": 4,
+                "median": 4,
+                "p95": null,
+                "p99": null,
+                "max": 4
+              }
+            },
+            "rss_before_open_bytes": {
+              "samples": [
+                49041408,
+                48959488,
+                48984064,
+                49115136,
+                49086464
+              ],
+              "summary": {
+                "n": 5,
+                "min": 48959488,
+                "median": 49041408,
+                "p95": null,
+                "p99": null,
+                "max": 49115136
+              }
+            },
+            "peak_rss_bytes": {
+              "samples": [
+                98725888,
+                98734080,
+                98807808,
+                98787328,
+                98832384
+              ],
+              "summary": {
+                "n": 5,
+                "min": 98725888,
+                "median": 98787328,
+                "p95": null,
+                "p99": null,
+                "max": 98832384
+              }
+            },
+            "process_ms": {
+              "samples": [
+                131.569997,
+                121.341943,
+                127.181416,
+                130.899033,
+                131.150442
+              ],
+              "summary": {
+                "n": 5,
+                "min": 121.341943,
+                "median": 130.899033,
+                "p95": null,
+                "p99": null,
+                "max": 131.569997
+              }
+            }
+          },
+          "parquet": {
+            "settings": {
+              "version": "2.0.1",
+              "query_engine": "DuckDB",
+              "workers": 4,
+              "memory_limit": "12.4 GiB",
+              "read_only": true,
+              "prepared_statements": false
+            },
+            "open_ms": {
+              "samples": [
+                15.721777,
+                14.567411,
+                15.747832,
+                15.527928,
+                16.267506
+              ],
+              "summary": {
+                "n": 5,
+                "min": 14.567411,
+                "median": 15.721777,
+                "p95": null,
+                "p99": null,
+                "max": 16.267506
+              }
+            },
+            "open_and_first_query_ms": {
+              "samples": [
+                24.623872,
+                22.210897,
+                23.921126,
+                23.442315999999998,
+                24.905747
+              ],
+              "summary": {
+                "n": 5,
+                "min": 22.210897,
+                "median": 23.921126,
+                "p95": null,
+                "p99": null,
+                "max": 24.905747
+              }
+            },
+            "warm_query_ms": {
+              "samples": [
+                6.74204,
+                6.742963,
+                6.542841,
+                6.146029,
+                5.442982,
+                5.968237,
+                5.412296,
+                5.308334,
+                6.32878,
+                6.453557,
+                6.138633,
+                6.030315,
+                6.069418,
+                5.646672,
+                5.877039,
+                5.622426,
+                5.987219,
+                6.135703,
+                6.065988,
+                6.701058
+              ],
+              "summary": {
+                "n": 20,
+                "min": 5.308334,
+                "median": 6.067703,
+                "p95": null,
+                "p99": null,
+                "max": 6.742963
+              }
+            },
+            "warm_execute_ms": {
+              "samples": [
+                6.599446,
+                6.626768,
+                6.424653,
+                6.023244,
+                5.357203,
+                5.883089,
+                5.338975,
+                5.249826,
+                6.194958,
+                6.313095,
+                6.026144,
+                5.942613,
+                5.975707,
+                5.548955,
+                5.808345,
+                5.557147,
+                5.905666,
+                6.065557,
+                5.958015,
+                6.586445
+              ],
+              "summary": {
+                "n": 20,
+                "min": 5.249826,
+                "median": 5.966861,
+                "p95": null,
+                "p99": null,
+                "max": 6.626768
+              }
+            },
+            "rows": {
+              "samples": [
+                4,
+                4,
+                4,
+                4,
+                4
+              ],
+              "summary": {
+                "n": 5,
+                "min": 4,
+                "median": 4,
+                "p95": null,
+                "p99": null,
+                "max": 4
+              }
+            },
+            "rss_before_open_bytes": {
+              "samples": [
+                49102848,
+                49004544,
+                49119232,
+                49119232,
+                49119232
+              ],
+              "summary": {
+                "n": 5,
+                "min": 49004544,
+                "median": 49119232,
+                "p95": null,
+                "p99": null,
+                "max": 49119232
+              }
+            },
+            "peak_rss_bytes": {
+              "samples": [
+                100859904,
+                100880384,
+                99803136,
+                98885632,
+                101257216
+              ],
+              "summary": {
+                "n": 5,
+                "min": 98885632,
+                "median": 100859904,
+                "p95": null,
+                "p99": null,
+                "max": 101257216
+              }
+            },
+            "process_ms": {
+              "samples": [
+                152.072795,
+                133.457045,
+                143.826848,
+                140.898983,
+                150.068799
+              ],
+              "summary": {
+                "n": 5,
+                "min": 133.457045,
+                "median": 143.826848,
+                "p95": null,
+                "p99": null,
+                "max": 152.072795
+              }
+            }
+          },
+          "squishdb": {
+            "settings": {
+              "version": "0.5.0-alpha.3",
+              "workers": 4,
+              "read_only": true,
+              "prepared_statements": false
+            },
+            "open_ms": {
+              "samples": [
+                0.800674,
+                0.763048,
+                0.712541,
+                0.759492,
+                0.78435
+              ],
+              "summary": {
+                "n": 5,
+                "min": 0.712541,
+                "median": 0.763048,
+                "p95": null,
+                "p99": null,
+                "max": 0.800674
+              }
+            },
+            "open_and_first_query_ms": {
+              "samples": [
+                18.656671,
+                18.148808000000002,
+                18.727604000000003,
+                18.775257,
+                18.987176
+              ],
+              "summary": {
+                "n": 5,
+                "min": 18.148808000000002,
+                "median": 18.727604000000003,
+                "p95": null,
+                "p99": null,
+                "max": 18.987176
+              }
+            },
+            "warm_query_ms": {
+              "samples": [
+                18.540968,
+                18.34258,
+                18.302679,
+                18.385955,
+                18.182048,
+                18.385084,
+                17.898872,
+                17.596968,
+                22.725878,
+                18.469707,
+                18.427473,
+                18.37874,
+                18.388385,
+                18.282476,
+                18.360662,
+                18.455085,
+                18.534805,
+                18.466392,
+                18.540599,
+                18.616288
+              ],
+              "summary": {
+                "n": 20,
+                "min": 17.596968,
+                "median": 18.387169999999998,
+                "p95": null,
+                "p99": null,
+                "max": 22.725878
+              }
+            },
+            "warm_execute_ms": {
+              "samples": [
+                18.496781,
+                18.301087,
+                18.268157,
+                18.351733,
+                18.135168,
+                18.341338,
+                17.867425,
+                17.57149,
+                22.709624,
+                18.456988,
+                18.415175,
+                18.366682,
+                18.370618,
+                18.267753,
+                18.348064,
+                18.441224,
+                18.493643,
+                18.429717,
+                18.503073,
+                18.574916
+              ],
+              "summary": {
+                "n": 20,
+                "min": 17.57149,
+                "median": 18.368650000000002,
+                "p95": null,
+                "p99": null,
+                "max": 22.709624
+              }
+            },
+            "rows": {
+              "samples": [
+                4,
+                4,
+                4,
+                4,
+                4
+              ],
+              "summary": {
+                "n": 5,
+                "min": 4,
+                "median": 4,
+                "p95": null,
+                "p99": null,
+                "max": 4
+              }
+            },
+            "rss_before_open_bytes": {
+              "samples": [
+                26296320,
+                26378240,
+                26390528,
+                26365952,
+                26267648
+              ],
+              "summary": {
+                "n": 5,
+                "min": 26267648,
+                "median": 26365952,
+                "p95": null,
+                "p99": null,
+                "max": 26390528
+              }
+            },
+            "peak_rss_bytes": {
+              "samples": [
+                30662656,
+                30744576,
+                30806016,
+                30748672,
+                30699520
+              ],
+              "summary": {
+                "n": 5,
+                "min": 30662656,
+                "median": 30744576,
+                "p95": null,
+                "p99": null,
+                "max": 30806016
+              }
+            },
+            "process_ms": {
+              "samples": [
+                153.498861,
+                150.602654,
+                155.024076,
+                151.135598,
+                156.402298
+              ],
+              "summary": {
+                "n": 5,
+                "min": 150.602654,
+                "median": 153.498861,
+                "p95": null,
+                "p99": null,
+                "max": 156.402298
+              }
+            }
+          }
+        }
+      }
+    }
+  ],
+  "checks": [
+    {
+      "name": "stored rows of trips",
+      "engine": "squishdb",
+      "reference": "loaded rows",
+      "rows": 2964624,
+      "exact_columns": [
+        "VendorID",
+        "tpep_dropoff_datetime",
+        "passenger_count",
+        "trip_distance",
+        "RatecodeID",
+        "store_and_fwd_flag",
+        "PULocationID",
+        "DOLocationID",
+        "payment_type",
+        "fare_amount",
+        "extra",
+        "mta_tax",
+        "tip_amount",
+        "tolls_amount",
+        "improvement_surcharge",
+        "total_amount",
+        "congestion_surcharge",
+        "Airport_fee",
+        "ts"
+      ],
+      "tolerance_columns": [],
+      "order_checked": true
+    },
+    {
+      "name": "full scan aggregate",
+      "engine": "duckdb",
+      "reference": "sqlite",
+      "rows": 1,
+      "exact_columns": [
+        "COUNT(*)"
+      ],
+      "tolerance_columns": [
+        "AVG(fare_amount)",
+        "SUM(trip_distance)"
+      ],
+      "order_checked": false
+    },
+    {
+      "name": "full scan aggregate",
+      "engine": "parquet",
+      "reference": "sqlite",
+      "rows": 1,
+      "exact_columns": [
+        "COUNT(*)"
+      ],
+      "tolerance_columns": [
+        "AVG(fare_amount)",
+        "SUM(trip_distance)"
+      ],
+      "order_checked": false
+    },
+    {
+      "name": "full scan aggregate",
+      "engine": "squishdb",
+      "reference": "sqlite",
+      "rows": 1,
+      "exact_columns": [
+        "COUNT(*)"
+      ],
+      "tolerance_columns": [
+        "AVG(fare_amount)",
+        "SUM(trip_distance)"
+      ],
+      "order_checked": false
+    },
+    {
+      "name": "time range, 1/12 of the rows, >= AND <=",
+      "engine": "duckdb",
+      "reference": "sqlite",
+      "rows": 1,
+      "exact_columns": [
+        "COUNT(*)",
+        "MIN(fare_amount)",
+        "MAX(fare_amount)"
+      ],
+      "tolerance_columns": [
+        "AVG(fare_amount)"
+      ],
+      "order_checked": false
+    },
+    {
+      "name": "time range, 1/12 of the rows, >= AND <=",
+      "engine": "parquet",
+      "reference": "sqlite",
+      "rows": 1,
+      "exact_columns": [
+        "COUNT(*)",
+        "MIN(fare_amount)",
+        "MAX(fare_amount)"
+      ],
+      "tolerance_columns": [
+        "AVG(fare_amount)"
+      ],
+      "order_checked": false
+    },
+    {
+      "name": "time range, 1/12 of the rows, >= AND <=",
+      "engine": "squishdb",
+      "reference": "sqlite",
+      "rows": 1,
+      "exact_columns": [
+        "COUNT(*)",
+        "MIN(fare_amount)",
+        "MAX(fare_amount)"
+      ],
+      "tolerance_columns": [
+        "AVG(fare_amount)"
+      ],
+      "order_checked": false
+    },
+    {
+      "name": "the same time range, BETWEEN",
+      "engine": "duckdb",
+      "reference": "sqlite",
+      "rows": 1,
+      "exact_columns": [
+        "COUNT(*)",
+        "MIN(fare_amount)",
+        "MAX(fare_amount)"
+      ],
+      "tolerance_columns": [
+        "AVG(fare_amount)"
+      ],
+      "order_checked": false
+    },
+    {
+      "name": "the same time range, BETWEEN",
+      "engine": "parquet",
+      "reference": "sqlite",
+      "rows": 1,
+      "exact_columns": [
+        "COUNT(*)",
+        "MIN(fare_amount)",
+        "MAX(fare_amount)"
+      ],
+      "tolerance_columns": [
+        "AVG(fare_amount)"
+      ],
+      "order_checked": false
+    },
+    {
+      "name": "the same time range, BETWEEN",
+      "engine": "squishdb",
+      "reference": "sqlite",
+      "rows": 1,
+      "exact_columns": [
+        "COUNT(*)",
+        "MIN(fare_amount)",
+        "MAX(fare_amount)"
+      ],
+      "tolerance_columns": [
+        "AVG(fare_amount)"
+      ],
+      "order_checked": false
+    },
+    {
+      "name": "GROUP BY payment_type",
+      "engine": "duckdb",
+      "reference": "sqlite",
+      "rows": 5,
+      "exact_columns": [
+        "payment_type",
+        "COUNT(*)"
+      ],
+      "tolerance_columns": [
+        "AVG(fare_amount)"
+      ],
+      "order_checked": false
+    },
+    {
+      "name": "GROUP BY payment_type",
+      "engine": "parquet",
+      "reference": "sqlite",
+      "rows": 5,
+      "exact_columns": [
+        "payment_type",
+        "COUNT(*)"
+      ],
+      "tolerance_columns": [
+        "AVG(fare_amount)"
+      ],
+      "order_checked": false
+    },
+    {
+      "name": "GROUP BY payment_type",
+      "engine": "squishdb",
+      "reference": "sqlite",
+      "rows": 5,
+      "exact_columns": [
+        "payment_type",
+        "COUNT(*)"
+      ],
+      "tolerance_columns": [
+        "AVG(fare_amount)"
+      ],
+      "order_checked": false
+    },
+    {
+      "name": "GROUP BY PULocationID",
+      "engine": "duckdb",
+      "reference": "sqlite",
+      "rows": 260,
+      "exact_columns": [
+        "PULocationID",
+        "COUNT(*)"
+      ],
+      "tolerance_columns": [
+        "AVG(fare_amount)"
+      ],
+      "order_checked": false
+    },
+    {
+      "name": "GROUP BY PULocationID",
+      "engine": "parquet",
+      "reference": "sqlite",
+      "rows": 260,
+      "exact_columns": [
+        "PULocationID",
+        "COUNT(*)"
+      ],
+      "tolerance_columns": [
+        "AVG(fare_amount)"
+      ],
+      "order_checked": false
+    },
+    {
+      "name": "GROUP BY PULocationID",
+      "engine": "squishdb",
+      "reference": "sqlite",
+      "rows": 260,
+      "exact_columns": [
+        "PULocationID",
+        "COUNT(*)"
+      ],
+      "tolerance_columns": [
+        "AVG(fare_amount)"
+      ],
+      "order_checked": false
+    },
+    {
+      "name": "3600 s time buckets",
+      "engine": "duckdb",
+      "reference": "sqlite",
+      "rows": 749,
+      "exact_columns": [
+        "bucket",
+        "COUNT(*)",
+        "MIN(fare_amount)",
+        "MAX(fare_amount)"
+      ],
+      "tolerance_columns": [
+        "AVG(fare_amount)"
+      ],
+      "order_checked": false
+    },
+    {
+      "name": "3600 s time buckets",
+      "engine": "parquet",
+      "reference": "sqlite",
+      "rows": 749,
+      "exact_columns": [
+        "bucket",
+        "COUNT(*)",
+        "MIN(fare_amount)",
+        "MAX(fare_amount)"
+      ],
+      "tolerance_columns": [
+        "AVG(fare_amount)"
+      ],
+      "order_checked": false
+    },
+    {
+      "name": "3600 s time buckets",
+      "engine": "squishdb",
+      "reference": "sqlite",
+      "rows": 749,
+      "exact_columns": [
+        "bucket",
+        "COUNT(*)",
+        "MIN(fare_amount)",
+        "MAX(fare_amount)"
+      ],
+      "tolerance_columns": [
+        "AVG(fare_amount)"
+      ],
+      "order_checked": false
+    },
+    {
+      "name": "text equality on store_and_fwd_flag",
+      "engine": "duckdb",
+      "reference": "sqlite",
+      "rows": 1,
+      "exact_columns": [
+        "COUNT(*)"
+      ],
+      "tolerance_columns": [
+        "AVG(fare_amount)"
+      ],
+      "order_checked": false
+    },
+    {
+      "name": "text equality on store_and_fwd_flag",
+      "engine": "parquet",
+      "reference": "sqlite",
+      "rows": 1,
+      "exact_columns": [
+        "COUNT(*)"
+      ],
+      "tolerance_columns": [
+        "AVG(fare_amount)"
+      ],
+      "order_checked": false
+    },
+    {
+      "name": "text equality on store_and_fwd_flag",
+      "engine": "squishdb",
+      "reference": "sqlite",
+      "rows": 1,
+      "exact_columns": [
+        "COUNT(*)"
+      ],
+      "tolerance_columns": [
+        "AVG(fare_amount)"
+      ],
+      "order_checked": false
+    }
+  ]
+}
