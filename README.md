@@ -6,7 +6,7 @@
 
 SquishDB is a single-file embedded SQL database written in Rust. It stores rows in 16,384-row columnar pages and picks the smallest lossless codec for each column on each page. On our five synthetic relational datasets, in original row order with the balanced profile, files come out 7.3x smaller overall than vacuumed SQLite files. Four datasets shrink by 5.4x to 18.7x and the UUID dataset by 1.96x. Each file is also smaller than Parquet at Zstd level 9 in the same row order, by 0.2% for article text and 1.3x to 3.8x for the rest. SquishDB has bit-exact round-trips for integers, IEEE-754 floats, text, and blobs.
 
-This release is `v0.6.0-alpha.1` (`SQSHDB05`). Existing `SQSHDB04` databases migrate forward automatically on open. Keep separate backups if you put production data in an alpha release. Read the [documentation](https://f1nnd3v.github.io/squishdb/) and [CHANGELOG.md](CHANGELOG.md).
+This release is `v0.6.0-alpha.2` (`SQSHDB05`). Existing `SQSHDB04` databases migrate forward automatically on open. Keep separate backups if you put production data in an alpha release. Read the [documentation](https://f1nnd3v.github.io/squishdb/) and [CHANGELOG.md](CHANGELOG.md).
 
 For full CLI flags, Rust API examples, SQL syntax, and tuning notes, read [docs/GUIDE.md](docs/GUIDE.md). For Python, TypeScript/JavaScript, Java/Kotlin, C#/.NET, Go, C, and C++ bindings, read [docs/BINDINGS.md](docs/BINDINGS.md).
 
@@ -30,15 +30,15 @@ You can also download release archives and binding packages (Python `.whl`, npm 
 
 ### Install with Cargo
 
-Build the released version from its Git tag. crates.io does not have `0.6.0-alpha.1`.
+Build the released version from its Git tag. crates.io does not have `0.6.0-alpha.2`.
 
 ```bash
-cargo install --git https://github.com/F1nnD3v/squishdb --tag v0.6.0-alpha.1 squishdb
+cargo install --git https://github.com/F1nnD3v/squishdb --tag v0.6.0-alpha.2 squishdb
 ```
 
 ### Run the released CLI
 
-These commands work in `v0.6.0-alpha.1`. The migration example expects your own SQLite file at `legacy.sqlite` with a `readings` table.
+These commands work in `v0.6.0-alpha.2`. The migration example expects your own SQLite file at `legacy.sqlite` with a `readings` table.
 
 <!-- smoke: released -->
 ```bash
@@ -156,7 +156,7 @@ Add the released crate to `Cargo.toml` from its Git tag:
 
 ```toml
 [dependencies]
-squishdb = { git = "https://github.com/F1nnD3v/squishdb", tag = "v0.6.0-alpha.1" }
+squishdb = { git = "https://github.com/F1nnD3v/squishdb", tag = "v0.6.0-alpha.2" }
 ```
 
 Single-handle usage:
@@ -272,7 +272,7 @@ A database lives in one `.sqdb` file with double-buffered A/B CRC32 superblocks,
 
 ## Benchmarks
 
-All datasets up to [Real workloads](#real-workloads) are synthetic. [benchmarks/bench_v2.py](benchmarks/bench_v2.py) and [benchmarks/compare_industry.py](benchmarks/compare_industry.py) generate them from fixed seeds and compare SquishDB with vacuumed SQLite C and Apache Parquet at Zstd level 9. The numbers come from one run on a GitHub Actions runner with Linux, 4 logical cores of an AMD EPYC 9V74 and 16 GiB of RAM, at commit [923fb1f](https://github.com/F1nnD3v/squishdb/tree/923fb1f0f57635b3d9a876e94d2edfa668d08063). That is `main` after `v0.6.0-alpha.1`. The release does not have the query changes made since then, so do not expect these query times from it. [docs/benchmarks](docs/benchmarks) has the raw reports. The third chart covers the 74 queries of the [real workloads](#real-workloads), whose five runs used the same commit:
+All datasets up to [Real workloads](#real-workloads) are synthetic. [benchmarks/bench_v2.py](benchmarks/bench_v2.py) and [benchmarks/compare_industry.py](benchmarks/compare_industry.py) generate them from fixed seeds and compare SquishDB with vacuumed SQLite C and Apache Parquet at Zstd level 9. The numbers come from one run on a GitHub Actions runner with Linux, 4 logical cores of an AMD EPYC 9V74 and 16 GiB of RAM, at commit [923fb1f](https://github.com/F1nnD3v/squishdb/tree/923fb1f0f57635b3d9a876e94d2edfa668d08063). `v0.6.0-alpha.2` has the same query code, except that a number in `ORDER BY` or `GROUP BY` now names a result column. [docs/benchmarks](docs/benchmarks) has the raw reports. The third chart covers the 74 queries of the [real workloads](#real-workloads), whose five runs used the same commit:
 
 ![Disk size comparison on identical rows](docs/charts/storage-comparison.svg)
 
@@ -380,7 +380,7 @@ Use your own CSV or SQLite dataset with the verifier. It checks the row count an
 | [tpch](docs/benchmarks/REAL_WORKLOADS.md#tpch) | generated | 866,602 | 92.81 MB | 27.51 MB | 22.47 MB | 21.14 MB | 11 of 11 | 0 of 11 | 2 of 11 | 11 | [923fb1f](https://github.com/F1nnD3v/squishdb/tree/923fb1f0f57635b3d9a876e94d2edfa668d08063), [raw](docs/benchmarks/real_tpch_results.json) |
 <!-- real-table:end -->
 
-SquishDB has no `EXISTS`, no scalar subqueries, and no string or date functions apart from `TIME_BUCKET` and `NOW`, so it cannot run 2 of the 43 ClickBench queries and 11 of the 22 TPC-H queries. `update_charts.py` fills the table above and writes `docs/benchmarks/REAL_WORKLOADS.md`, which lists every query, including the ones SquishDB loses, does not finish or cannot run. SquishDB has the smallest file on all five presets. It is faster than SQLite on all 74 queries that ran. With its own file format, DuckDB is faster on 56 of them, including all of TPC-H and flights, and SquishDB on 18. Seven of the 74 are within 10% of each other. By the geometric mean of the 74 ratios, SquishDB takes 1.45x as long as DuckDB. The widest gap is ClickBench Q33, which takes 5.6x as long. DuckDB also loads the five presets 1.9x to 4.1x faster. No query took more than 286 MiB of memory in SquishDB, and that peak was ClickBench Q40. DuckDB used less memory on five queries, ClickBench Q33, Q34, Q35 and Q40 and TPC-H Q13. These results are also from `main` after `v0.6.0-alpha.1`. GitHub Actions ran each preset on its own shared Linux runner, so compare the engines within a preset and not the times of two presets.
+SquishDB has no `EXISTS`, no scalar subqueries, and no string or date functions apart from `TIME_BUCKET` and `NOW`, so it cannot run 2 of the 43 ClickBench queries and 11 of the 22 TPC-H queries. `update_charts.py` fills the table above and writes `docs/benchmarks/REAL_WORKLOADS.md`, which lists every query, including the ones SquishDB loses, does not finish or cannot run. SquishDB has the smallest file on all five presets. It is faster than SQLite on all 74 queries that ran. With its own file format, DuckDB is faster on 56 of them, including all of TPC-H and flights, and SquishDB on 18. Seven of the 74 are within 10% of each other. By the geometric mean of the 74 ratios, SquishDB takes 1.45x as long as DuckDB. The widest gap is ClickBench Q33, which takes 5.6x as long. DuckDB also loads the five presets 1.9x to 4.1x faster. No query took more than 286 MiB of memory in SquishDB, and that peak was ClickBench Q40. DuckDB used less memory on five queries, ClickBench Q33, Q34, Q35 and Q40 and TPC-H Q13. These results are also from commit 923fb1f. GitHub Actions ran each preset on its own shared Linux runner, so compare the engines within a preset and not the times of two presets.
 
 ```bash
 cargo build --release

@@ -4,6 +4,47 @@ All notable changes to SquishDB are listed here. The format follows Keep a Chang
 
 ## [Unreleased]
 
+## [0.6.0-alpha.2] - 2026-12-26
+
+This release writes format 5 (`SQSHDB05`), as every release since `v0.5.0-alpha.1` does, and those releases can open its files. It upgrades `SQSHDB04` files when it opens them for writing. That upgrade cannot be reversed, so copy such a file first.
+
+Four changes can affect existing queries. A number in `ORDER BY` or `GROUP BY` now names a result column. Integer overflow is now an error. `GROUP BY` without `ORDER BY` can return its groups in another order. Scans keep up to 80 MiB more in memory by default. See "Changed" and "Fixed".
+
+### Added
+
+- C function `squishdb_results_next_pickle`, which returns results as pickle data for the Python binding.
+
+### Changed
+
+- Integer `+`, `-`, `*`, unary minus and `SUM` return an `integer overflow` error instead of a wrapped number. Statements that returned a wrong number before now fail. Use `CAST(a AS REAL)` on one operand for a rounded result.
+- `GROUP BY` without `ORDER BY` can return its groups in another order than before.
+- Scans keep decompressed column chunks in memory for the next query, up to 1 MiB per page of `cache_pages`, which is 64 MiB by default. They also keep up to 16 MiB of column buffers. `memory_limit` lowers both. Repeated scans and aggregates take a quarter to two thirds of the time.
+- Aggregates over one table with expressions, `COUNT(DISTINCT)`, `<>`, `IN`, `OR` or `LIKE` run over decoded columns and keep only the groups in memory. ClickBench Q5 takes 9 ms instead of 2.6 s, and 30 MiB instead of 3.4 GiB.
+- `GROUP BY` with several keys and many groups keeps its groups in columns, and all workers merge them. ClickBench Q33 takes 85% less time and 83% less memory from the first of these changes. 600,000 groups over two integer keys take 29 ms instead of 71 ms from the second.
+- `GROUP BY` after a join or over a subquery copies no key. 500,000 groups take half the time.
+- Aggregates over computed decimals use all workers. TPC-H Q1 takes about half the time and returns the same digits.
+- Many sums of one column plus different constants share one pass. ClickBench Q30 takes 3 ms instead of 174 ms.
+- `ORDER BY` with `LIMIT` over one table keeps only the first rows while it scans, and `GROUP BY` with `LIMIT` builds only the rows that it returns. On 1% of ClickBench, Q25 to Q27 run about 20 times as fast and use a tenth of the memory.
+- Scans read the columns of the filter first and test them column by column. They read the other columns only for pages with a match. ClickBench Q20 takes 0.3 ms instead of 8.4 ms.
+- Joins read only the columns that the query names. An inner join reads the other columns of a large table only for rows that have a partner, and leaves out rows that the next join removes. TPC-H Q3 and Q18 run about four times as fast and use at most a quarter of the memory.
+- An inner join filters both tables by what an `OR` over the two implies for each, and a `LEFT JOIN` filters its right table before the join if a condition of the `ON` clause only reads that table. TPC-H Q19 takes half the time and Q13 a third less.
+- A hash join looks up partners on all workers. TPC-H Q13 takes another quarter less time.
+- Decimal columns and columns with a dictionary decode in one pass. A full scan over decimal columns takes about half the time.
+- Scans use the memory of one page again for the next. On Windows, TPC-H Q1 takes about half the time.
+- The Python binding reads results in parts of about 1 MiB instead of value by value. In a local test a UUID lookup went from about 14.7 to 10.9 microseconds, and a fetch of 40,000 rows with 6 columns from 336 to 52 ms.
+- Opening a database no longer starts the worker threads, and the first indexed lookup decodes only part of an index block. Open and first query went from 3.1 to 2.5 ms in a local test.
+- Random `SELECT *` lookups on wide tables with small pages keep all columns in the cache. With 21 columns and 64 pages, a lookup takes about 0.07 ms instead of 0.6 ms.
+- Rust:  and `insert_btree` in `squishdb::cache` work with a partly decoded `BTreeBlock` instead of a list of entries.
+- The README, guide and site have benchmark results measured at commit 923fb1f, with a chart that includes DuckDB. SquishDB beats SQLite on all 74 real workload queries that ran and DuckDB on 18 of them.
+- `benchmarks/real_world.py` tries a download again after a server error or a timeout.
+
+### Fixed
+
+- A number in `ORDER BY` or `GROUP BY` names a result column, as in SQLite. Before, it was a constant and the rows came back unsorted. A number outside the result is an error.
+- A `LEFT JOIN` no longer fails because of a row that `WHERE` removes, and a condition in `WHERE` or `ON` that fails no longer makes the statement fail for a row that another condition removes.
+- A damaged Brotli chunk is reported as corruption instead of an I/O error.
+- `docs/FILE_FORMAT.md` explains how to back up a format 4 database and go back to it.
+
 ## [0.6.0-alpha.1] - 2026-12-25
 
 This release writes format 5 (`SQSHDB05`), as `v0.5.0-alpha.1` to `v0.5.0-alpha.3` do, and those releases can open its files. It upgrades `SQSHDB04` files when it opens them for writing. That upgrade cannot be reversed, so copy such a file first.
