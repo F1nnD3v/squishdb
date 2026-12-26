@@ -137,7 +137,7 @@ Each query runs in a new process per engine and round, so `peak_rss_bytes` belon
 - Queries are unprepared in both engines. The SQLite statement cache is off, because SquishDB parses the SQL text on every call. SQLite inserts reuse one prepared statement.
 - SQLite runs all queries of a process in one read transaction. SquishDB locks the file once per open handle. In autocommit mode SQLite locks it for every query, which raised an indexed lookup from about 7 to about 50 microseconds on a Windows 11 PC.
 - `warm_execute_ms` differs between the engines. SquishDB returns after it has computed all rows, SQLite after the first row. Compare `warm_query_ms`.
-- The SquishDB binding makes one `ctypes` call per value. SQLite converts values in C, where the benchmark cannot time them on their own.
+- The SquishDB binding gets its rows from the library as pickle data, in parts of about 1 MiB. SQLite converts values in C, where the benchmark cannot time them on their own.
 - Inserts are durable in both engines. SQLite uses WAL mode with `synchronous = FULL`, SquishDB uses `sync_wal`. Automatic checkpoints are off, so the WAL size and the checkpoint cover every row.
 - `peak_rss_bytes` is the peak memory of the whole process, with the Python interpreter. `rss_before_open_bytes` is the peak just before the engine opens the file.
 

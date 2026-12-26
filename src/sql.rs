@@ -546,6 +546,22 @@ enum Token {
     Eof,
 }
 
+/// Reads the text between two quotes and moves `i` from its first byte past the closing quote.
+/// A doubled quote stands for one. `None` if the closing quote is missing.
+fn read_quoted(input: &str, i: &mut usize, quote: char) -> Option<String> {
+    let mut s = String::new();
+    loop {
+        let len = input[*i..].find(quote)?;
+        s.push_str(&input[*i..*i + len]);
+        *i += len + 1;
+        if !input[*i..].starts_with(quote) {
+            return Some(s);
+        }
+        s.push(quote);
+        *i += 1;
+    }
+}
+
 fn tokenize(input: &str) -> Result<Vec<Token>> {
     let bytes = input.as_bytes();
     let mut i = 0;
@@ -649,53 +665,14 @@ fn tokenize(input: &str) -> Result<Vec<Token>> {
             }
             b'\'' => {
                 i += 1;
-                let mut s = String::new();
-                let mut closed = false;
-                while i < bytes.len() {
-                    if bytes[i] == b'\'' {
-                        if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
-                            s.push('\'');
-                            i += 2;
-                        } else {
-                            i += 1;
-                            closed = true;
-                            break;
-                        }
-                    } else {
-                        let ch = input[i..].chars().next().unwrap();
-                        s.push(ch);
-                        i += ch.len_utf8();
-                    }
-                }
-                if !closed {
-                    return Err(Error::Sql("Unterminated string literal".into()));
-                }
+                let s = read_quoted(input, &mut i, '\'')
+                    .ok_or_else(|| Error::Sql("Unterminated string literal".into()))?;
                 tokens.push(Token::Str(s));
             }
             b'"' | b'`' => {
-                let quote = b;
                 i += 1;
-                let mut s = String::new();
-                let mut closed = false;
-                while i < bytes.len() {
-                    if bytes[i] == quote {
-                        if i + 1 < bytes.len() && bytes[i + 1] == quote {
-                            s.push(quote as char);
-                            i += 2;
-                        } else {
-                            i += 1;
-                            closed = true;
-                            break;
-                        }
-                    } else {
-                        let ch = input[i..].chars().next().unwrap();
-                        s.push(ch);
-                        i += ch.len_utf8();
-                    }
-                }
-                if !closed {
-                    return Err(Error::Sql("Unterminated quoted identifier".into()));
-                }
+                let s = read_quoted(input, &mut i, b as char)
+                    .ok_or_else(|| Error::Sql("Unterminated quoted identifier".into()))?;
                 tokens.push(Token::QuotedIdent(s));
             }
             b'x' | b'X' if i + 1 < bytes.len() && bytes[i + 1] == b'\'' => {
@@ -5653,6 +5630,34 @@ fn keeps_or_fails(conditions: &[Expr], failed: &mut [bool], es: &EvalSchema, val
     })
 }
 
+/// Calls `probe` for each row on all workers. The joined rows keep the order of `rows`, and the
+/// first error is that of the first part.
+fn join_in_parts<T: Sync>(
+    db: &Database,
+    rows: &[T],
+    failed: &mut [bool],
+    probe: impl Fn(&T, &mut HeldRows, &mut [bool]) -> Result<()> + Sync,
+) -> Result<HeldRows> {
+    let workers = db.pool.worker_count().min(rows.len() / 1024 + 1);
+    let parts: Vec<&[T]> = rows.chunks(rows.len().div_ceil(workers).max(1)).collect();
+    let conditions = failed.len();
+    let parts = db.pool.execute_indexed(&parts, |_, part| -> Result<(HeldRows, Vec<bool>)> {
+        let (mut joined, mut failed) = (HeldRows::new(&db.memory), vec![false; conditions]);
+        for row in *part {
+            probe(row, &mut joined, &mut failed)?;
+        }
+        Ok((joined, failed))
+    });
+    let mut joined = HeldRows::new(&db.memory);
+    for part in parts {
+        let (part, part_failed) = part?;
+        joined.rows.extend(part.rows);
+        joined.held.absorb(part.held);
+        failed.iter_mut().zip(part_failed).for_each(|(failed, part)| *failed |= part);
+    }
+    Ok(joined)
+}
+
 /// Reads the rows of a joined table that `conditions` keep, with only the columns of `keep`, in
 /// that order. Conditions that fail for some row go to `later`, because the join or another
 /// condition may remove that row. The columns that are not in `read` may be NULL.
@@ -6036,19 +6041,19 @@ fn execute_select_with_ctes(
     }
 
     // 2. Check if base FROM is a real physical table (enables fast paths: COUNT(*), Vectorized GROUP BY, Index/Bloom/ZM!)
-    let physical_base: Option<TableSchema> = match &sel_eff.from.factor {
+    let physical_table = match &sel_eff.from.factor {
         TableFactor::Table(name) if !ctes.contains_key(&name.to_ascii_lowercase()) => {
-            Some(
-                db.table_schema(name)
-                    .ok_or_else(|| Error::Schema(format!("No such table: '{}'", name)))?
-                    .clone(),
-            )
+            let idx = db
+                .find_table_idx(name)
+                .ok_or_else(|| Error::Schema(format!("No such table: '{}'", name)))?;
+            Some(db.catalog.tables[idx].clone())
         }
         _ => None,
     };
+    let physical_base: Option<&TableSchema> = physical_table.as_ref().map(|t| &t.schema);
 
     // Fast path A: SELECT COUNT(*) FROM physical_table
-    if let Some(ref base_schema) = physical_base {
+    if let Some(base_schema) = physical_base {
         let base_alias = sel_eff.from.alias.as_deref().unwrap_or(&base_schema.name);
         if sel_eff.joins.is_empty()
             && sel_eff.where_clause.is_none()
@@ -6181,7 +6186,7 @@ fn execute_select_with_ctes(
                             if let Some(lim) = sel_eff.limit {
                                 found_rows.truncate(lim);
                             }
-                            let plan = format!(
+                            let plan = if !db.explain { String::new() } else { format!(
                                 "FAST INDEXED POINT LOOKUP '{}' | total_pages={} | pruned: index={} zonemap={} | scanned={} (cache_hits={}, idx_blocks={}){}",
                                 base_schema.name,
                                 m.total_pages,
@@ -6194,7 +6199,7 @@ fn execute_select_with_ctes(
                                     .as_ref()
                                     .map(|ix| format!(" | index='{}'", ix))
                                     .unwrap_or_default()
-                            );
+                            ) };
                             return Ok((out_cols, found_rows, plan));
                         }
                     }
@@ -6642,8 +6647,8 @@ fn execute_select_with_ctes(
                             ht.entry(h).or_default().push(ri);
                         }
                     }
-                    for (_, lvals) in rows {
-                        if let Some(h) = hash_row_keys(&lvals, &l_idxs) {
+                    joined = join_in_parts(db, &rows, &mut failed, |(_, lvals), joined, failed| {
+                        if let Some(h) = hash_row_keys(lvals, &l_idxs) {
                             if let Some(bucket) = ht.get(&h) {
                                 for &ri in bucket {
                                     let rrow = &right_rows[ri];
@@ -6653,16 +6658,17 @@ fn execute_select_with_ctes(
                                     {
                                         let mut combined =
                                             Vec::with_capacity(left_width + right_width);
-                                        combined.extend_from_slice(&lvals);
+                                        combined.extend_from_slice(lvals);
                                         combined.extend_from_slice(rrow);
-                                        if keeps_or_fails(&residuals, &mut failed, &eval_schema, &combined) {
+                                        if keeps_or_fails(&residuals, failed, &eval_schema, &combined) {
                                             joined.push(combined)?;
                                         }
                                     }
                                 }
                             }
                         }
-                    }
+                        Ok(())
+                    })?;
                 } else {
                     let mut ht: HashMap<u64, Vec<usize>> = HashMap::with_capacity(rows.len());
                     for (li_pos, (_, lvals)) in rows.iter().enumerate() {
@@ -6675,7 +6681,7 @@ fn execute_select_with_ctes(
                     let right_rows;
                     (right_rows, skipped) = load(db, next_ri, Some((&ht, &r_idxs)), next)?;
                     let right_rows = keep_right(right_rows);
-                    for rrow in &right_rows {
+                    joined = join_in_parts(db, &right_rows, &mut failed, |rrow, joined, failed| {
                         if let Some(h) = hash_row_keys(rrow, &r_idxs) {
                             if let Some(bucket) = ht.get(&h) {
                                 for &li_pos in bucket {
@@ -6688,14 +6694,15 @@ fn execute_select_with_ctes(
                                             Vec::with_capacity(left_width + right_width);
                                         combined.extend_from_slice(lvals);
                                         combined.extend_from_slice(rrow);
-                                        if keeps_or_fails(&residuals, &mut failed, &eval_schema, &combined) {
+                                        if keeps_or_fails(&residuals, failed, &eval_schema, &combined) {
                                             joined.push(combined)?;
                                         }
                                     }
                                 }
                             }
                         }
-                    }
+                        Ok(())
+                    })?;
                 }
             } else {
                 plan_notes.push(format!(
@@ -6744,7 +6751,7 @@ fn execute_select_with_ctes(
                         crows.iter().cloned().map(|v| (None, v)).collect(),
                     )
                 } else {
-                    let base_schema = physical_base.as_ref().unwrap();
+                    let base_schema = physical_base.unwrap();
                     let alias = sel_eff.from.alias.as_deref().unwrap_or(&base_schema.name);
                     let mut es = EvalSchema::from_single(alias, base_schema).with_now(db.stmt_now());
                     let scanned = if sel_eff.joins.is_empty() {
@@ -7038,9 +7045,9 @@ fn execute_select_with_ctes(
                     ht.entry(h).or_default().push(ri);
                 }
             }
-            for (_, lvals) in rows {
+            joined = join_in_parts(db, &rows, &mut [], |(_, lvals), joined, _| {
                 let mut matched_any = false;
-                if let Some(h) = hash_row_keys(&lvals, &l_idxs) {
+                if let Some(h) = hash_row_keys(lvals, &l_idxs) {
                     if let Some(bucket) = ht.get(&h) {
                         for &ri in bucket {
                             let rrow = &right_rows[ri];
@@ -7049,7 +7056,7 @@ fn execute_select_with_ctes(
                                 .all(|&(li, r_i)| lvals[li].sql_cmp(&rrow[r_i]) == Ordering::Equal)
                             {
                                 let mut combined = Vec::with_capacity(left_width + right_width);
-                                combined.extend_from_slice(&lvals);
+                                combined.extend_from_slice(lvals);
                                 combined.extend_from_slice(rrow);
                                 let ok = match &residual_on {
                                     Some(on) => keeps_row(on, &eval_schema, &combined, None)?,
@@ -7065,11 +7072,12 @@ fn execute_select_with_ctes(
                 }
                 if !matched_any && join.kind == JoinKind::Left {
                     let mut combined = Vec::with_capacity(left_width + right_width);
-                    combined.extend_from_slice(&lvals);
+                    combined.extend_from_slice(lvals);
                     combined.resize(left_width + right_width, Value::Null);
                     joined.push(combined)?;
                 }
-            }
+                Ok(())
+            })?;
         } else {
             plan_notes.push(format!(
                 "NESTED-LOOP {:?} JOIN '{}' ({} right rows)",
@@ -7750,7 +7758,10 @@ fn execute_statement_inner(db: &mut Database, stmt: Statement) -> Result<QueryRe
             Ok(QueryResult::Rows { columns, rows })
         }
         Statement::Explain(sel) => {
-            let (_, _, plan) = execute_select(db, &sel)?;
+            db.explain = true;
+            let res = execute_select(db, &sel);
+            db.explain = false;
+            let (_, _, plan) = res?;
             Ok(QueryResult::Message(format!("QUERY PLAN:\n  -> {}", plan)))
         }
         Statement::Update {

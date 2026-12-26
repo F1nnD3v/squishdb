@@ -339,6 +339,65 @@ fn test_c_ffi_roundtrip() {
 }
 
 #[test]
+fn test_c_ffi_pickle_leaves_the_value_functions_alone() {
+    let path = temp_db("pickle");
+    let c_path = CString::new(path.to_str().unwrap()).unwrap();
+    unsafe {
+        let db = squishdb_open(c_path.as_ptr());
+        let params = squishdb_params_new();
+        let text = "a\0é";
+        squishdb_params_push_text(params, text.as_ptr().cast(), text.len());
+        squishdb_params_push_text(params, ptr::null(), 0);
+        let sql = CString::new("CREATE TABLE one (a INTEGER); INSERT INTO one VALUES (1);").unwrap();
+        squishdb_results_free(squishdb_execute(db, sql.as_ptr()));
+        let sql = CString::new("SELECT ?, ?, 7 FROM one").unwrap();
+        let res = squishdb_execute_params(db, sql.as_ptr(), params);
+        squishdb_params_free(params);
+
+        let mut len = 0usize;
+        assert!(squishdb_results_next_pickle(ptr::null_mut(), &mut len).is_null());
+        assert!(squishdb_results_next_pickle(res, ptr::null_mut()).is_null());
+        let bytes = squishdb_results_next_pickle(res, &mut len);
+        let part = std::slice::from_raw_parts(bytes, len).to_vec();
+        assert!(part.starts_with(b"\x80\x04(]](}("));
+        assert!(part.windows(6).any(|w| w == b"\x8c\x04a\0\xc3\xa9"));
+        assert!(part.ends_with(b"\x8c\x00J\x07\0\0\0teue\x89t."));
+        // Past the end the parts are empty.
+        let bytes = squishdb_results_next_pickle(res, &mut len);
+        assert_eq!(std::slice::from_raw_parts(bytes, len), b"\x80\x04(]](e\x89t.");
+
+        let p = squishdb_result_value_text(res, 0, 0, 0, &mut len);
+        assert_eq!(std::slice::from_raw_parts(p.cast::<u8>(), len + 1), b"a\0\xc3\xa9\0");
+        let p = squishdb_result_value_text(res, 0, 0, 1, &mut len);
+        assert_eq!((len, *p), (0, 0));
+        assert_eq!(squishdb_result_value_int(res, 0, 0, 2), 7);
+        squishdb_results_free(res);
+        squishdb_close(db);
+    }
+    cleanup_db(&path);
+}
+
+#[test]
+fn test_quotes_in_literals_and_identifiers() {
+    let path = temp_db("quotes");
+    let mut db = Database::open(&path).unwrap();
+    db.execute("CREATE TABLE one (a INTEGER); INSERT INTO one VALUES (1);").unwrap();
+    let res = db.execute("SELECT '', '''', 'é''''日', 'x''' AS \"a\"\"é\", 'y' AS `b``c` FROM one").unwrap();
+    let QueryResult::Rows { columns, rows } = &res[0] else { panic!() };
+    let texts: Vec<&str> = rows[0].iter().map(|v| match v {
+        Value::Text(s) => s.as_str(),
+        other => panic!("{other:?}"),
+    }).collect();
+    assert_eq!(texts, ["", "'", "é''日", "x'", "y"]);
+    assert_eq!(columns[3..], ["a\"é", "b`c"]);
+    for bad in ["SELECT 'a", "SELECT 'a''", "SELECT '", "SELECT \"a", "SELECT `a``"] {
+        assert!(db.execute(bad).unwrap_err().to_string().contains("Unterminated"), "{bad}");
+    }
+    drop(db);
+    cleanup_db(&path);
+}
+
+#[test]
 fn test_c_ffi_error_paths_nulls_transactions_and_readonly() {
     let path = temp_db("c_ffi_errors");
     let backup = temp_db("c_ffi_backup");
