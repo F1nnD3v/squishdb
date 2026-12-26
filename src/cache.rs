@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::hash::Hash;
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use crate::buffers::Buffers;
 use crate::types::Row;
 use crate::vector::ColumnVector;
 
@@ -171,6 +172,9 @@ impl<K: Eq + Hash + Copy, V> LruMap<K, V> {
     }
 }
 
+/// Bytes that unused column buffers may take.
+const MAX_BUFFER_BYTES: usize = 16 << 20;
+
 /// Page id and CRC32 of a page, and one of its columns or `None` for its rowids.
 pub(crate) type ChunkKey = (u64, u32, Option<usize>);
 
@@ -226,6 +230,7 @@ pub struct PageCache {
     page_col_keys: HashMap<u64, Vec<u32>>,
     max_bytes: Option<usize>,
     pub(crate) chunks: ChunkCache,
+    pub(crate) buffers: Arc<Buffers>,
     pub hits: u64,
     pub misses: u64,
 }
@@ -242,6 +247,7 @@ impl PageCache {
             page_col_keys: HashMap::new(),
             max_bytes: None,
             chunks: ChunkCache::new(max_pages.saturating_mul(1 << 20)),
+            buffers: Arc::new(Buffers::new(MAX_BUFFER_BYTES)),
             hits: 0,
             misses: 0,
         }
@@ -264,6 +270,7 @@ impl PageCache {
     pub(crate) fn set_max_bytes(&mut self, max_bytes: Option<usize>) {
         self.max_bytes = max_bytes;
         self.chunks = ChunkCache::new(max_bytes.unwrap_or(self.min_col_bytes).min(self.min_col_bytes));
+        self.buffers = Arc::new(Buffers::new(max_bytes.unwrap_or(MAX_BUFFER_BYTES).min(MAX_BUFFER_BYTES)));
         self.clear();
     }
 

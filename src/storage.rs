@@ -4,8 +4,9 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::buffers::{Buffers, NO_BUFFERS};
 use crate::cache::{ChunkCache, PageCache};
-use crate::encoding::{decode_column_vector, decode_i64_stream};
+use crate::encoding::{decode_column_with, decode_i64_stream};
 use crate::fault::{self, Point};
 use crate::index::{
     decode_btree_block, decode_index_block, encode_btree_block, encode_index_block, BloomFilter,
@@ -877,7 +878,7 @@ pub fn read_pax_batch_from_file(
     need_rowids: bool,
 ) -> Result<ColumnBatch> {
     let header = read_pax_header_from_file(file, meta)?;
-    decode_batch(schema, meta, needed_cols, need_rowids, |col| {
+    decode_batch(schema, meta, needed_cols, need_rowids, &NO_BUFFERS, |col| {
         Ok(Arc::new(read_chunk(file, meta, &header, col)?))
     })
 }
@@ -911,6 +912,7 @@ fn decode_batch(
     meta: &PageMeta,
     needed_cols: &[bool],
     need_rowids: bool,
+    buffers: &Buffers,
     mut chunk: impl FnMut(Option<usize>) -> Result<Arc<Vec<u8>>>,
 ) -> Result<ColumnBatch> {
     let row_count = meta.row_count as usize;
@@ -932,7 +934,7 @@ fn decode_batch(
             if raw.is_empty() {
                 ColumnVector::filled(col_def.col_type, col_def.default_value.as_ref(), row_count)
             } else {
-                decode_column_vector(col_def.col_type, &raw, &mut 0, row_count)?
+                decode_column_with(col_def.col_type, &raw, &mut 0, row_count, buffers)?
             }
         });
     }
@@ -944,12 +946,13 @@ fn decode_batch(
 pub(crate) struct PageReader<'a> {
     path: &'a Path,
     chunks: &'a ChunkCache,
+    buffers: &'a Buffers,
     file: Option<File>,
 }
 
 impl<'a> PageReader<'a> {
     pub(crate) fn new(path: &'a Path, cache: &'a PageCache) -> Self {
-        PageReader { path, chunks: &cache.chunks, file: None }
+        PageReader { path, chunks: &cache.chunks, buffers: &cache.buffers, file: None }
     }
 
     fn file(&mut self) -> Result<&mut File> {
@@ -976,7 +979,7 @@ impl<'a> PageReader<'a> {
         need_rowids: bool,
     ) -> Result<ColumnBatch> {
         let mut header = None;
-        decode_batch(schema, meta, needed_cols, need_rowids, |col| {
+        decode_batch(schema, meta, needed_cols, need_rowids, self.buffers, |col| {
             // A page that another one replaced has another CRC32.
             let key = (meta.page_id, meta.crc32, col);
             if let Some(chunk) = self.chunks.get(&key) {

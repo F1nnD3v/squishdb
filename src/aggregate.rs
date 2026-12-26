@@ -7,8 +7,9 @@
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
+use crate::buffers::{Buffers, Reuse};
 use crate::index::splitmix64;
 use crate::memory::{values_bytes, Held, ALLOC_BYTES};
 use crate::parallel::ParallelPool;
@@ -71,6 +72,7 @@ pub(crate) struct Plan<'a> {
     key_names: Vec<String>,
     agg_names: Vec<String>,
     pub(crate) needed: Vec<bool>,
+    buffers: Arc<Buffers>,
 }
 
 /// Rebuilds `expr` with `f` applied to each child. `None` for aggregates, windows and subqueries.
@@ -218,6 +220,7 @@ impl<'a> Plan<'a> {
             key_names: Vec::new(),
             agg_names: Vec::new(),
             needed: vec![false; schema.columns.len()],
+            buffers: Arc::clone(&db.cache.buffers),
         }
     }
 
@@ -326,6 +329,12 @@ impl<'a> Plan<'a> {
         map_children(expr, &mut |e| self.over_groups(e, alias))
     }
 
+    /// Keeps the buffers of a page for the next one.
+    pub(crate) fn give(&self, batch: ColumnBatch, sel: Vec<usize>) {
+        self.buffers.give_columns(batch.columns);
+        self.buffers.give(sel);
+    }
+
     fn key_maps(&self) -> Vec<ValueMap> {
         self.keys.iter().map(|&slot| ValueMap::new(slot)).collect()
     }
@@ -377,17 +386,40 @@ impl<'a> Plan<'a> {
 // Expressions over a batch
 // ============================================================================
 
-enum Operand<'a, T: Copy> {
+enum Operand<'a, T: Reuse> {
     Rows(Cow<'a, [T]>),
     Const(T),
 }
 
-impl<T: Copy> Operand<'_, T> {
-    fn map<U: Copy>(&self, f: impl Fn(T) -> U) -> Operand<'static, U> {
+impl<T: Reuse> Operand<'_, T> {
+    fn map<U: Reuse>(self, buffers: &Buffers, f: impl Fn(T) -> U) -> Operand<'static, U> {
         match self {
-            Operand::Rows(v) => Operand::Rows(v.iter().map(|&x| f(x)).collect()),
-            Operand::Const(x) => Operand::Const(f(*x)),
+            Operand::Rows(ref v) => {
+                let out = buffers.collect(v.iter().map(|&x| f(x)));
+                self.give(buffers);
+                Operand::Rows(Cow::Owned(out))
+            }
+            Operand::Const(x) => Operand::Const(f(x)),
         }
+    }
+
+    fn give(self, buffers: &Buffers) {
+        if let Operand::Rows(Cow::Owned(v)) = self {
+            buffers.give(v);
+        }
+    }
+
+    /// Gives both operands back.
+    fn combine<U: Reuse>(self, other: Self, n: usize, buffers: &Buffers, mut f: impl FnMut(T, T) -> U) -> Vec<U> {
+        let out = match (&self, &other) {
+            (Operand::Rows(a), Operand::Rows(b)) => buffers.collect(a.iter().zip(b.iter()).map(|(&x, &y)| f(x, y))),
+            (Operand::Rows(a), &Operand::Const(y)) => buffers.collect(a.iter().map(|&x| f(x, y))),
+            (&Operand::Const(x), Operand::Rows(b)) => buffers.collect(b.iter().map(|&y| f(x, y))),
+            (&Operand::Const(x), &Operand::Const(y)) => vec![f(x, y); n],
+        };
+        self.give(buffers);
+        other.give(buffers);
+        out
     }
 
     fn zip<U: Copy>(&self, other: &Self, n: usize, mut f: impl FnMut(T, T) -> U) -> Vec<U> {
@@ -695,7 +727,7 @@ impl Plan<'_> {
         expr: &Expr,
         batch: &'b ColumnBatch,
     ) -> Result<Option<(Numbers<'b>, Valid<'b>)>> {
-        let n = batch.row_count;
+        let (n, buffers) = (batch.row_count, &*self.buffers);
         Ok(match expr {
             Expr::Literal(Value::Integer(v)) => Some((Numbers::Int(Operand::Const(*v)), None)),
             Expr::Literal(Value::Real(v)) => Some((Numbers::Real(Operand::Const(*v)), None)),
@@ -735,12 +767,12 @@ impl Plan<'_> {
                             v
                         };
                         let out = match op {
-                            BinOp::Add => a.zip(&b, n, |x, y| check(x.overflowing_add(y))),
-                            BinOp::Sub => a.zip(&b, n, |x, y| check(x.overflowing_sub(y))),
-                            BinOp::Mul => a.zip(&b, n, |x, y| check(x.overflowing_mul(y))),
+                            BinOp::Add => a.combine(b, n, buffers, |x, y| check(x.overflowing_add(y))),
+                            BinOp::Sub => a.combine(b, n, buffers, |x, y| check(x.overflowing_sub(y))),
+                            BinOp::Mul => a.combine(b, n, buffers, |x, y| check(x.overflowing_mul(y))),
                             _ => {
                                 valid = both(valid, Some(Cow::Owned(a.zip(&b, n, |_, y| y != 0))));
-                                a.zip(&b, n, |x, y| match y {
+                                a.combine(b, n, buffers, |x, y| match y {
                                     0 => 0,
                                     _ => check(x.overflowing_div(y)),
                                 })
@@ -753,18 +785,18 @@ impl Plan<'_> {
                     }
                     (a, b) => {
                         let real = |x: Numbers<'b>| match x {
-                            Numbers::Int(x) => x.map(|v| v as f64),
+                            Numbers::Int(x) => x.map(buffers, |v| v as f64),
                             Numbers::Real(x) => x,
                         };
                         let (a, b) = (real(a), real(b));
                         Numbers::Real(Operand::Rows(Cow::Owned(match op {
-                            BinOp::Add => a.zip(&b, n, |x, y| x + y),
-                            BinOp::Sub => a.zip(&b, n, |x, y| x - y),
-                            BinOp::Mul => a.zip(&b, n, |x, y| x * y),
+                            BinOp::Add => a.combine(b, n, buffers, |x, y| x + y),
+                            BinOp::Sub => a.combine(b, n, buffers, |x, y| x - y),
+                            BinOp::Mul => a.combine(b, n, buffers, |x, y| x * y),
                             _ => {
                                 valid =
                                     both(valid, Some(Cow::Owned(a.zip(&b, n, |_, y| y != 0.0))));
-                                a.zip(&b, n, |x, y| x / y)
+                                a.combine(b, n, buffers, |x, y| x / y)
                             }
                         })))
                     }
@@ -817,7 +849,7 @@ impl Plan<'_> {
 
     /// Filters a batch and adds the computed columns to it. Returns the rows to aggregate.
     pub(crate) fn prepare(&self, batch: &mut ColumnBatch, deleted: &[u32]) -> Result<Vec<usize>> {
-        let mut sel: Vec<usize> = (0..batch.row_count).collect();
+        let mut sel = self.buffers.collect(0..batch.row_count);
         if !deleted.is_empty() {
             sel.retain(|&row| deleted.binary_search(&(row as u32)).is_err());
         }
@@ -1257,11 +1289,11 @@ impl Database {
             let read_ahead = memory.share(READ_AHEAD_BYTES);
             let number = |page: &&Shared<PageMeta>| -> Result<NumberedPage> {
                 let (mut batch, sel) = load(&mut PageReader::new(path, cache), page)?;
-                let (mut keys, mut gids) = (plan.key_maps(), Vec::new());
+                let (mut keys, mut gids) = (plan.key_maps(), plan.buffers.take(sel.len()));
                 number_groups(&mut keys, &batch, &sel, &mut gids);
                 for (slot, column) in batch.columns.iter_mut().enumerate() {
                     if !plan.aggs.iter().any(|agg| agg.reads(slot)) {
-                        *column = None;
+                        plan.buffers.give_columns([column.take()]);
                     }
                 }
                 Ok(NumberedPage { batch, sel, keys, gids })
@@ -1278,7 +1310,12 @@ impl Database {
                 rest = tail;
                 pages_held.set(&what, || window.iter().map(|p| page_bytes(p)).sum())?;
                 let numbered: Result<Vec<_>> = self.pool.execute_each(window, number).into_iter().collect();
-                groups.ingest_pages(&self.pool, &mut numbered?);
+                let mut numbered = numbered?;
+                groups.ingest_pages(&self.pool, &mut numbered);
+                for page in numbered {
+                    plan.give(page.batch, page.sel);
+                    plan.buffers.give(page.gids);
+                }
                 groups_held.set(&what, || groups.mem_bytes())?;
             }
         } else {
@@ -1294,6 +1331,7 @@ impl Database {
                         page_held.set(&what, || page_bytes(page))?;
                         let (batch, sel) = load(&mut reader, page)?;
                         part.ingest(&batch, &sel);
+                        plan.give(batch, sel);
                         held.set(&what, || part.mem_bytes())?;
                     }
                     Ok((part, held))
