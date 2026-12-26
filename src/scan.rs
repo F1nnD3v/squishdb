@@ -31,6 +31,27 @@ pub(crate) fn decoded_bytes(
     meta.row_count as usize * row + if raw { meta.raw_pax_len as usize } else { 0 }
 }
 
+/// Size in memory of the `needed` columns of a page, with `computed` columns that a query adds.
+///
+/// shortcut: counts a repeated TEXT value once, like `decoded_bytes`.
+pub(crate) fn column_bytes(meta: &PageMeta, schema: &TableSchema, needed: &[bool], computed: usize) -> usize {
+    let mut text = 0;
+    let mut row = std::mem::size_of::<usize>() + computed * std::mem::size_of::<Value>();
+    for (column, _) in schema.columns.iter().zip(needed).filter(|&(_, &needed)| needed) {
+        // Eight bytes for the value or the end of a text, and one that says if it is NULL.
+        row += 9;
+        match column.col_type {
+            ColumnType::Text => text = meta.raw_pax_len as usize,
+            ColumnType::Blob => {
+                row += std::mem::size_of::<Vec<u8>>();
+                text = meta.raw_pax_len as usize;
+            }
+            _ => {}
+        }
+    }
+    meta.row_count as usize * row + text
+}
+
 /// The live rows of a page for which `filter` is true, with the columns in `needed`.
 ///
 /// Reads the columns of the filter first, and the others only if some row matches. `read` returns
@@ -202,6 +223,38 @@ impl Database {
 mod tests {
     use super::*;
     use crate::DbOptions;
+
+    #[test]
+    fn column_bytes_covers_the_columns_of_a_batch() {
+        let path = std::env::temp_dir().join(format!("squishdb_column_bytes_{}.sqdb", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let opts = DbOptions { page_rows: 1000, ..DbOptions::default() };
+        let mut db = Database::open_with_options(&path, opts).unwrap();
+        db.execute("CREATE TABLE t (i INTEGER, r REAL, d TEXT, u TEXT, b BLOB)").unwrap();
+        let row = |i: i64| {
+            let (text, blob) = (Value::Text(format!("text number {i}")), Value::Blob(format!("blob {i:15}").into_bytes()));
+            let real = if i % 3 == 0 { Value::Null } else { Value::Real(i as f64) };
+            vec![Value::Integer(i), real, Value::Text((i % 4).to_string()), text, blob]
+        };
+        db.bulk_insert("t", (0..1000).map(row).collect()).unwrap();
+        let entry = db.catalog.tables[0].clone();
+        let page = &entry.pages[0];
+        for col in 0..5 {
+            let needed: Vec<bool> = (0..5).map(|c| c == col).collect();
+            let batch = db.storage.read_pax_batch(&entry.schema, page, &needed, false).unwrap();
+            let used = batch.columns[col].as_ref().unwrap().mem_bytes() + 1000 * std::mem::size_of::<usize>();
+            let estimate = column_bytes(page, &entry.schema, &needed, 0);
+            assert!(estimate >= used, "column {col}: {estimate} for {used}");
+            // Without text the estimate is close, so that a window has as many pages as it can.
+            assert!(col > 1 || estimate < used * 3 / 2, "column {col}: {estimate} for {used}");
+        }
+        let one = |computed| column_bytes(page, &entry.schema, &[true, false, false, false, false], computed);
+        assert_eq!(one(2) - one(0), 2 * 1000 * std::mem::size_of::<Value>());
+        drop(db);
+        for suffix in ["", "-wal", ".lock"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
 
     #[test]
     fn batches_follow_pages_and_an_error_ends_the_scan() {

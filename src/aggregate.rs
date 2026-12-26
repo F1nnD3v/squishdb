@@ -7,10 +7,12 @@
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
+use std::sync::Mutex;
 
 use crate::index::splitmix64;
 use crate::memory::{values_bytes, Held, ALLOC_BYTES};
-use crate::scan::{decoded_bytes, pages_to_scan, READ_AHEAD_BYTES};
+use crate::parallel::ParallelPool;
+use crate::scan::{column_bytes, pages_to_scan, READ_AHEAD_BYTES};
 use crate::shared::Shared;
 use crate::sql::{
     alias_matches, cmp_matches, collect_expr_columns, default_expr_label, eval_expr_ctx,
@@ -25,6 +27,9 @@ use crate::{Database, ScanMetrics};
 /// Integers up to this size convert to `f64` and add up without rounding.
 const EXACT_F64: u128 = 1 << 53;
 
+/// Pages that are decoded before their rows are added up, for each worker.
+const PAGES_PER_WORKER: usize = 4;
+
 // ============================================================================
 // Plan
 // ============================================================================
@@ -33,6 +38,25 @@ enum AggPlan {
     Plain(VecAggKind),
     /// `COUNT(DISTINCT column)`.
     Distinct(usize),
+}
+
+impl AggPlan {
+    fn reads(&self, slot: usize) -> bool {
+        match *self {
+            AggPlan::Distinct(col) => col == slot,
+            AggPlan::Plain(kind) => match kind {
+                VecAggKind::CountStar => false,
+                VecAggKind::Count(col)
+                | VecAggKind::Sum(col)
+                | VecAggKind::Avg(col)
+                | VecAggKind::Min(col)
+                | VecAggKind::Max(col) => col == slot,
+                VecAggKind::First { val_col, ts_col } | VecAggKind::Last { val_col, ts_col } => {
+                    val_col == slot || ts_col == slot
+                }
+            },
+        }
+    }
 }
 
 /// Columns are numbered as in the table. Computed columns follow them.
@@ -300,6 +324,10 @@ impl<'a> Plan<'a> {
             return None;
         }
         map_children(expr, &mut |e| self.over_groups(e, alias))
+    }
+
+    fn key_maps(&self) -> Vec<ValueMap> {
+        self.keys.iter().map(|&slot| ValueMap::new(slot)).collect()
     }
 
     /// Whether some sum may round, which makes its result depend on the order of the additions.
@@ -982,6 +1010,48 @@ enum AggState {
     Distinct(ValueMap, Vec<i64>),
 }
 
+impl AggState {
+    /// Adds the rows of `sel` to the groups `gids`.
+    fn ingest(&mut self, batch: &ColumnBatch, sel: &[usize], gids: &[u32]) {
+        match self {
+            AggState::Plain(kind, col) => {
+                let rows = (sel.len() < batch.row_count).then_some(sel);
+                col.update_rows(*kind, batch, rows, gids, false, None)
+            }
+            AggState::Distinct(values, counts) => values.each_code(batch, sel, |map, i, code| {
+                if let Some(code) = code {
+                    let pair = Pair { prev: gids[i], null: false, code };
+                    counts[gids[i] as usize] += map.insert(pair).1 as i64;
+                }
+            }),
+        }
+    }
+}
+
+/// Adds the keys of the rows in `sel` to `keys` and sets `gids` to the group of each row.
+fn number_groups(keys: &mut [ValueMap], batch: &ColumnBatch, sel: &[usize], gids: &mut Vec<u32>) {
+    gids.clear();
+    gids.resize(sel.len(), 0);
+    if sel.is_empty() {
+        // Such a batch has no computed columns.
+        return;
+    }
+    for key in keys {
+        key.each_code(batch, sel, |map, i, code| {
+            let pair = Pair { prev: gids[i], null: code.is_none(), code: code.unwrap_or(0) };
+            gids[i] = map.insert(pair).0;
+        });
+    }
+}
+
+/// A decoded page whose groups have numbers of their own.
+struct NumberedPage {
+    batch: ColumnBatch,
+    sel: Vec<usize>,
+    keys: Vec<ValueMap>,
+    gids: Vec<u32>,
+}
+
 /// The groups of a query. Without GROUP BY there is always one group.
 struct Groups {
     keys: Vec<ValueMap>,
@@ -992,7 +1062,7 @@ struct Groups {
 impl Groups {
     fn new(plan: &Plan) -> Self {
         let mut groups = Groups {
-            keys: plan.keys.iter().map(|&slot| ValueMap::new(slot)).collect(),
+            keys: plan.key_maps(),
             aggs: plan
                 .aggs
                 .iter()
@@ -1026,42 +1096,38 @@ impl Groups {
             return;
         }
         let mut gids = std::mem::take(&mut self.gids);
-        gids.clear();
-        gids.resize(sel.len(), 0);
-        for key in &mut self.keys {
-            key.each_code(batch, sel, |map, i, code| {
-                let pair = Pair {
-                    prev: gids[i],
-                    null: code.is_none(),
-                    code: code.unwrap_or(0),
-                };
-                gids[i] = map.insert(pair).0;
-            });
-        }
+        number_groups(&mut self.keys, batch, sel, &mut gids);
         self.resize();
-        let rows = (sel.len() < batch.row_count).then_some(sel);
         for agg in &mut self.aggs {
-            match agg {
-                AggState::Plain(kind, col) => {
-                    col.update_rows(*kind, batch, rows, &gids, false, None)
-                }
-                AggState::Distinct(values, counts) => {
-                    values.each_code(batch, sel, |map, i, code| {
-                        if let Some(code) = code {
-                            let new = map
-                                .insert(Pair {
-                                    prev: gids[i],
-                                    null: false,
-                                    code,
-                                })
-                                .1;
-                            counts[gids[i] as usize] += new as i64;
-                        }
-                    })
-                }
-            }
+            agg.ingest(batch, sel, &gids);
         }
         self.gids = gids;
+    }
+
+    /// Like `ingest` for each page in turn. Every aggregate takes the rows in scan order, so each
+    /// of them can have its own worker.
+    fn ingest_pages(&mut self, pool: &ParallelPool, pages: &mut [NumberedPage]) {
+        for page in pages.iter_mut().filter(|p| !p.sel.is_empty()) {
+            let ids = self.merge_keys(&page.keys);
+            page.gids.iter_mut().for_each(|gid| *gid = ids[*gid as usize]);
+        }
+        self.resize();
+        let aggs: Vec<_> = self.aggs.iter_mut().map(Mutex::new).collect();
+        pool.execute_each(&aggs, |agg| {
+            let mut agg = agg.lock().unwrap_or_else(|e| e.into_inner());
+            for page in pages.iter().filter(|p| !p.sel.is_empty()) {
+                agg.ingest(&page.batch, &page.sel, &page.gids);
+            }
+        });
+    }
+
+    /// Adds the groups of later rows. Returns the new number of each of them.
+    fn merge_keys(&mut self, keys: &[ValueMap]) -> Vec<u32> {
+        let mut gids = vec![0u32];
+        for (key, other_key) in self.keys.iter_mut().zip(keys) {
+            gids = key.merge(other_key, &gids).map(|(id, _)| id).collect();
+        }
+        gids
     }
 
     /// Adds groups from later rows.
@@ -1070,10 +1136,7 @@ impl Groups {
             *self = other;
             return;
         }
-        let mut gids = vec![0u32];
-        for (key, other_key) in self.keys.iter_mut().zip(&other.keys) {
-            gids = key.merge(other_key, &gids).map(|(id, _)| id).collect();
-        }
+        let gids = self.merge_keys(&other.keys);
         self.resize();
         for (agg, other_agg) in self.aggs.iter_mut().zip(&other.aggs) {
             match (agg, other_agg) {
@@ -1159,7 +1222,7 @@ impl Database {
         metrics.pages_scanned = pages.len();
 
         let what = format!("GROUP BY on '{}'", schema.name);
-        let page_bytes = |page: &PageMeta| decoded_bytes(page, schema, Some(&plan.needed));
+        let page_bytes = |page: &PageMeta| column_bytes(page, schema, &plan.needed, plan.computed.len());
         let load = |reader: &mut PageReader, page: &PageMeta| -> Result<(ColumnBatch, Vec<usize>)> {
             let mut batch = reader.batch(schema, page, &plan.needed, false)?;
             let sel = plan.prepare(&mut batch, &page.deleted_slots)?;
@@ -1190,26 +1253,32 @@ impl Database {
                 groups_held.set(&what, || groups.mem_bytes())?;
             }
         } else if rounds {
-            // Workers decode, and this thread adds the rows up in scan order.
+            // One worker per page, and then one per aggregate, which takes the rows in scan order.
             let read_ahead = memory.share(READ_AHEAD_BYTES);
+            let number = |page: &&Shared<PageMeta>| -> Result<NumberedPage> {
+                let (mut batch, sel) = load(&mut PageReader::new(path, cache), page)?;
+                let (mut keys, mut gids) = (plan.key_maps(), Vec::new());
+                number_groups(&mut keys, &batch, &sel, &mut gids);
+                for (slot, column) in batch.columns.iter_mut().enumerate() {
+                    if !plan.aggs.iter().any(|agg| agg.reads(slot)) {
+                        *column = None;
+                    }
+                }
+                Ok(NumberedPage { batch, sel, keys, gids })
+            };
             let mut pages_held = memory.hold();
             let mut rest = &pages[..];
             while !rest.is_empty() {
                 let mut bytes = 0;
-                let fits = rest.iter().take(workers).take_while(|page| {
+                let fits = rest.iter().take(workers * PAGES_PER_WORKER).take_while(|page| {
                     bytes += page_bytes(page);
                     bytes <= read_ahead
                 });
                 let (window, tail) = rest.split_at(fits.count().max(1));
                 rest = tail;
                 pages_held.set(&what, || window.iter().map(|p| page_bytes(p)).sum())?;
-                let loaded = self
-                    .pool
-                    .execute_indexed(window, |_, page| load(&mut PageReader::new(path, cache), page));
-                for batch in loaded {
-                    let (batch, sel) = batch?;
-                    groups.ingest(&batch, &sel);
-                }
+                let numbered: Result<Vec<_>> = self.pool.execute_each(window, number).into_iter().collect();
+                groups.ingest_pages(&self.pool, &mut numbered?);
                 groups_held.set(&what, || groups.mem_bytes())?;
             }
         } else {
