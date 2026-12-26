@@ -375,6 +375,12 @@ const AGGREGATES: &[&str] = &[
     "SUM(CASE WHEN d = 'a' THEN 1 ELSE 0 END)",
     "SUM(CASE WHEN i > 0 THEN r END)",
     "SUM(CASE WHEN i > 0 THEN r ELSE 1 END)",
+    "SUM(CASE WHEN i > 0 THEN r ELSE 0 END)",
+    "SUM(CASE WHEN d LIKE '%a%' THEN 0 WHEN i > 2 THEN r * (1 - i) WHEN u IS NULL THEN NULL ELSE 0 END)",
+    "AVG(CASE WHEN d = 'a' THEN r ELSE 0 END)",
+    "SUM(CASE WHEN i > 2 THEN i WHEN i > 0 THEN n ELSE id END)",
+    "SUM(CASE WHEN i > 2 THEN big + 1 ELSE i END)",
+    "MIN(CASE WHEN d THEN CASE WHEN i > 0 THEN r WHEN r > 0 THEN -r END ELSE 0.5 END)",
     "SUM(d)",
     "SUM(1)",
     "AVG(i)",
@@ -1162,4 +1168,38 @@ fn few_groups_with_several_keys_use_the_pair_maps_if_nothing_rounds() {
         db.execute("DELETE FROM t WHERE id BETWEEN 1000 AND 1700; UPDATE t SET a = 77 WHERE id = 5000").unwrap();
         check_all(&mut db, true, true);
     }
+}
+
+#[test]
+fn a_sum_with_zeros_keeps_its_type() {
+    let file = TempDb::new("zeros");
+    let mut db = file.open(64, 4);
+    db.execute("CREATE TABLE t (g INTEGER, i INTEGER, r REAL)").unwrap();
+    // Group 0 has reals, group 1 only zeros, group 2 only NULL, and group 3 only the real -0.0.
+    let row = |n: i64| {
+        let g = n % 4;
+        let real = if g == 3 { -0.0 } else { 0.1 * n as f64 };
+        vec![Value::Integer(g), Value::Integer([n % 2, 0, 5, 1][g as usize]), Value::Real(real)]
+    };
+    db.bulk_insert("t", (0..400).map(row).collect()).unwrap();
+    db.execute("INSERT INTO t VALUES (4, 1, NULL), (4, 9, 7.5)").unwrap();
+    let sum = "SUM(CASE WHEN i = 1 THEN r WHEN i = 5 THEN NULL ELSE 0 END)";
+    let sql = format!("SELECT g, {sum} FROM t GROUP BY g ORDER BY g");
+    assert!(is_columnar(&mut db, &sql) && check(&mut db, &sql));
+    let got = rows(&mut db, &sql);
+    assert!(matches!(
+        [&got[0][1], &got[1][1], &got[2][1], &got[3][1], &got[4][1]],
+        [Value::Integer(0), Value::Integer(0), Value::Null, Value::Real(_), Value::Integer(0)]
+    ), "{got:?}");
+    for sql in [
+        format!("SELECT {sum}, AVG(CASE WHEN i = 1 THEN r ELSE 0 END), 100.0 * {sum} / SUM(r) FROM t"),
+        format!("SELECT {sum} FROM t WHERE g = 1"),
+        format!("SELECT {sum} FROM t WHERE g = 9"),
+        format!("SELECT g, COUNT(*) FROM t GROUP BY g HAVING {sum} = 0 ORDER BY {sum}, g"),
+    ] {
+        assert!(is_columnar(&mut db, &sql) && check(&mut db, &sql), "{sql}");
+    }
+    // Another integer keeps the row path.
+    let sql = "SELECT SUM(CASE WHEN i = 1 THEN r ELSE 1 END) FROM t";
+    assert!(!is_columnar(&mut db, sql) && check(&mut db, sql));
 }
