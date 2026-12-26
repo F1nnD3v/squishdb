@@ -4202,8 +4202,9 @@ impl Database {
             .map(|found| found.expect("no limit on the groups"))
     }
 
-    /// `vectorized_group_by` that stops with `None` after a page if a worker holds more than
-    /// `limit` groups with several keys.
+    /// `vectorized_group_by` that stops with `None` if a worker holds more than `limit` groups with
+    /// several keys. Keys that are all texts with small dictionaries have a limit of at least
+    /// `MAX_TYPED_GROUPS`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn group_by_up_to(
         &mut self,
@@ -4255,7 +4256,13 @@ impl Database {
         }
 
         metrics.pages_scanned = candidate_indices.len();
-        let mut group_table = VectorGroupTable::new(group_keys.to_vec(), agg_kinds.to_vec());
+        let new_table = || {
+            let mut table = VectorGroupTable::new(group_keys.to_vec(), agg_kinds.to_vec());
+            table.max_groups = limit;
+            table
+        };
+        let is_full = |t: &VectorGroupTable| t.is_full || t.multi_len() > limit.max(sql::MAX_TYPED_GROUPS);
+        let mut group_table = new_table();
         let what = format!("GROUP BY on '{}'", schema.name);
         let batch_bytes = |p_i: usize| scan::decoded_bytes(&pages[p_i], &schema, Some(needed_cols));
         let mut groups_held = self.memory.hold();
@@ -4282,7 +4289,7 @@ impl Database {
 
             let partials: Vec<Result<(VectorGroupTable, Held)>> =
                 self.pool.execute_shards(eff_workers, |shard_id, total_shards| {
-                    let mut local = VectorGroupTable::new(group_keys.to_vec(), agg_kinds.to_vec());
+                    let mut local = new_table();
                     let (mut page_held, mut held) = (memory.hold(), memory.hold());
                     let chunk = (cand_ref.len() + total_shards - 1) / total_shards;
                     let start = shard_id * chunk;
@@ -4300,7 +4307,7 @@ impl Database {
                         let batch = reader.batch(schema_ref, page_meta, needed_cols, false)?;
                         local.ingest_batch(&batch, &page_meta.deleted_slots, vec_filter)?;
                         cache.buffers.give_columns(batch.columns);
-                        if local.multi_len() > limit {
+                        if is_full(&local) {
                             stop.store(true, std::sync::atomic::Ordering::Relaxed);
                             break;
                         }
@@ -4329,7 +4336,7 @@ impl Database {
                     .storage
                     .read_pax_batch(&schema, page_meta, needed_cols, false)?;
                 group_table.ingest_batch(&batch, &page_meta.deleted_slots, vec_filter)?;
-                if group_table.multi_len() > limit {
+                if is_full(&group_table) {
                     return Ok(None);
                 }
                 groups_held.set(&what, || group_table.mem_bytes())?;
@@ -4352,7 +4359,14 @@ impl Database {
                     rowids: hot.map_to_vec(|r| r.rowid),
                     columns: cols,
                 };
+                // The pages are done, so starting again would cost more.
+                if limit > 0 || !candidate_indices.is_empty() {
+                    group_table.max_groups = usize::MAX;
+                }
                 group_table.ingest_batch(&hot_batch, &[], vec_filter)?;
+                if group_table.is_full {
+                    return Ok(None);
+                }
                 groups_held.set(&what, || group_table.mem_bytes())?;
             }
         }

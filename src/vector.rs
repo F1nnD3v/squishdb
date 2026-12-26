@@ -3199,6 +3199,10 @@ pub struct VectorGroupTable {
     null_group: Option<Vec<VecAggAcc>>,
     global_group: Option<Vec<VecAggAcc>>,
     multi_groups: HashMap<u64, Vec<(Vec<Value>, Vec<VecAggAcc>)>, IdentityBuildHasher>,
+    /// `is_full` says that rows are missing, because a page whose keys are not all texts with small
+    /// dictionaries found more entries than this in `multi_groups`.
+    pub(crate) max_groups: usize,
+    pub(crate) is_full: bool,
     // Reusable per-worker scratch buffers (zero per-page allocations)
     scratch_code_to_gid: Vec<u32>,
     scratch_code_used: Vec<u8>,
@@ -3234,6 +3238,8 @@ impl VectorGroupTable {
             null_group: None,
             global_group,
             multi_groups: HashMap::with_hasher(IdentityBuildHasher),
+            max_groups: usize::MAX,
+            is_full: false,
             scratch_code_to_gid: Vec::new(),
             scratch_code_used: Vec::new(),
             scratch_row_gids: Vec::new(),
@@ -4247,6 +4253,10 @@ impl VectorGroupTable {
             .collect();
 
         for &row in &self.scratch_sel {
+            if self.multi_groups.len() > self.max_groups {
+                self.is_full = true;
+                return Ok(());
+            }
             let mut h = 0x517c_c1b7_2722_0a95u64;
             for kv in &key_vecs {
                 let ch = kv

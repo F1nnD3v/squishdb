@@ -64,10 +64,12 @@ fn explain(db: &mut Database, sql: &str) -> String {
     panic!("No plan for {}", q);
 }
 
+/// Several keys without a time bucket use the pair maps, which are columnar too.
 fn assert_vectorized(db: &mut Database, sql: &str) {
     let plan = explain(db, sql);
+    let pair_maps = plan.contains("COLUMNAR SCAN + HASH AGGREGATE") && plan.contains("(group_by=2)") && !sql.contains("TIME_BUCKET");
     assert!(
-        plan.contains("VECTORIZED COLUMNAR SCAN + STREAMING HASH AGGREGATE"),
+        pair_maps || plan.contains("VECTORIZED COLUMNAR SCAN + STREAMING HASH AGGREGATE"),
         "expected vectorized plan for:\n  {}\ngot:\n  {}",
         sql,
         plan

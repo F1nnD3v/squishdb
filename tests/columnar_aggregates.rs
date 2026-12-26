@@ -856,10 +856,10 @@ fn the_typed_path_keeps_4096_groups_with_several_keys() {
     for (groups, columnar) in [(4096, false), (4097, true)] {
         let file = TempDb::new("boundary");
         let mut db = file.open(1024, 1);
-        db.execute("CREATE TABLE t (a INTEGER, b INTEGER)").unwrap();
-        let row = |n: i64| vec![Value::Integer(n % groups), Value::Integer(n % groups % 3)];
+        db.execute("CREATE TABLE t (a INTEGER, b INTEGER, r REAL)").unwrap();
+        let row = |n: i64| vec![Value::Integer(n % groups), Value::Integer(n % groups % 3), Value::Real(n as f64 / 4.0)];
         db.bulk_insert("t", (0..20_000).map(row).collect()).unwrap();
-        let sql = "SELECT a, b, COUNT(*), SUM(b) FROM t GROUP BY a, b ORDER BY a, b";
+        let sql = "SELECT a, b, COUNT(*), SUM(b), SUM(r) FROM t GROUP BY a, b ORDER BY a, b";
         assert_eq!(is_columnar(&mut db, sql), columnar, "{groups}");
         assert_eq!(check_ordered(&mut db, sql), Some(groups as usize));
     }
@@ -996,5 +996,61 @@ fn sums_of_a_column_and_a_constant_match_the_row_path() {
         // All rows are in the buffer.
         step(&mut db, "INSERT INTO t (id, g, big, r) VALUES (1, 1, 1, 0.1), (2, 2, NULL, 0.2), (3, 3, 3, 0.3)");
         assert!(failed > 20, "{failed}");
+    }
+}
+
+/// Sums of reals keep the typed path, whose digits depend on the pages of each worker.
+#[test]
+fn few_groups_with_several_keys_use_the_pair_maps_if_nothing_rounds() {
+    for workers in [1, 4] {
+        let file = TempDb::new(&format!("few{workers}"));
+        let mut db = file.open(512, workers);
+        db.execute("CREATE TABLE t (id INTEGER, a INTEGER, b INTEGER, r REAL, d TEXT, e TEXT, u TEXT)").unwrap();
+        let queries = [
+            ("a, b", "COUNT(*), COUNT(r), SUM(b), MIN(a), MAX(u)", true),
+            ("a - 1, a, b * 2", "COUNT(*)", true),
+            ("d, a", "COUNT(*), SUM(a)", true),
+            ("d, e", "COUNT(*), SUM(a)", false),
+            ("a, b", "SUM(r)", false),
+            ("a, b", "AVG(a)", false),
+            ("a, b", "MIN(r)", false),
+            ("a, r", "COUNT(*)", false),
+            ("TIME_BUCKET(5, a), b", "COUNT(*)", false),
+        ];
+        let check_all = |db: &mut Database, any: bool, pages: bool| {
+            for (keys, aggs, columnar) in queries {
+                for filter in ["", "WHERE id > 300 AND b >= 1 "] {
+                    let sql = format!("SELECT {keys}, {aggs} FROM t {filter}GROUP BY {keys} ORDER BY {keys}");
+                    assert_eq!(check_ordered(db, &sql).unwrap() > 0, any, "{sql}");
+                    // Only pages have dictionaries.
+                    let columnar = columnar || keys == "d, e" && !pages;
+                    assert!(!any || is_columnar(db, &sql) == columnar, "{sql}");
+                }
+            }
+        };
+        check_all(&mut db, false, false);
+        let row = |id: i64| {
+            let n = id * 7919 % 10_007;
+            let text = |every: i64, v: String| if n % every == 0 { Value::Null } else { Value::Text(v) };
+            let int = |every: i64, v: i64| if n % every == 0 { Value::Null } else { Value::Integer(v) };
+            let real = Value::Real((n % 9) as f64 / 4.0);
+            vec![Value::Integer(id), int(11, n % 40), int(7, n % 3), real, text(5, format!("d{}", n % 4)), text(9, format!("e{}", n % 6)), text(8, format!("u{n}"))]
+        };
+        // All rows in the buffer first, then pages, then both.
+        for id in 0..400 {
+            let values: Vec<String> = row(id).iter().map(|v| match v {
+                Value::Text(text) => format!("'{text}'"),
+                Value::Null => "NULL".into(),
+                Value::Integer(v) => v.to_string(),
+                Value::Real(v) => format!("{v:?}"),
+                Value::Blob(_) => unreachable!(),
+            }).collect();
+            db.execute(&format!("INSERT INTO t VALUES ({})", values.join(", "))).unwrap();
+        }
+        check_all(&mut db, true, false);
+        db.bulk_insert("t", (400..6000).map(row).collect()).unwrap();
+        check_all(&mut db, true, true);
+        db.execute("DELETE FROM t WHERE id BETWEEN 1000 AND 1700; UPDATE t SET a = 77 WHERE id = 5000").unwrap();
+        check_all(&mut db, true, true);
     }
 }
