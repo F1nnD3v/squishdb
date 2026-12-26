@@ -93,6 +93,12 @@ impl<K: Eq + Hash + Copy, V> LruMap<K, V> {
         self.nodes[idx].as_ref().map(|n| &n.value)
     }
 
+    pub fn get_mut(&mut self, key: &K) -> Option<&mut V> {
+        let &idx = self.map.get(key)?;
+        self.touch(idx);
+        self.nodes[idx].as_mut().map(|n| &mut n.value)
+    }
+
     #[inline]
     pub fn contains_key(&self, key: &K) -> bool {
         self.map.contains_key(key)

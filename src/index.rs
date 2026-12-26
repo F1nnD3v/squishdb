@@ -2,7 +2,7 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
 use crate::cache::LruMap;
-use crate::pax::{compress_bytes, decompress_bytes_cow, CompressionAlgo, CompressionProfile};
+use crate::pax::{compress_bytes, decompress_bytes_cow, ChunkReader, CompressionAlgo, CompressionProfile};
 use crate::types::{
     read_exact, read_slice, read_str, read_u8, read_uvarint, read_zigzag_varint, write_str,
     write_uvarint, write_zigzag_varint, Error, Result, Value,
@@ -688,82 +688,210 @@ pub fn decode_btree_block(
     raw_len: u32,
     expected_crc32: u32,
 ) -> Result<Vec<BTreeLeafEntry>> {
-    let actual_crc = crc32fast::hash(stored);
-    if actual_crc != expected_crc32 {
-        return Err(Error::Corruption(format!(
-            "B-tree index block CRC32 mismatch: expected {:08x}, got {:08x}",
-            expected_crc32, actual_crc
-        )));
-    }
-    let raw = decompress_bytes_cow(stored, algo, raw_len as usize)?;
-    let mut pos = 0usize;
-    let len = usize::try_from(read_uvarint(&raw, &mut pos)?)
-        .map_err(|_| Error::Corruption("B-tree block entry count overflow".into()))?;
-    let key_cols = usize::try_from(read_uvarint(&raw, &mut pos)?)
-        .map_err(|_| Error::Corruption("B-tree block key_cols overflow".into()))?;
-    let min_entry_bytes = key_cols.saturating_add(2);
-    if len > 0 && (key_cols > 1024 || len > raw.len().saturating_sub(pos) / min_entry_bytes.max(1)) {
-        return Err(Error::Corruption("B-tree block counts exceed buffer".into()));
-    }
-    let mut entries: Vec<BTreeLeafEntry> = Vec::with_capacity(len);
+    let mut block = BTreeBlock::open(stored.to_vec(), algo, raw_len, expected_crc32)?;
+    block.finish()?;
+    Ok(block.entries)
+}
 
-    for _ in 0..len {
-        let mut key = Vec::with_capacity(key_cols);
-        for c in 0..key_cols {
-            if pos >= raw.len() {
-                return Err(Error::Corruption("Unexpected EOF in B-tree block".into()));
-            }
-            let prev_v = entries.last().map(|e| &e.0[c]);
-            let tag = raw[pos];
-            let val = match tag {
-                10 => {
-                    pos += 1;
-                    let delta = read_zigzag_varint(&raw, &mut pos)?;
-                    match prev_v {
-                        Some(Value::Integer(prev_i)) => Value::Integer(prev_i.wrapping_add(delta)),
-                        _ => {
-                            return Err(Error::Corruption(
-                                "Invalid delta integer in B-tree block".into(),
-                            ))
-                        }
-                    }
-                }
-                11 => {
-                    pos += 1;
-                    let shared = usize::try_from(read_uvarint(&raw, &mut pos)?)
-                        .map_err(|_| Error::Corruption("B-tree prefix length overflow".into()))?;
-                    let suff_len = usize::try_from(read_uvarint(&raw, &mut pos)?)
-                        .map_err(|_| Error::Corruption("B-tree suffix length overflow".into()))?;
-                    let suff = read_slice(&raw, &mut pos, suff_len)?;
-                    match prev_v {
-                        Some(Value::Text(prev_s)) if shared <= prev_s.len() => {
-                            let total_len = shared.checked_add(suff_len).ok_or_else(|| {
-                                Error::Corruption("B-tree string length overflow".into())
-                            })?;
-                            let mut bytes = Vec::with_capacity(total_len);
-                            bytes.extend_from_slice(&prev_s.as_bytes()[..shared]);
-                            bytes.extend_from_slice(suff);
-                            let s = String::from_utf8(bytes).map_err(|e| {
-                                Error::Corruption(format!("Invalid UTF-8 in B-tree block: {}", e))
-                            })?;
-                            Value::Text(s)
-                        }
-                        _ => {
-                            return Err(Error::Corruption(
-                                "Invalid front-coded string in B-tree block".into(),
-                            ))
-                        }
-                    }
-                }
-                _ => Value::read_binary(&raw, &mut pos)?,
-            };
-            key.push(val);
+/// Decodes the entry at `pos`. Text and integers build on the entry before.
+fn read_btree_entry(
+    raw: &[u8],
+    pos: &mut usize,
+    key_cols: usize,
+    prev: Option<&BTreeLeafEntry>,
+) -> Result<BTreeLeafEntry> {
+    let mut key = Vec::with_capacity(key_cols);
+    for c in 0..key_cols {
+        if *pos >= raw.len() {
+            return Err(Error::Corruption("Unexpected EOF in B-tree block".into()));
         }
-        let pid = read_uvarint(&raw, &mut pos)?;
-        let slot = read_uvarint(&raw, &mut pos)? as u32;
-        entries.push((key, pid, slot));
+        let prev_v = prev.map(|e| &e.0[c]);
+        let tag = raw[*pos];
+        let val = match tag {
+            10 => {
+                *pos += 1;
+                let delta = read_zigzag_varint(raw, pos)?;
+                match prev_v {
+                    Some(Value::Integer(prev_i)) => Value::Integer(prev_i.wrapping_add(delta)),
+                    _ => {
+                        return Err(Error::Corruption(
+                            "Invalid delta integer in B-tree block".into(),
+                        ))
+                    }
+                }
+            }
+            11 => {
+                *pos += 1;
+                let shared = usize::try_from(read_uvarint(raw, pos)?)
+                    .map_err(|_| Error::Corruption("B-tree prefix length overflow".into()))?;
+                let suff_len = usize::try_from(read_uvarint(raw, pos)?)
+                    .map_err(|_| Error::Corruption("B-tree suffix length overflow".into()))?;
+                let suff = read_slice(raw, pos, suff_len)?;
+                match prev_v {
+                    Some(Value::Text(prev_s)) if shared <= prev_s.len() => {
+                        let total_len = shared.checked_add(suff_len).ok_or_else(|| {
+                            Error::Corruption("B-tree string length overflow".into())
+                        })?;
+                        let mut bytes = Vec::with_capacity(total_len);
+                        bytes.extend_from_slice(&prev_s.as_bytes()[..shared]);
+                        bytes.extend_from_slice(suff);
+                        let s = String::from_utf8(bytes).map_err(|e| {
+                            Error::Corruption(format!("Invalid UTF-8 in B-tree block: {}", e))
+                        })?;
+                        Value::Text(s)
+                    }
+                    _ => {
+                        return Err(Error::Corruption(
+                            "Invalid front-coded string in B-tree block".into(),
+                        ))
+                    }
+                }
+            }
+            _ => Value::read_binary(raw, pos)?,
+        };
+        key.push(val);
     }
-    Ok(entries)
+    let pid = read_uvarint(raw, pos)?;
+    let slot = read_uvarint(raw, pos)? as u32;
+    Ok((key, pid, slot))
+}
+
+/// The first 8 bytes of a text, in an order that never contradicts `sql_cmp`: NULL comes first.
+fn text_prefix(v: &Value) -> u64 {
+    let Value::Text(s) = v else { return 0 };
+    let mut b = [0u8; 8];
+    let n = s.len().min(8);
+    b[..n].copy_from_slice(&s.as_bytes()[..n]);
+    u64::from_be_bytes(b)
+}
+
+/// A B-tree leaf block that decodes its sorted entries as far as the lookups need.
+pub struct BTreeBlock {
+    entries: Vec<BTreeLeafEntry>,
+    /// `text_prefix` of the first key column of each entry. A search in this array touches a few
+    /// cache lines, while each key it skips would take three jumps in memory.
+    prefixes: Vec<u64>,
+    rest: Option<BTreeBlockRest>,
+}
+
+/// The entries of a block that no lookup needed yet.
+struct BTreeBlockRest {
+    chunk: ChunkReader,
+    pos: usize,
+    key_cols: usize,
+    left: usize,
+}
+
+impl BTreeBlock {
+    pub(crate) fn open(
+        stored: Vec<u8>,
+        algo: CompressionAlgo,
+        raw_len: u32,
+        expected_crc32: u32,
+    ) -> Result<Self> {
+        let actual_crc = crc32fast::hash(&stored);
+        if actual_crc != expected_crc32 {
+            return Err(Error::Corruption(format!(
+                "B-tree index block CRC32 mismatch: expected {:08x}, got {:08x}",
+                expected_crc32, actual_crc
+            )));
+        }
+        let mut chunk = ChunkReader::new(stored, algo, raw_len as usize)?;
+        let (pos, len, key_cols) = loop {
+            let mut pos = 0usize;
+            let counts = read_uvarint(chunk.bytes(), &mut pos)
+                .and_then(|len| Ok((len, read_uvarint(chunk.bytes(), &mut pos)?)));
+            match counts {
+                Ok((len, key_cols)) => break (pos, len, key_cols),
+                Err(e) if !chunk.read_more(ChunkReader::STEP)? => return Err(e),
+                Err(_) => {}
+            }
+        };
+        let len = usize::try_from(len)
+            .map_err(|_| Error::Corruption("B-tree block entry count overflow".into()))?;
+        let key_cols = usize::try_from(key_cols)
+            .map_err(|_| Error::Corruption("B-tree block key_cols overflow".into()))?;
+        let min_entry_bytes = key_cols.saturating_add(2);
+        if len > 0
+            && (key_cols > 1024 || len > chunk.raw_len().saturating_sub(pos) / min_entry_bytes.max(1))
+        {
+            return Err(Error::Corruption("B-tree block counts exceed buffer".into()));
+        }
+        Ok(BTreeBlock {
+            entries: Vec::new(),
+            prefixes: Vec::new(),
+            rest: Some(BTreeBlockRest { chunk, pos, key_cols, left: len }),
+        })
+    }
+
+    /// Decodes one more entry. Returns `false` if there is none.
+    fn decode_next(&mut self) -> Result<bool> {
+        let Some(rest) = &mut self.rest else { return Ok(false) };
+        if rest.left == 0 {
+            // The rest of the chunk must still have the length that the directory gives.
+            while rest.chunk.read_more(usize::MAX)? {}
+            self.rest = None;
+            return Ok(false);
+        }
+        if self.entries.is_empty() {
+            self.entries.reserve_exact(rest.left);
+            self.prefixes.reserve_exact(rest.left);
+        }
+        let mut step = ChunkReader::STEP;
+        let entry = loop {
+            let mut pos = rest.pos;
+            match read_btree_entry(rest.chunk.bytes(), &mut pos, rest.key_cols, self.entries.last()) {
+                Ok(entry) => {
+                    rest.pos = pos;
+                    break entry;
+                }
+                // The entry may go on in the next step. Longer steps keep the retries of a large
+                // entry few.
+                Err(e) if !rest.chunk.read_more(step)? => return Err(e),
+                Err(_) => step = step.saturating_mul(2),
+            }
+        };
+        rest.left -= 1;
+        self.prefixes.push(entry.0.first().map_or(0, text_prefix));
+        self.entries.push(entry);
+        Ok(true)
+    }
+
+    pub(crate) fn finish(&mut self) -> Result<()> {
+        // The decoder returns its memory here, and the entries take it over.
+        if let Some(rest) = &mut self.rest {
+            while rest.chunk.read_more(usize::MAX)? {}
+        }
+        while self.decode_next()? {}
+        Ok(())
+    }
+
+    /// Adds the entries that match `spec` to `by_page`.
+    pub(crate) fn search(
+        &mut self,
+        spec: &BTreeScanSpec,
+        desc: &[bool],
+        removed: &HashSet<u64>,
+        by_page: &mut HashMap<u64, Vec<u32>>,
+    ) -> Result<()> {
+        // The entries are sorted, so one past the upper bound ends the range.
+        while self.rest.is_some()
+            && !self.entries.last().is_some_and(|e| cmp_key_vs_spec_hi(&e.0, spec, desc) == Ordering::Greater)
+        {
+            self.decode_next()?;
+        }
+        let entries = match spec.prefix_eq.first() {
+            Some(target @ Value::Text(_)) if desc.first() != Some(&true) => {
+                let p = text_prefix(target);
+                let start = self.prefixes.partition_point(|&x| x < p);
+                let len = self.prefixes[start..].partition_point(|&x| x == p);
+                &self.entries[start..start + len]
+            }
+            _ => &self.entries[..],
+        };
+        IndexEntry::search_btree_slice(entries, spec, desc, removed, by_page);
+        Ok(())
+    }
 }
 
 pub(crate) fn btree_entry_bytes(entry: &BTreeLeafEntry) -> usize {
@@ -773,7 +901,7 @@ pub(crate) fn btree_entry_bytes(entry: &BTreeLeafEntry) -> usize {
 /// Bounded O(1) LRU cache for demand-paged on-disk index leaf blocks (both Hash and B-Tree).
 pub struct IndexBlockCache {
     entries: LruMap<u64, Vec<(u64, u64, u32)>>,
-    btree_entries: LruMap<u64, Vec<BTreeLeafEntry>>,
+    btree_entries: LruMap<u64, BTreeBlock>,
     max_bytes: Option<usize>,
     pub hits: u64,
     pub misses: u64,
@@ -805,14 +933,20 @@ impl IndexBlockCache {
         self.entries.insert(offset, block);
     }
 
-    pub fn get_btree(&mut self, offset: u64) -> Option<&[BTreeLeafEntry]> {
-        if let Some(block) = self.btree_entries.get(&offset) {
-            self.hits += 1;
-            Some(block.as_slice())
-        } else {
+    /// Returns the block at `offset` and whether `load` had to read it.
+    pub(crate) fn get_or_load_btree(
+        &mut self,
+        offset: u64,
+        load: impl FnOnce() -> Result<BTreeBlock>,
+    ) -> Result<(&mut BTreeBlock, bool)> {
+        let missing = !self.btree_entries.contains_key(&offset);
+        if missing {
             self.misses += 1;
-            None
+            self.insert_btree(offset, load()?)?;
+        } else {
+            self.hits += 1;
         }
+        Ok((self.btree_entries.get_mut(&offset).unwrap(), missing))
     }
 
     /// Limits the B-tree blocks. Hash blocks have a fixed size of about 100 KiB.
@@ -821,14 +955,22 @@ impl IndexBlockCache {
         self.max_bytes = max_bytes;
     }
 
-    pub fn insert_btree(&mut self, offset: u64, block: Vec<BTreeLeafEntry>) {
+    fn insert_btree(&mut self, offset: u64, mut block: BTreeBlock) -> Result<()> {
+        // Only the first block waits for lookups. The buffers of a decoder take as much memory as
+        // the entries, and new memory for them costs more than the entries it leaves out.
+        if !self.btree_entries.is_empty() {
+            block.finish()?;
+        }
         if let Some(max) = self.max_bytes {
-            let bytes = block.iter().map(btree_entry_bytes).sum();
+            // The size is only known once every entry is there.
+            block.finish()?;
+            let bytes = block.entries.iter().map(|e| btree_entry_bytes(e) + std::mem::size_of::<u64>()).sum();
             while self.btree_entries.is_full_for(bytes, max) {
                 self.btree_entries.pop_oldest();
             }
         }
         self.btree_entries.insert(offset, block);
+        Ok(())
     }
 
     pub fn clear(&mut self) {
@@ -1184,5 +1326,115 @@ impl IndexEntry {
             pending_btree: Vec::new(),
             removed_pages: HashSet::new(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn next(seed: &mut u64) -> u64 {
+        *seed = splitmix64(*seed);
+        *seed
+    }
+
+    fn text(seed: &mut u64) -> Value {
+        const STARTS: [&str; 6] = ["", "a", "same prefix ", "\0\0", "é日", "zzzzzzzzzzzzzzzzzzzz"];
+        let start = STARTS[next(seed) as usize % STARTS.len()];
+        match next(seed) % 40 {
+            0 => Value::Null,
+            1 => Value::Text(start.repeat(3000)),
+            2..=9 => Value::Text(start.into()),
+            _ => Value::Text(format!("{start}{:016x}", next(seed))),
+        }
+    }
+
+    fn found(search: impl FnOnce(&mut HashMap<u64, Vec<u32>>)) -> Vec<(u64, Vec<u32>)> {
+        let mut by_page = HashMap::new();
+        search(&mut by_page);
+        let mut found: Vec<_> = by_page.into_iter().collect();
+        found.sort_unstable();
+        found
+    }
+
+    #[test]
+    fn a_block_decoded_in_steps_finds_what_the_whole_block_has() {
+        let mut seed = 131;
+        for round in 0..24 {
+            let desc = [round % 4 == 3, round % 3 == 0];
+            let profile = [CompressionProfile::Balanced, CompressionProfile::Fast, CompressionProfile::None][round % 3];
+            let mut entries: Vec<BTreeLeafEntry> = (0..[1, 60, 3000][round / 3 % 3])
+                .map(|slot| (vec![text(&mut seed), Value::Integer(next(&mut seed) as i64 % 9)], next(&mut seed) % 5, slot))
+                .collect();
+            entries.sort_by(|a, b| cmp_key_tuple(&a.0, &b.0, &desc).then((a.1, a.2).cmp(&(b.1, b.2))));
+            let (stored, raw_len, algo, crc) = encode_btree_block(&entries, 2, profile).unwrap();
+            let whole = decode_btree_block(&stored, algo, raw_len, crc).unwrap();
+            assert_eq!(format!("{whole:?}"), format!("{entries:?}"));
+
+            let removed = HashSet::from([3]);
+            let mut block = BTreeBlock::open(stored, algo, raw_len, crc).unwrap();
+            for _ in 0..60 {
+                let first = match next(&mut seed) % 4 {
+                    0 => text(&mut seed),
+                    1 => Value::Integer(5),
+                    _ => entries[next(&mut seed) as usize % entries.len()].0[0].clone(),
+                };
+                let bound = |seed: &mut u64| match next(seed) % 3 {
+                    0 => RangeBound::Unbounded,
+                    1 => RangeBound::Included(Value::Integer(next(seed) as i64 % 9)),
+                    _ => RangeBound::Excluded(Value::Integer(next(seed) as i64 % 9)),
+                };
+                let mut spec = BTreeScanSpec {
+                    prefix_eq: vec![first.clone()],
+                    range_lo: bound(&mut seed),
+                    range_hi: bound(&mut seed),
+                };
+                if next(&mut seed) % 5 == 0 {
+                    spec = BTreeScanSpec {
+                        prefix_eq: Vec::new(),
+                        range_lo: RangeBound::Included(first),
+                        range_hi: RangeBound::Unbounded,
+                    };
+                }
+                let expected = found(|m| IndexEntry::search_btree_slice(&whole, &spec, &desc, &removed, m));
+                assert_eq!(found(|m| block.search(&spec, &desc, &removed, m).unwrap()), expected, "{spec:?}");
+            }
+        }
+    }
+
+    fn eq(key: String) -> BTreeScanSpec {
+        BTreeScanSpec {
+            prefix_eq: vec![Value::Text(key)],
+            range_lo: RangeBound::Unbounded,
+            range_hi: RangeBound::Unbounded,
+        }
+    }
+
+    #[test]
+    fn a_lookup_decodes_no_more_than_it_needs() {
+        let entries: Vec<BTreeLeafEntry> = (0..4096u64)
+            .map(|i| (vec![Value::Text(format!("{i:04}{:032x}", splitmix64(i)))], i, 0))
+            .collect();
+        let (stored, raw_len, algo, crc) = encode_btree_block(&entries, 1, CompressionProfile::Balanced).unwrap();
+        let mut block = BTreeBlock::open(stored.clone(), algo, raw_len, crc).unwrap();
+        for i in [100, 40, 2000, 4095] {
+            let Value::Text(key) = &entries[i].0[0] else { unreachable!() };
+            let hits = found(|m| block.search(&eq(key.clone()), &[false], &HashSet::new(), m).unwrap());
+            assert_eq!(hits, [(i as u64, vec![0])]);
+            assert_eq!(block.entries.len(), [102, 102, 2002, 4096][[100, 40, 2000, 4095].iter().position(|&x| x == i).unwrap()]);
+        }
+        assert!(block.rest.is_none());
+
+        // A length that does not fit the data fails, also after a lookup near the start.
+        for wrong in [raw_len - 1, raw_len + 1] {
+            assert!(decode_btree_block(&stored, algo, wrong, crc).is_err());
+            let mut block = BTreeBlock::open(stored.clone(), algo, wrong, crc).unwrap();
+            let last = eq("9".into());
+            for _ in 0..2 {
+                assert!(block.search(&last, &[false], &HashSet::new(), &mut HashMap::new()).is_err());
+            }
+        }
+        let cut = &stored[..stored.len() - 9];
+        assert!(decode_btree_block(cut, algo, raw_len, crc32fast::hash(cut)).is_err());
     }
 }
