@@ -272,7 +272,7 @@ A database lives in one `.sqdb` file with double-buffered A/B CRC32 superblocks,
 
 ## Benchmarks
 
-All datasets up to [Real workloads](#real-workloads) are synthetic. [benchmarks/bench_v2.py](benchmarks/bench_v2.py) and [benchmarks/compare_industry.py](benchmarks/compare_industry.py) generate them from fixed seeds and compare SquishDB with vacuumed SQLite C and Apache Parquet at Zstd level 9. The numbers come from one run on a GitHub Actions runner with Linux, 4 logical cores of an AMD EPYC 9V74 and 16 GiB of RAM, at commit [ba7e928](https://github.com/F1nnD3v/squishdb/tree/ba7e928d9bd881f3d800ef352f8657d91a6ba6cd). That is `main` after `v0.6.0-alpha.1`. The release does not have the query changes made since then, so do not expect these query times from it. [docs/benchmarks](docs/benchmarks) has the raw reports. The third chart covers the 74 queries of the [real workloads](#real-workloads), whose five runs used the same commit:
+All datasets up to [Real workloads](#real-workloads) are synthetic. [benchmarks/bench_v2.py](benchmarks/bench_v2.py) and [benchmarks/compare_industry.py](benchmarks/compare_industry.py) generate them from fixed seeds and compare SquishDB with vacuumed SQLite C and Apache Parquet at Zstd level 9. The numbers come from one run on a GitHub Actions runner with Linux, 4 logical cores of an AMD EPYC 9V74 and 16 GiB of RAM, at commit [923fb1f](https://github.com/F1nnD3v/squishdb/tree/923fb1f0f57635b3d9a876e94d2edfa668d08063). That is `main` after `v0.6.0-alpha.1`. The release does not have the query changes made since then, so do not expect these query times from it. [docs/benchmarks](docs/benchmarks) has the raw reports. The third chart covers the 74 queries of the [real workloads](#real-workloads), whose five runs used the same commit:
 
 ![Disk size comparison on identical rows](docs/charts/storage-comparison.svg)
 
@@ -283,8 +283,8 @@ All datasets up to [Real workloads](#real-workloads) are synthetic. [benchmarks/
 <!-- headline-table:start -->
 | Benchmark | SQLite C | Parquet (Zstd L9) | SquishDB | Comparison |
 |---|---:|---:|---:|---:|
-| GROUP BY + SUM/AVG/COUNT, median (100k rows) | 18.60 ms, 9.21 MB | n/a | 1.43 ms, 1.15 MB | 12.99x faster, 8.02x smaller |
-| UUID lookup, median (40k rows, B-tree) | 0.012 ms, 4.64 MB | n/a | 0.013 ms, 2.41 MB | 1.04x slower, 1.93x smaller |
+| GROUP BY + SUM/AVG/COUNT, median (100k rows) | 17.75 ms, 9.21 MB | n/a | 0.798 ms, 1.15 MB | 22.23x faster, 8.02x smaller |
+| UUID lookup, median (40k rows, B-tree) | 0.011 ms, 4.64 MB | n/a | 0.007 ms, 2.41 MB | 1.58x faster, 1.93x smaller |
 | UUID B-tree index disk overhead (40k rows) | +1,752 KB | n/a | +932 KB | 1.88x smaller B-tree index |
 | Random 4 KB blobs (incompressible) | 8.80 MB | 7.85 MB | 7.81 MB | +0.58 B/row overhead |
 <!-- headline-table:end -->
@@ -309,9 +309,9 @@ Load time, median of 3 runs:
 
 | Dataset | Parquet write | Parquet sort and write | SquishDB load | SquishDB load with clustering |
 |---|---:|---:|---:|---:|
-| Multi-Device IoT (150k) | 71 ms | 92 ms | 137 ms | 217 ms |
-| JSON Logs (80k) | 123 ms | 134 ms | 164 ms | 319 ms |
-| E-Commerce (100k) | 104 ms | 149 ms | 196 ms | 388 ms |
+| Multi-Device IoT (150k) | 68 ms | 88 ms | 129 ms | 213 ms |
+| JSON Logs (80k) | 112 ms | 127 ms | 152 ms | 281 ms |
+| E-Commerce (100k) | 100 ms | 135 ms | 185 ms | 340 ms |
 <!-- row-order-tables:end -->
 
 Clustering cut the SquishDB IoT file by 59%. It made the SquishDB files for logs and orders 4% and 15% larger, because those rows arrive in ID and timestamp order and another sort order breaks up both columns.
@@ -325,10 +325,10 @@ The two formats still differ in layout. SquishDB compresses 16,384-row pages wit
 <!-- latency-table:start -->
 | Query | Engine | Samples | Median | p95 | p99 | Open and first query, new process | Peak process memory |
 |---|---|---:|---:|---:|---:|---:|---:|
-| GROUP BY + SUM/AVG/COUNT (100k rows) | SQLite C | 200 | 18.60 ms | 19.45 ms | n/a | 21.56 ms | 25.8 MiB |
-| GROUP BY + SUM/AVG/COUNT (100k rows) | SquishDB | 200 | 1.43 ms | 1.49 ms | n/a | 2.24 ms | 29.2 MiB |
-| UUID lookup (40k rows, B-tree) | SQLite C | 1,000 | 0.012 ms | 0.016 ms | 0.035 ms | 0.310 ms | 23.4 MiB |
-| UUID lookup (40k rows, B-tree) | SquishDB | 1,000 | 0.013 ms | 0.015 ms | 0.022 ms | 2.94 ms | 33.3 MiB |
+| GROUP BY + SUM/AVG/COUNT (100k rows) | SQLite C | 200 | 17.75 ms | 18.07 ms | n/a | 20.44 ms | 25.8 MiB |
+| GROUP BY + SUM/AVG/COUNT (100k rows) | SquishDB | 200 | 0.798 ms | 0.830 ms | n/a | 1.91 ms | 30.0 MiB |
+| UUID lookup (40k rows, B-tree) | SQLite C | 1,000 | 0.011 ms | 0.015 ms | 0.038 ms | 0.284 ms | 23.4 MiB |
+| UUID lookup (40k rows, B-tree) | SquishDB | 1,000 | 0.007 ms | 0.008 ms | 0.121 ms | 2.30 ms | 34.7 MiB |
 
 Measured on AMD EPYC 9V74 80-Core Processor, 4 logical cores, 16 GiB RAM, Linux-7.0.0-1024-azure-x86_64-with-glibc2.43. [The raw report](docs/benchmarks/v2_results.json) has every sample.
 <!-- latency-table:end -->
@@ -344,10 +344,10 @@ After timing, `benchmarks/bench_v2.py` runs the same SQL on the same files and c
 <!-- throughput-list:start -->
 Medians of 5 runs in release mode on AMD EPYC 9V74 80-Core Processor, 4 logical cores, 16 GiB RAM, Linux-7.0.0-1024-azure-x86_64-with-glibc2.43:
 
-- Single-row auto-commit with `sync_wal = true` (fsync per row) measured 5,402 rows/sec.
-- Single-row auto-commit with `sync_wal = false` (buffered WAL) measured 411,859 rows/sec.
-- Batched WAL transaction at 1,000 rows per `COMMIT` with `sync_wal = true` measured 1,587,530 rows/sec.
-- Direct bulk PAX-v4 load plus parallel Brotli checkpoint over 50,000 rows measured 3,001,959 rows/sec.
+- Single-row auto-commit with `sync_wal = true` (fsync per row) measured 5,333 rows/sec.
+- Single-row auto-commit with `sync_wal = false` (buffered WAL) measured 416,458 rows/sec.
+- Batched WAL transaction at 1,000 rows per `COMMIT` with `sync_wal = true` measured 1,646,393 rows/sec.
+- Direct bulk PAX-v4 load plus parallel Brotli checkpoint over 50,000 rows measured 3,153,486 rows/sec.
 <!-- throughput-list:end -->
 
 The disk was an NVMe volume with ext4 mounted as `nobarrier`, so an fsync did not wait for a disk cache flush. Expect lower fsync rates on a disk that flushes. Single-row fsynced writes are bound by disk fsync latency, so wrap bulk writes in `BEGIN` / `COMMIT` or call `insert_batch` or `bulk_insert`.
@@ -373,14 +373,14 @@ Use your own CSV or SQLite dataset with the verifier. It checks the row count an
 <!-- real-table:start -->
 | Preset | Data | Rows | SQLite | DuckDB | Parquet (DuckDB) | SquishDB | Faster than SQLite | Faster than DuckDB | Faster than Parquet (DuckDB) | Unsupported queries | Code and raw output |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
-| [flights](docs/benchmarks/REAL_WORKLOADS.md#flights) | real | 336,776 | 21.13 MB | 8.51 MB | 4.88 MB | 4.40 MB | 7 of 7 | 0 of 7 | 3 of 7 | 0 | [ba7e928](https://github.com/F1nnD3v/squishdb/tree/ba7e928d9bd881f3d800ef352f8657d91a6ba6cd), [raw](docs/benchmarks/real_flights_results.json) |
-| [nyc-taxi](docs/benchmarks/REAL_WORKLOADS.md#nyc-taxi) | real | 2,964,624 | 246.16 MB | 66.26 MB | 36.07 MB | 32.20 MB | 7 of 7 | 0 of 7 | 3 of 7 | 0 | [ba7e928](https://github.com/F1nnD3v/squishdb/tree/ba7e928d9bd881f3d800ef352f8657d91a6ba6cd), [raw](docs/benchmarks/real_nyc-taxi_results.json) |
-| [gharchive](docs/benchmarks/REAL_WORKLOADS.md#gharchive) | real | 286,864 | 19.95 MB | 7.51 MB | 4.92 MB | 4.81 MB | 8 of 8 | 0 of 8 | 5 of 8 | 0 | [ba7e928](https://github.com/F1nnD3v/squishdb/tree/ba7e928d9bd881f3d800ef352f8657d91a6ba6cd), [raw](docs/benchmarks/real_gharchive_results.json) |
-| [clickbench](docs/benchmarks/REAL_WORKLOADS.md#clickbench) | real | 1,000,000 | 615.55 MB | 146.76 MB | 70.22 MB | 60.23 MB | 41 of 41 | 3 of 41 | 22 of 41 | 2 | [ba7e928](https://github.com/F1nnD3v/squishdb/tree/ba7e928d9bd881f3d800ef352f8657d91a6ba6cd), [raw](docs/benchmarks/real_clickbench_results.json) |
-| [tpch](docs/benchmarks/REAL_WORKLOADS.md#tpch) | generated | 866,602 | 92.81 MB | 27.51 MB | 22.47 MB | 21.14 MB | 10 of 11 | 0 of 11 | 0 of 11 | 11 | [ba7e928](https://github.com/F1nnD3v/squishdb/tree/ba7e928d9bd881f3d800ef352f8657d91a6ba6cd), [raw](docs/benchmarks/real_tpch_results.json) |
+| [flights](docs/benchmarks/REAL_WORKLOADS.md#flights) | real | 336,776 | 21.13 MB | 8.51 MB | 4.88 MB | 4.40 MB | 7 of 7 | 0 of 7 | 7 of 7 | 0 | [923fb1f](https://github.com/F1nnD3v/squishdb/tree/923fb1f0f57635b3d9a876e94d2edfa668d08063), [raw](docs/benchmarks/real_flights_results.json) |
+| [nyc-taxi](docs/benchmarks/REAL_WORKLOADS.md#nyc-taxi) | real | 2,964,624 | 246.16 MB | 66.26 MB | 36.07 MB | 32.20 MB | 7 of 7 | 2 of 7 | 7 of 7 | 0 | [923fb1f](https://github.com/F1nnD3v/squishdb/tree/923fb1f0f57635b3d9a876e94d2edfa668d08063), [raw](docs/benchmarks/real_nyc-taxi_results.json) |
+| [gharchive](docs/benchmarks/REAL_WORKLOADS.md#gharchive) | real | 286,864 | 19.95 MB | 7.51 MB | 4.92 MB | 4.81 MB | 8 of 8 | 4 of 8 | 8 of 8 | 0 | [923fb1f](https://github.com/F1nnD3v/squishdb/tree/923fb1f0f57635b3d9a876e94d2edfa668d08063), [raw](docs/benchmarks/real_gharchive_results.json) |
+| [clickbench](docs/benchmarks/REAL_WORKLOADS.md#clickbench) | real | 1,000,000 | 615.55 MB | 146.76 MB | 70.22 MB | 60.23 MB | 41 of 41 | 12 of 41 | 35 of 41 | 2 | [923fb1f](https://github.com/F1nnD3v/squishdb/tree/923fb1f0f57635b3d9a876e94d2edfa668d08063), [raw](docs/benchmarks/real_clickbench_results.json) |
+| [tpch](docs/benchmarks/REAL_WORKLOADS.md#tpch) | generated | 866,602 | 92.81 MB | 27.51 MB | 22.47 MB | 21.14 MB | 11 of 11 | 0 of 11 | 2 of 11 | 11 | [923fb1f](https://github.com/F1nnD3v/squishdb/tree/923fb1f0f57635b3d9a876e94d2edfa668d08063), [raw](docs/benchmarks/real_tpch_results.json) |
 <!-- real-table:end -->
 
-SquishDB has no `EXISTS`, no scalar subqueries, and no string or date functions apart from `TIME_BUCKET` and `NOW`, so it cannot run 2 of the 43 ClickBench queries and 11 of the 22 TPC-H queries. `update_charts.py` fills the table above and writes `docs/benchmarks/REAL_WORKLOADS.md`, which lists every query, including the ones SquishDB loses, does not finish or cannot run. SquishDB has the smallest file on all five presets. With its own file format, DuckDB is faster on 71 of the 74 queries that ran. SQLite is faster than SquishDB on one, TPC-H Q16. No query took more than 441 MiB of memory in SquishDB, and that peak was TPC-H Q5. These results are also from `main` after `v0.6.0-alpha.1`. GitHub Actions ran each preset on its own shared Linux runner, so compare the engines within a preset and not the times of two presets.
+SquishDB has no `EXISTS`, no scalar subqueries, and no string or date functions apart from `TIME_BUCKET` and `NOW`, so it cannot run 2 of the 43 ClickBench queries and 11 of the 22 TPC-H queries. `update_charts.py` fills the table above and writes `docs/benchmarks/REAL_WORKLOADS.md`, which lists every query, including the ones SquishDB loses, does not finish or cannot run. SquishDB has the smallest file on all five presets. It is faster than SQLite on all 74 queries that ran. With its own file format, DuckDB is faster on 56 of them, including all of TPC-H and flights, and SquishDB on 18. Seven of the 74 are within 10% of each other. By the geometric mean of the 74 ratios, SquishDB takes 1.45x as long as DuckDB. The widest gap is ClickBench Q33, which takes 5.6x as long. DuckDB also loads the five presets 1.9x to 4.1x faster. No query took more than 286 MiB of memory in SquishDB, and that peak was ClickBench Q40. DuckDB used less memory on five queries, ClickBench Q33, Q34, Q35 and Q40 and TPC-H Q13. These results are also from `main` after `v0.6.0-alpha.1`. GitHub Actions ran each preset on its own shared Linux runner, so compare the engines within a preset and not the times of two presets.
 
 ```bash
 cargo build --release
