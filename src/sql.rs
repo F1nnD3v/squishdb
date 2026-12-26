@@ -5653,6 +5653,34 @@ fn keeps_or_fails(conditions: &[Expr], failed: &mut [bool], es: &EvalSchema, val
     })
 }
 
+/// Calls `probe` for each row on all workers. The joined rows keep the order of `rows`, and the
+/// first error is that of the first part.
+fn join_in_parts<T: Sync>(
+    db: &Database,
+    rows: &[T],
+    failed: &mut [bool],
+    probe: impl Fn(&T, &mut HeldRows, &mut [bool]) -> Result<()> + Sync,
+) -> Result<HeldRows> {
+    let workers = db.pool.worker_count().min(rows.len() / 1024 + 1);
+    let parts: Vec<&[T]> = rows.chunks(rows.len().div_ceil(workers).max(1)).collect();
+    let conditions = failed.len();
+    let parts = db.pool.execute_indexed(&parts, |_, part| -> Result<(HeldRows, Vec<bool>)> {
+        let (mut joined, mut failed) = (HeldRows::new(&db.memory), vec![false; conditions]);
+        for row in *part {
+            probe(row, &mut joined, &mut failed)?;
+        }
+        Ok((joined, failed))
+    });
+    let mut joined = HeldRows::new(&db.memory);
+    for part in parts {
+        let (part, part_failed) = part?;
+        joined.rows.extend(part.rows);
+        joined.held.absorb(part.held);
+        failed.iter_mut().zip(part_failed).for_each(|(failed, part)| *failed |= part);
+    }
+    Ok(joined)
+}
+
 /// Reads the rows of a joined table that `conditions` keep, with only the columns of `keep`, in
 /// that order. Conditions that fail for some row go to `later`, because the join or another
 /// condition may remove that row. The columns that are not in `read` may be NULL.
@@ -6642,8 +6670,8 @@ fn execute_select_with_ctes(
                             ht.entry(h).or_default().push(ri);
                         }
                     }
-                    for (_, lvals) in rows {
-                        if let Some(h) = hash_row_keys(&lvals, &l_idxs) {
+                    joined = join_in_parts(db, &rows, &mut failed, |(_, lvals), joined, failed| {
+                        if let Some(h) = hash_row_keys(lvals, &l_idxs) {
                             if let Some(bucket) = ht.get(&h) {
                                 for &ri in bucket {
                                     let rrow = &right_rows[ri];
@@ -6653,16 +6681,17 @@ fn execute_select_with_ctes(
                                     {
                                         let mut combined =
                                             Vec::with_capacity(left_width + right_width);
-                                        combined.extend_from_slice(&lvals);
+                                        combined.extend_from_slice(lvals);
                                         combined.extend_from_slice(rrow);
-                                        if keeps_or_fails(&residuals, &mut failed, &eval_schema, &combined) {
+                                        if keeps_or_fails(&residuals, failed, &eval_schema, &combined) {
                                             joined.push(combined)?;
                                         }
                                     }
                                 }
                             }
                         }
-                    }
+                        Ok(())
+                    })?;
                 } else {
                     let mut ht: HashMap<u64, Vec<usize>> = HashMap::with_capacity(rows.len());
                     for (li_pos, (_, lvals)) in rows.iter().enumerate() {
@@ -6675,7 +6704,7 @@ fn execute_select_with_ctes(
                     let right_rows;
                     (right_rows, skipped) = load(db, next_ri, Some((&ht, &r_idxs)), next)?;
                     let right_rows = keep_right(right_rows);
-                    for rrow in &right_rows {
+                    joined = join_in_parts(db, &right_rows, &mut failed, |rrow, joined, failed| {
                         if let Some(h) = hash_row_keys(rrow, &r_idxs) {
                             if let Some(bucket) = ht.get(&h) {
                                 for &li_pos in bucket {
@@ -6688,14 +6717,15 @@ fn execute_select_with_ctes(
                                             Vec::with_capacity(left_width + right_width);
                                         combined.extend_from_slice(lvals);
                                         combined.extend_from_slice(rrow);
-                                        if keeps_or_fails(&residuals, &mut failed, &eval_schema, &combined) {
+                                        if keeps_or_fails(&residuals, failed, &eval_schema, &combined) {
                                             joined.push(combined)?;
                                         }
                                     }
                                 }
                             }
                         }
-                    }
+                        Ok(())
+                    })?;
                 }
             } else {
                 plan_notes.push(format!(
@@ -7038,9 +7068,9 @@ fn execute_select_with_ctes(
                     ht.entry(h).or_default().push(ri);
                 }
             }
-            for (_, lvals) in rows {
+            joined = join_in_parts(db, &rows, &mut [], |(_, lvals), joined, _| {
                 let mut matched_any = false;
-                if let Some(h) = hash_row_keys(&lvals, &l_idxs) {
+                if let Some(h) = hash_row_keys(lvals, &l_idxs) {
                     if let Some(bucket) = ht.get(&h) {
                         for &ri in bucket {
                             let rrow = &right_rows[ri];
@@ -7049,7 +7079,7 @@ fn execute_select_with_ctes(
                                 .all(|&(li, r_i)| lvals[li].sql_cmp(&rrow[r_i]) == Ordering::Equal)
                             {
                                 let mut combined = Vec::with_capacity(left_width + right_width);
-                                combined.extend_from_slice(&lvals);
+                                combined.extend_from_slice(lvals);
                                 combined.extend_from_slice(rrow);
                                 let ok = match &residual_on {
                                     Some(on) => keeps_row(on, &eval_schema, &combined, None)?,
@@ -7065,11 +7095,12 @@ fn execute_select_with_ctes(
                 }
                 if !matched_any && join.kind == JoinKind::Left {
                     let mut combined = Vec::with_capacity(left_width + right_width);
-                    combined.extend_from_slice(&lvals);
+                    combined.extend_from_slice(lvals);
                     combined.resize(left_width + right_width, Value::Null);
                     joined.push(combined)?;
                 }
-            }
+                Ok(())
+            })?;
         } else {
             plan_notes.push(format!(
                 "NESTED-LOOP {:?} JOIN '{}' ({} right rows)",
