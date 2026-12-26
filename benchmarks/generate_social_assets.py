@@ -3,6 +3,7 @@ Generates publication-ready PNG visual assets for SquishDB:
   - docs/assets/social-preview.png (1280x640 Open Graph / GitHub Social Preview)
   - docs/assets/storage-comparison.png (2x retina render of docs/charts/storage-comparison.svg)
   - docs/assets/speed-comparison.png (2x retina render of docs/charts/speed-comparison.svg)
+  - docs/assets/real-workloads.png (2x retina render of docs/charts/real-workloads.svg)
 
 All numbers on social-preview.png are read directly from measured benchmark JSON files:
   - benchmarks/v2_results.json
@@ -23,7 +24,7 @@ import tempfile
 import xml.etree.ElementTree as ET
 
 from result_check import require_verified
-from update_charts import load_throughput, warm
+from update_charts import load_throughput, measured_note, warm
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BENCH_DIR = os.path.join(ROOT, "benchmarks")
@@ -407,18 +408,6 @@ def build_social_preview_html(v2: dict, industry: dict, tp: dict) -> str:
     color: #f0f6fc;
   }}
 
-  .version-tag {{
-    font-family: 'Cascadia Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-    font-size: 14px;
-    font-weight: 600;
-    color: #8b949e;
-    background: #161b22;
-    border: 1px solid #30363d;
-    border-radius: 6px;
-    padding: 4px 9px;
-    transform: translateY(-6px);
-  }}
-
   .subtitle {{
     font-size: 24px;
     font-weight: 400;
@@ -719,7 +708,6 @@ def build_social_preview_html(v2: dict, industry: dict, tp: dict) -> str:
 
       <div class="title-row">
         <h1>SquishDB</h1>
-        <span class="version-tag">v0.5</span>
       </div>
 
       <p class="subtitle">Single-file embedded SQL database in Rust</p>
@@ -736,6 +724,7 @@ def build_social_preview_html(v2: dict, industry: dict, tp: dict) -> str:
         <span class="footer-sep"></span>
         <span>MIT License</span>
       </div>
+      <div class="footer-meta" style="margin-top: 8px;">{measured_note(v2["run"], tp["run"])}</div>
     </div>
 
     <div class="right">
@@ -839,11 +828,16 @@ def main():
     speed_out = os.path.join(ASSETS_DIR, "speed-comparison.png")
     spw, sph, spb = render_svg_chart_to_png(browser, speed_svg, speed_out, scale=2)
 
+    real_svg = os.path.join(CHARTS_DIR, "real-workloads.svg")
+    real_out = os.path.join(ASSETS_DIR, "real-workloads.png")
+    rw, rh, rb = render_svg_chart_to_png(browser, real_svg, real_out, scale=2)
+
     print(f"Renderer: {browser}")
     print(f"Benchmarks: {bench_dir}")
     print(f"  {os.path.relpath(social_out, ROOT)}: {sw}x{sh} px, {sb:,} bytes")
     print(f"  {os.path.relpath(storage_out, ROOT)}: {stw}x{sth} px, {stb:,} bytes")
     print(f"  {os.path.relpath(speed_out, ROOT)}: {spw}x{sph} px, {spb:,} bytes")
+    print(f"  {os.path.relpath(real_out, ROOT)}: {rw}x{rh} px, {rb:,} bytes")
 
 
 if __name__ == "__main__":
