@@ -84,6 +84,42 @@ class ResultTests(unittest.TestCase):
             self.check([("a", 1), ("b", 1)], [("b", 1), ("a", 1)], ordered=True)
 
 
+class ChartTests(unittest.TestCase):
+    def test_queries_without_some_times_keep_their_notes_inside_the_chart(self):
+        """The times are fixed, so the positions do not depend on the machine."""
+        def query(name, **times):
+            return {"name": name, "kind": "filter",
+                    "status": {e: "verified" if e in times else "out of memory" for e in ("squishdb", "sqlite", "duckdb")},
+                    "latency": {"engines": {e: {"warm_query_ms": latency.series([ms])} for e, ms in times.items()}}}
+
+        # The first query puts the 1x line close to the right end of the plot.
+        queries = [query("lost", squishdb=50.0, sqlite=0.05, duckdb=0.05), query("no SquishDB", sqlite=1.0, duckdb=1.0),
+                   query("only SquishDB", squishdb=1.0), query("only SQLite", sqlite=1.0), query("only DuckDB", duckdb=1.0),
+                   query("no SQLite", squishdb=1.0, duckdb=0.5), query("no DuckDB", squishdb=1.0, sqlite=0.5),
+                   query("none")]
+        report = {"run": {"commit": "0123456789abcdef"}, "queries": queries,
+                  "dataset": {"data_kind": "real", "tables": [{"rows": 1}]}}
+        with tempfile.TemporaryDirectory() as out, mock.patch.object(update_charts, "CHARTS_DIR", out):
+            update_charts.generate_real_svg({"flights": (None, report)})
+            root = ET.parse(os.path.join(out, "real-workloads.svg")).getroot()
+        svg = "{http://www.w3.org/2000/svg}"
+        rows = root.findall(f"{svg}g")
+        self.assertEqual(len(rows), len(queries))
+        for q, row in zip(queries, rows):
+            marks = [t for t in ("circle", "path") if row.find(svg + t) is not None]
+            times = q["latency"]["engines"]
+            self.assertEqual(marks, [t for t, e in (("circle", "sqlite"), ("path", "duckdb"))
+                                     if e in times and "squishdb" in times], q["name"])
+            note = row.findall(f"{svg}text")[1]
+            self.assertGreaterEqual(float(note.get("x")), 516, q["name"])
+            if len(times) > 1:
+                self.assertLessEqual(float(note.get("x")) + 5.6 * len(note.text), 760, q["name"])
+        text = " ".join(root.itertext())
+        # Nobody wins the query that no engine finished.
+        self.assertIn("SquishDB is faster on 2 queries, SQLite on 4", text)
+        self.assertIn("SquishDB is faster on 2 queries, DuckDB on 4", text)
+
+
 @unittest.skipUnless(READY, "needs target/release/squishdb, pyarrow and duckdb")
 class RealWorldTests(unittest.TestCase):
     def setUp(self):

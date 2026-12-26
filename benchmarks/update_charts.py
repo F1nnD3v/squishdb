@@ -537,9 +537,11 @@ def generate_real_svg(reports):
                     cx = x(plot, marks["duckdb"])
                     rows.append(f'  <path class="duckdb" d="M{cx} {mid - 5}l5 5l-5 5l-5 -5z" />')
                 if notes:
-                    # The note goes after the last mark, or between the last two if the plot ends too soon.
+                    # The note goes after the last mark, or further left if the plot ends too soon.
+                    # shortcut: a note has room for about 38 characters, use two lines if several engines fail.
                     note = ", ".join(notes)
-                    start = at[-1] if at[-1] + 5.6 * len(note) + 8 < plot + plot_width else at[-2]
+                    room = plot + plot_width - 5.6 * len(note) - 8
+                    start = at[-1] if at[-1] < room else max(plot, min(at[-2:][0], room))
                     rows.append(f'  <text class="note" x="{start + 8:.1f}" y="{mid + 3.5}">{note}</text>')
                 rows.append("  </g>")
                 y += pitch
@@ -561,8 +563,8 @@ def generate_real_svg(reports):
         out.append(f'  <text class="sub" x="{one - 6}" y="{top - 26}" text-anchor="end">faster</text>\n'
                    f'  <text class="sub" x="{one + 6}" y="{top - 26}">slower than SquishDB</text>')
         out += rows
-    wins = {e: int(count_faster(ran, e).split()[0]) for e in ("sqlite", "duckdb")}
-    legend = [f"SquishDB is faster on {wins[e]} queries, {REAL_ENGINES[e]} on {len(ran) - wins[e]}" for e in wins]
+    wins = {e: [int(n) for n in count_faster(ran, e).split(" of ")] for e in ("sqlite", "duckdb")}
+    legend = [f"SquishDB is faster on {won} queries, {REAL_ENGINES[e]} on {compared - won}" for e, (won, compared) in wins.items()]
     height = end + 40
     svg = f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 {height}" width="760" height="{height}" role="img" aria-label="Times of {len(ran)} queries relative to SquishDB. SQLite: {legend[0]}. DuckDB: {legend[1]}.">
   <defs>
