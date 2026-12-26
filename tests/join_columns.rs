@@ -370,6 +370,53 @@ fn the_next_join_keeps_the_order_of_the_rows() {
     }
 }
 
+/// A join on several workers returns the rows and errors of a join on one, in the same order.
+#[test]
+fn the_number_of_workers_does_not_change_a_join() {
+    let open = |workers: usize, memory_limit: Option<usize>| {
+        let file = format!("squishdb_join_columns_workers_{workers}_{}_{}.sqdb", memory_limit.is_some(), std::process::id());
+        let file = TempDb(std::env::temp_dir().join(file));
+        let opts = DbOptions { page_rows: 256, parallel_workers: workers, memory_limit, ..Default::default() };
+        let mut db = Database::open_with_options(&file.0, opts).unwrap();
+        db.execute("CREATE TABLE a (id INTEGER, k INTEGER, big INTEGER); CREATE TABLE b (id INTEGER, k REAL, s TEXT)").unwrap();
+        let null = |i: i64, v| if i % 31 == 0 { Value::Null } else { v };
+        // Only the last part of `a` has a value that overflows.
+        let big = |i: i64| if i == 5990 { i64::MAX } else { i };
+        let a = |i: i64| vec![Value::Integer(i), null(i, Value::Integer(i * 7919 % 2003)), Value::Integer(big(i))];
+        let b = |i: i64| vec![Value::Integer(i), null(i, Value::Real((i * 31 % 2503) as f64)), Value::Text(format!("s{}", i % 9))];
+        db.bulk_insert("a", (0..6000).map(a).collect()).unwrap();
+        db.bulk_insert("b", (0..5000).map(b).collect()).unwrap();
+        db.execute("DELETE FROM a WHERE id BETWEEN 700 AND 900; INSERT INTO a VALUES (6000, 3, 1), (6001, 4, 1)").unwrap();
+        (db, file)
+    };
+    let (mut one, _one) = open(1, None);
+    let (mut many, _many) = open(4, None);
+    let (mut filled, mut failed) = (0, 0);
+    for join in ["a JOIN b ON a.k = b.k", "b JOIN a ON a.k = b.k AND a.id < 5995", "a LEFT JOIN b ON a.k = b.k", "b LEFT JOIN a ON a.k = b.k"] {
+        for more in [
+            "", " AND a.id + b.id > 3000", " AND a.big * 2 + b.id > 0", " AND a.big * 2 + b.id > 0 AND a.id <> 5990",
+            " AND b.s < 's5' AND a.id * b.id > 90000",
+        ] {
+            for filter in ["", " WHERE a.id <> 5990", " WHERE b.id > 100"] {
+                let sql = format!("SELECT a.id, a.k, b.id, b.s FROM {join}{more}{filter}");
+                let (got, want) = (run(&mut many, &sql), run(&mut one, &sql));
+                assert_eq!(format!("{got:?}"), format!("{want:?}"), "{sql}");
+                match want {
+                    Ok((_, rows)) => filled += usize::from(rows.len() > 2000),
+                    Err(err) => {
+                        assert!(err.contains("integer overflow"), "{sql}: {err}");
+                        failed += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert!(filled > 20 && failed > 3, "{filled} filled, {failed} failed");
+    let (mut small, _small) = open(4, Some(2 << 20));
+    let err = run(&mut small, "SELECT COUNT(*) FROM a JOIN b ON a.k = b.k JOIN a AS c ON c.k = b.k").unwrap_err();
+    assert!(err.contains("memory_limit"), "{err}");
+}
+
 /// The join takes conditions for each side out of an `OR`. It does not look into a `CASE`.
 #[test]
 fn an_or_over_both_sides_keeps_its_rows() {
