@@ -1,4 +1,4 @@
-//! Aggregates over inner joins, which `src/join_columns.rs` runs over columns.
+//! Aggregates over joins, which `src/join_columns.rs` runs over columns.
 //!
 //! `SELECT DISTINCT` always takes the row path and joins the tables in the same order, so it is the
 //! reference. Every query here names its group keys, so DISTINCT removes no row. Results must match
@@ -200,6 +200,82 @@ fn other_values_and_errors_match() {
         db.execute("DELETE FROM one").unwrap();
         assert_eq!(check(&mut db, "SELECT COUNT(*), SUM(r), MIN(u) FROM f JOIN one ON a = one.id"), Some(1));
         assert_eq!(check(&mut db, "SELECT g, COUNT(*) FROM f JOIN one ON a = one.id GROUP BY g"), Some(0));
+    }
+}
+
+const LEFT_JOINS: &[&str] = &[
+    "f LEFT JOIN one ON f.a = one.id",
+    "one LEFT JOIN f ON one.id = f.a",
+    "one LEFT JOIN f ON one.id = f.a AND f.b = one.g AND f.u LIKE '%7%'",
+    "two LEFT JOIN f ON two.y = f.b AND f.id < 900 AND f.d <> 'a'",
+    "one LEFT JOIN few ON few.k = one.g AND few.t = 'x'",
+    "few LEFT JOIN one ON one.g = few.k",
+    "f LEFT JOIN two ON two.x = f.b AND two.y > 1000",
+    "two LEFT JOIN one ON two.x = one.id",
+];
+
+#[test]
+fn left_joins_match_rows() {
+    for workers in [1, 4] {
+        let (mut db, _file) = open("left", workers);
+        tables(&mut db);
+        for step in ["", "BEGIN; DELETE FROM f WHERE b = 4; UPDATE one SET g = 3 WHERE id < 40; INSERT INTO few VALUES (3, 0.1, 'tx')", "ROLLBACK", "CHECKPOINT"] {
+            db.execute(step).unwrap();
+            for join in LEFT_JOINS {
+                let mut sides = vec![("f", "f.d", "f.r"), ("one", "one.name", "one.price"), ("two", "two.label", "two.w"), ("few", "few.t", "few.r")];
+                sides.retain(|(table, ..)| join.split([' ', '.']).any(|word| word == *table));
+                if !join.starts_with(sides[0].0) {
+                    sides.swap(0, 1);
+                }
+                let ((_, left_text, left_real), (_, right_text, right_real)) = (sides[0], sides[1]);
+                for filter in ["", " WHERE {l} > 0.5", " WHERE {r} IS NULL", " WHERE {l} > 0.5 AND ({r} > 1 OR {r} IS NULL)", " WHERE {l} < -1e301"] {
+                    let filter = filter.replace("{l}", left_real).replace("{r}", right_real);
+                    for sql in [
+                        format!("SELECT COUNT(*), COUNT({right_real}), SUM({right_real}), AVG({left_real}), MIN({right_text}), MAX({left_text}) FROM {join}{filter}"),
+                        format!("SELECT {right_text}, COUNT(*), SUM({right_real} * {left_real}), COUNT(DISTINCT {left_text}) FROM {join}{filter} GROUP BY {right_text}"),
+                        format!("SELECT {right_real}, {left_text}, COUNT({right_text}) AS c FROM {join}{filter} GROUP BY {left_text}, {right_real} ORDER BY c DESC LIMIT 9"),
+                    ] {
+                        let some = check(&mut db, &sql).is_some_and(|rows| rows > 0);
+                        assert!(some || filter.contains("WHERE"), "{sql}");
+                        assert!(is_columnar(&mut db, &sql), "{sql}");
+                    }
+                }
+            }
+        }
+        for (sql, columnar) in [
+            ("SELECT c, COUNT(*) FROM (SELECT one.id, COUNT(f.id) AS c FROM one LEFT JOIN f ON one.id = f.a GROUP BY one.id) AS s GROUP BY c", false),
+            ("SELECT x.id, SUM(y.id), MAX(raw) FROM one AS x LEFT JOIN (SELECT id, g FROM one) AS y ON x.id = y.g GROUP BY x.id", false),
+            ("SELECT x.id, SUM(y.id), MAX(y.raw) FROM one AS x LEFT JOIN one AS y ON x.id = y.g GROUP BY x.id", true),
+            ("SELECT SUM(late), MAX(gap), MIN(raw) FROM one LEFT JOIN f ON a = one.id AND f.id > 1990", true),
+            ("SELECT COUNT(*) FROM few LEFT JOIN one ON few.k = one.id WHERE 1 = 1", true),
+            ("SELECT COUNT(*) FROM few LEFT JOIN one ON few.k = one.id AND 1 = 0", false),
+            ("SELECT COUNT(*) FROM few LEFT JOIN one ON few.k = one.id AND few.t = 'x'", false),
+            ("SELECT COUNT(*) FROM few LEFT JOIN one ON few.k < one.id", false),
+            ("SELECT COUNT(*) FROM f LEFT JOIN one ON f.r = one.price", false),
+            ("SELECT COUNT(*) FROM f LEFT JOIN one ON f.a = one.id LEFT JOIN few ON few.k = one.g", false),
+            ("SELECT COUNT(*) FROM f LEFT JOIN one ON f.a = one.id JOIN few ON few.k = one.g", false),
+            ("SELECT SUM(f.big + 10) FROM one LEFT JOIN f ON f.a = one.id AND f.big + 10 < 100 AND f.id <> 1999", false),
+        ] {
+            assert!(check(&mut db, sql).is_some_and(|rows| rows > 0), "{sql}");
+            assert_eq!(is_columnar(&mut db, sql), columnar, "{sql}");
+        }
+        db.execute("UPDATE f SET a = 3 WHERE id = 1999").unwrap();
+        for sql in [
+            "SELECT SUM(big) FROM f LEFT JOIN one ON a = one.id",
+            "SELECT COUNT(*) FROM one LEFT JOIN f ON a = one.id AND f.big + 10 > 0",
+            "SELECT COUNT(*) FROM one LEFT JOIN f ON a = one.id WHERE f.big + 10 > 0",
+            "SELECT COUNT(*) FROM f LEFT JOIN one ON a = one.id WHERE f.big + 10 > 0",
+            "SELECT SUM(id) FROM f LEFT JOIN one ON a = one.id",
+            "SELECT COUNT(*) FROM f LEFT JOIN one ON a = one.id WHERE missing = 1",
+            "SELECT COUNT(*) FROM f LEFT JOIN f ON a = id",
+        ] {
+            assert_eq!(check(&mut db, sql), None, "{sql}");
+        }
+        // Each side without rows.
+        db.execute("DELETE FROM one").unwrap();
+        assert_eq!(check(&mut db, "SELECT u, COUNT(*), COUNT(g), MAX(name) FROM f LEFT JOIN one ON a = one.id GROUP BY u"), Some(1155));
+        assert_eq!(check(&mut db, "SELECT COUNT(*), SUM(r) FROM one LEFT JOIN f ON a = one.id"), Some(1));
+        assert_eq!(check(&mut db, "SELECT name, COUNT(*) FROM one LEFT JOIN f ON a = one.id GROUP BY name"), Some(0));
     }
 }
 

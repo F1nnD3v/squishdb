@@ -418,6 +418,34 @@ impl ColumnVector {
         self.len() == 0
     }
 
+    /// Adds a row with NULL.
+    pub(crate) fn push_null(&mut self) {
+        let len = self.len();
+        let valid = match self {
+            ColumnVector::Int64 { data, valid } => {
+                data.push(0);
+                valid
+            }
+            ColumnVector::Float64 { data, valid } => {
+                data.push(0.0);
+                valid
+            }
+            ColumnVector::DictText { codes, valid, .. } => {
+                codes.push(0);
+                valid
+            }
+            ColumnVector::Text { data, valid } => {
+                data.push_empty();
+                valid
+            }
+            ColumnVector::Blob { data, valid } => {
+                data.push(Vec::new());
+                valid
+            }
+        };
+        valid.get_or_insert_with(|| vec![true; len]).push(false);
+    }
+
     #[inline]
     pub fn is_valid(&self, row: usize) -> bool {
         match self {

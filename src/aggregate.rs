@@ -1701,6 +1701,18 @@ where
     output(db, sel, &plan, compiled, &groups).map(Some)
 }
 
+/// The columns that `aggregate_join` reads, or `None` if the row path has to run the query.
+pub(crate) fn columns_after_join(
+    db: &Database,
+    sel: &SelectStmt,
+    schema: &TableSchema,
+    names: &EvalSchema,
+    filter: Option<&Expr>,
+) -> Result<Option<Vec<bool>>> {
+    let Some(mut plan) = Plan::for_join(db, schema, names, filter)? else { return Ok(None) };
+    Ok(compile(db, &mut plan, sel, names, "")?.map(|_| plan.needed))
+}
+
 /// The labels and rows of the result.
 fn output(
     db: &Database,
