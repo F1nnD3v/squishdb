@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::io::{Read, Write};
 
 use brotli::enc::BrotliEncoderParams;
+use brotli::{BrotliDecompressStream, BrotliResult, BrotliState, HeapAlloc, HuffmanCode};
 use flate2::read::DeflateDecoder;
 use flate2::write::DeflateEncoder;
 use flate2::Compression as FlateLevel;
@@ -337,6 +338,120 @@ pub fn compress_bytes(raw: &[u8], profile: CompressionProfile) -> Result<(Compre
     }
 }
 
+/// First output buffer for a length that a damaged file may have made up.
+const MAX_FIRST_OUTPUT: usize = 16 * 1024 * 1024;
+
+/// Brotli decoder that writes to the caller's buffer and can stop between two slices of input.
+struct BrotliStream(Box<BrotliState<HeapAlloc<u8>, HeapAlloc<u32>, HeapAlloc<HuffmanCode>>>);
+
+impl BrotliStream {
+    fn new() -> Self {
+        BrotliStream(Box::new(BrotliState::new(
+            HeapAlloc::new(0),
+            HeapAlloc::new(0),
+            HeapAlloc::new(HuffmanCode::default()),
+        )))
+    }
+
+    /// Decodes `input` from `*read` into `out` from `*written` and moves both.
+    fn decode(&mut self, input: &[u8], read: &mut usize, out: &mut [u8], written: &mut usize) -> Result<BrotliResult> {
+        let (mut available_in, mut available_out) = (input.len() - *read, out.len() - *written);
+        let res = BrotliDecompressStream(
+            &mut available_in,
+            read,
+            input,
+            &mut available_out,
+            written,
+            out,
+            &mut 0,
+            &mut self.0,
+        );
+        match res {
+            BrotliResult::ResultFailure => Err(Error::Corruption("Invalid Brotli data".into())),
+            other => Ok(other),
+        }
+    }
+}
+
+fn decompress_brotli(data: &[u8], expected_len: usize) -> Result<Vec<u8>> {
+    let mut stream = BrotliStream::new();
+    let mut out = vec![0u8; expected_len.min(MAX_FIRST_OUTPUT)];
+    let (mut read, mut written) = (0, 0);
+    loop {
+        match stream.decode(data, &mut read, &mut out, &mut written)? {
+            BrotliResult::ResultSuccess if written == expected_len => {
+                out.truncate(written);
+                return Ok(out);
+            }
+            // One more byte than expected is enough to tell that the length is wrong.
+            BrotliResult::NeedsMoreOutput if written <= expected_len => {
+                out.resize((written * 2).clamp(1, expected_len.saturating_add(1)), 0);
+            }
+            _ => {
+                return Err(Error::Corruption(format!(
+                    "Brotli decompressed length mismatch: expected {}, got {}",
+                    expected_len, written
+                )))
+            }
+        }
+    }
+}
+
+/// A stored chunk that decompresses as far as its reader needs.
+pub(crate) struct ChunkReader {
+    stored: Vec<u8>,
+    read: usize,
+    /// `None` once `raw` is complete.
+    stream: Option<BrotliStream>,
+    raw: Vec<u8>,
+    written: usize,
+}
+
+impl ChunkReader {
+    /// A good first `step` for `read_more`.
+    pub const STEP: usize = 8 * 1024;
+
+    /// The caller has checked the CRC32 of `stored`.
+    pub fn new(stored: Vec<u8>, algo: CompressionAlgo, raw_len: usize) -> Result<Self> {
+        let in_steps = algo == CompressionAlgo::Brotli && raw_len <= MAX_FIRST_OUTPUT;
+        let (stream, raw) = if in_steps {
+            (Some(BrotliStream::new()), vec![0u8; raw_len])
+        } else {
+            (None, decompress_bytes(&stored, algo, raw_len)?)
+        };
+        let written = if in_steps { 0 } else { raw_len };
+        Ok(ChunkReader { stored, read: 0, stream, raw, written })
+    }
+
+    pub fn raw_len(&self) -> usize {
+        self.raw.len()
+    }
+
+    /// The decompressed bytes so far.
+    pub fn bytes(&self) -> &[u8] {
+        &self.raw[..self.written]
+    }
+
+    /// Decompresses the next `step` stored bytes. Returns `false` if everything was there already.
+    pub fn read_more(&mut self, step: usize) -> Result<bool> {
+        let Some(stream) = &mut self.stream else { return Ok(false) };
+        let end = self.stored.len().min(self.read.saturating_add(step));
+        let res = stream.decode(&self.stored[..end], &mut self.read, &mut self.raw, &mut self.written)?;
+        match res {
+            BrotliResult::ResultSuccess if self.written == self.raw.len() => self.stream = None,
+            BrotliResult::NeedsMoreInput if end < self.stored.len() => {}
+            _ => {
+                return Err(Error::Corruption(format!(
+                    "Brotli decompressed length mismatch: expected {}, got {}",
+                    self.raw.len(),
+                    self.written
+                )))
+            }
+        }
+        Ok(true)
+    }
+}
+
 pub fn decompress_bytes_cow<'a>(
     data: &'a [u8],
     algo: CompressionAlgo,
@@ -354,7 +469,7 @@ pub fn decompress_bytes_cow<'a>(
             Ok(Cow::Borrowed(data))
         }
         CompressionAlgo::Deflate => {
-            let cap = expected_len.min(16 * 1024 * 1024);
+            let cap = expected_len.min(MAX_FIRST_OUTPUT);
             let mut dec = DeflateDecoder::new(data).take((expected_len as u64).saturating_add(1));
             let mut out = Vec::with_capacity(cap);
             dec.read_to_end(&mut out)?;
@@ -368,19 +483,7 @@ pub fn decompress_bytes_cow<'a>(
             Ok(Cow::Owned(out))
         }
         CompressionAlgo::Brotli => {
-            let cap = expected_len.min(16 * 1024 * 1024);
-            let mut dec = brotli::Decompressor::new(data, 4096)
-                .take((expected_len as u64).saturating_add(1));
-            let mut out = Vec::with_capacity(cap);
-            dec.read_to_end(&mut out)?;
-            if out.len() != expected_len {
-                return Err(Error::Corruption(format!(
-                    "Brotli decompressed length mismatch: expected {}, got {}",
-                    expected_len,
-                    out.len()
-                )));
-            }
-            Ok(Cow::Owned(out))
+            Ok(Cow::Owned(decompress_brotli(data, expected_len)?))
         }
     }
 }
@@ -687,4 +790,24 @@ pub fn decode_pax_page(
     }
 
     Ok(rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn brotli_needs_the_exact_length() {
+        for len in [32usize, 5000, 300_000, MAX_FIRST_OUTPUT + 70_000] {
+            let raw: Vec<u8> = (0..len).map(|i| (i / 7 % 251) as u8).collect();
+            let (algo, stored) = compress_bytes(&raw, CompressionProfile::Balanced).unwrap();
+            assert!(algo == CompressionAlgo::Brotli);
+            assert!(decompress_bytes(&stored, algo, len).unwrap() == raw);
+            for wrong in [0, 1, len - 1, len + 1, len * 3] {
+                assert!(decompress_bytes(&stored, algo, wrong).is_err(), "{wrong} for {len}");
+            }
+            assert!(decompress_bytes(&stored[..stored.len() / 2], algo, len).is_err());
+            assert!(decompress_bytes(&[], algo, len).is_err());
+        }
+    }
 }

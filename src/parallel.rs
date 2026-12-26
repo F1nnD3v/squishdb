@@ -1,6 +1,6 @@
 use std::any::Any;
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 
 type Job = Box<dyn FnOnce() + Send + 'static>;
@@ -36,7 +36,8 @@ impl Drop for WaitGuard {
 /// parallel PAX page compression, and parallel index builds.
 pub struct ParallelPool {
     state: Arc<(Mutex<PoolState>, Condvar)>,
-    workers: Vec<JoinHandle<()>>,
+    /// Started by the first parallel job, so that opening a file for a point lookup starts none.
+    workers: OnceLock<Vec<JoinHandle<()>>>,
     num_threads: usize,
 }
 
@@ -59,27 +60,29 @@ impl ParallelPool {
             Condvar::new(),
         ));
 
-        let mut workers = Vec::with_capacity(num_threads.saturating_sub(1));
-        if num_threads > 1 {
-            // Leader thread participates too, so spawn num_threads - 1 background workers.
-            for idx in 0..(num_threads - 1) {
-                let st = Arc::clone(&state);
-                match thread::Builder::new()
-                    .name(format!("squishdb-worker-{}", idx))
-                    .spawn(move || worker_loop(st))
-                {
-                    Ok(handle) => workers.push(handle),
-                    Err(_) => break, // Fall back gracefully to fewer workers under OS thread limits.
-                }
-            }
-        }
-        let actual_threads = 1 + workers.len();
-
         ParallelPool {
             state,
-            workers,
-            num_threads: actual_threads,
+            workers: OnceLock::new(),
+            num_threads,
         }
+    }
+
+    /// Starts the workers if needed and returns the number of threads, with the calling one.
+    fn start(&self) -> usize {
+        let workers = self.workers.get_or_init(|| {
+            // Leader thread participates too, so spawn num_threads - 1 background workers.
+            // Under OS thread limits the pool falls back to the workers that did start.
+            (1..self.num_threads)
+                .map_while(|idx| {
+                    let st = Arc::clone(&self.state);
+                    thread::Builder::new()
+                        .name(format!("squishdb-worker-{}", idx - 1))
+                        .spawn(move || worker_loop(st))
+                        .ok()
+                })
+                .collect()
+        });
+        1 + workers.len()
     }
 
     #[inline]
@@ -99,7 +102,8 @@ impl ParallelPool {
         if items.is_empty() {
             return Vec::new();
         }
-        if self.num_threads <= 1 || items.len() <= 1 {
+        let threads = if items.len() <= 1 { 1 } else { self.start() };
+        if threads <= 1 {
             return items
                 .iter()
                 .enumerate()
@@ -108,7 +112,7 @@ impl ParallelPool {
         }
 
         let n = items.len();
-        let workers = self.num_threads.min(n);
+        let workers = threads.min(n);
         let base = n / workers;
         let rem = n % workers;
         let num_chunks = workers;
@@ -263,8 +267,24 @@ impl Drop for ParallelPool {
             st.shutdown = true;
             cvar.notify_all();
         }
-        for h in self.workers.drain(..) {
+        for h in self.workers.take().into_iter().flatten() {
             let _ = h.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_first_parallel_job_starts_the_workers() {
+        let pool = ParallelPool::new(4);
+        assert_eq!(pool.worker_count(), 4);
+        assert_eq!(pool.execute_indexed(&[7], |i, x| i + x), [7]);
+        assert!(pool.workers.get().is_none());
+        let items: Vec<usize> = (0..100).collect();
+        assert_eq!(pool.execute_indexed(&items, |_, x| x * 2), items.iter().map(|x| x * 2).collect::<Vec<_>>());
+        assert_eq!(pool.workers.get().unwrap().len(), 3);
     }
 }

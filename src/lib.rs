@@ -2805,26 +2805,10 @@ impl Database {
             for b_i in cand_blocks {
                 let bmeta = &ix.btree_blocks[b_i];
                 held.add("The index lookup", || 4 * bmeta.entry_count as usize)?;
-                if let Some(cached) = index_cache.get_btree(bmeta.offset) {
-                    IndexEntry::search_btree_slice(
-                        cached,
-                        spec,
-                        &ix.desc,
-                        &ix.removed_pages,
-                        &mut by_page,
-                    );
-                } else {
-                    blocks_read += 1;
-                    let decoded = storage.read_btree_index_block(bmeta)?;
-                    IndexEntry::search_btree_slice(
-                        &decoded,
-                        spec,
-                        &ix.desc,
-                        &ix.removed_pages,
-                        &mut by_page,
-                    );
-                    index_cache.insert_btree(bmeta.offset, decoded);
-                }
+                let (block, missed) = index_cache
+                    .get_or_load_btree(bmeta.offset, || storage.open_btree_index_block(bmeta))?;
+                blocks_read += usize::from(missed);
+                block.search(spec, &ix.desc, &ix.removed_pages, &mut by_page)?;
             }
         }
         for slots in by_page.values_mut() {
