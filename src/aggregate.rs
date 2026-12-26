@@ -519,6 +519,13 @@ impl<T: Reuse> Operand<'_, T> {
         }
     }
 
+    fn at(&self, row: usize) -> T {
+        match self {
+            Operand::Rows(v) => v[row],
+            Operand::Const(x) => *x,
+        }
+    }
+
     fn give(self, buffers: &Buffers) {
         if let Operand::Rows(Cow::Owned(v)) = self {
             buffers.give(v);
@@ -553,6 +560,15 @@ impl<T: Reuse> Operand<'_, T> {
 enum Numbers<'a> {
     Int(Operand<'a, i64>),
     Real(Operand<'a, f64>),
+}
+
+impl Numbers<'_> {
+    fn value(&self, row: usize) -> Value {
+        match self {
+            Numbers::Int(v) => Value::Integer(v.at(row)),
+            Numbers::Real(v) => Value::Real(v.at(row)),
+        }
+    }
 }
 
 /// One flag per row, or `None` if every row has a value.
@@ -765,7 +781,49 @@ impl Plan<'_> {
                 _ => {}
             }
         }
+        if let Expr::Binary { left, op, right } = expr {
+            if is_comparison(*op) && self.compare(left, *op, right, batch, &mut sel)? {
+                return Ok(sel);
+            }
+        }
         self.filter_rows(expr, batch, sel)
+    }
+
+    /// Keeps the rows of `sel` for which the comparison of two numbers is true. False, with `sel` as
+    /// it was, if `numbers` cannot compute one of them.
+    fn compare(
+        &self,
+        left: &Expr,
+        op: BinOp,
+        right: &Expr,
+        batch: &ColumnBatch,
+        sel: &mut Vec<usize>,
+    ) -> Result<bool> {
+        let Some((a, a_valid)) = self.numbers(left, batch)? else { return Ok(false) };
+        let Some((b, b_valid)) = self.numbers(right, batch)? else { return Ok(false) };
+        let has_value = |row: usize| {
+            a_valid.as_ref().map_or(true, |valid| valid[row]) && b_valid.as_ref().map_or(true, |valid| valid[row])
+        };
+        if let (Numbers::Int(a), Numbers::Int(b)) = (&a, &b) {
+            let mut keep = |test: fn(&i64, &i64) -> bool| sel.retain(|&row| has_value(row) && test(&a.at(row), &b.at(row)));
+            match op {
+                BinOp::Eq => keep(i64::eq),
+                BinOp::Ne => keep(i64::ne),
+                BinOp::Lt => keep(i64::lt),
+                BinOp::Le => keep(i64::le),
+                BinOp::Gt => keep(i64::gt),
+                _ => keep(i64::ge),
+            }
+        } else {
+            sel.retain(|&row| has_value(row) && cmp_matches(op, &a.value(row), &b.value(row)));
+        }
+        for numbers in [a, b] {
+            match numbers {
+                Numbers::Int(v) => v.give(&self.buffers),
+                Numbers::Real(v) => v.give(&self.buffers),
+            }
+        }
+        Ok(true)
     }
 
     fn filter_rows(
