@@ -73,7 +73,7 @@ use crate::sql::{
     ColumnPredicates, EvalSchema, Expr,
 };
 use crate::storage::{
-    read_pax_batch_from_file, read_pax_page_from_file, Catalog, StorageFile, TableEntry,
+    read_pax_page_from_file, Catalog, PageReader, StorageFile, TableEntry,
     FORMAT_VERSION,
 };
 use crate::types::{
@@ -95,7 +95,8 @@ pub struct DbOptions {
     pub auto_checkpoint_rows: usize,
     /// Number of decoded PAX pages kept in the in-memory LRU cache.
     /// Point lookups cache decoded columns instead, up to 8 columns or 1 MiB per page of this number,
-    /// whichever is more.
+    /// whichever is more. Scans that use columns keep up to 1 MiB per page of this number in
+    /// decompressed column chunks.
     pub cache_pages: usize,
     /// Number of decoded on-disk index leaf blocks kept in the LRU index cache.
     pub index_cache_blocks: usize,
@@ -4281,7 +4282,7 @@ impl Database {
                 candidate_indices.iter().map(|&p_i| batch_bytes(p_i)).max().unwrap_or(0)
             });
             metrics.parallel_workers = eff_workers;
-            let path = self.path.clone();
+            let (path, cache) = (&self.path, &self.cache);
             let pages_ref = &pages;
             let cand_ref = &candidate_indices;
             let schema_ref = &schema;
@@ -4298,20 +4299,14 @@ impl Database {
                         return Ok((local, held));
                     }
                     let end = (start + chunk).min(cand_ref.len());
-                    let mut f = File::open(&path)?;
+                    let mut reader = PageReader::new(path, cache);
                     for &p_i in &cand_ref[start..end] {
                         if stop.load(std::sync::atomic::Ordering::Relaxed) {
                             break;
                         }
                         let page_meta = &pages_ref[p_i];
                         page_held.set(&what, || batch_bytes(p_i))?;
-                        let batch = read_pax_batch_from_file(
-                            &mut f,
-                            schema_ref,
-                            page_meta,
-                            needed_cols,
-                            false,
-                        )?;
+                        let batch = reader.batch(schema_ref, page_meta, needed_cols, false)?;
                         local.ingest_batch(&batch, &page_meta.deleted_slots, vec_filter)?;
                         if local.multi_len() > limit {
                             stop.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -4759,7 +4754,7 @@ impl Database {
             });
             metrics.parallel_workers = eff_workers;
             metrics.pages_scanned = candidate_pages.len();
-            let path = self.path.clone();
+            let (path, cache) = (&self.path, &self.cache);
             let pages_ref = &pages;
             let cand_ref = &candidate_pages;
             let schema_ref = &schema;
@@ -4775,7 +4770,7 @@ impl Database {
                         return Ok((Vec::new(), held));
                     }
                     let end = (start + chunk).min(cand_ref.len());
-                    let mut f = File::open(&path)?;
+                    let mut reader = PageReader::new(path, cache);
                     let mut local = Vec::new();
                     for &(p_i, _) in &cand_ref[start..end] {
                         let page_meta = &pages_ref[p_i];
@@ -4789,11 +4784,11 @@ impl Database {
                                 schema_ref,
                                 page_meta,
                                 needed_cols,
-                                |cols, rowids| read_pax_batch_from_file(&mut f, schema_ref, page_meta, cols, rowids),
+                                |cols, rowids| reader.batch(schema_ref, page_meta, cols, rowids),
                             )?);
                         } else {
                             let page_rows =
-                                read_pax_page_from_file(&mut f, schema_ref, page_meta, needed_cols)?;
+                                reader.rows(schema_ref, page_meta, needed_cols)?;
                             let live = page_rows.into_iter().enumerate();
                             let live = live.filter(|&(slot, _)| !page_meta.is_deleted(slot as u32));
                             local.extend(live.map(|(_, row)| row));
