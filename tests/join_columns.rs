@@ -374,3 +374,53 @@ fn groups_by_columns_match_groups_by_expressions() {
     assert!(run(&mut db, all).unwrap().1.is_empty());
     assert!(run(&mut db, "SELECT COUNT(*) FROM ta AS a JOIN tb AS b ON a.id = b.id GROUP BY k").is_err());
 }
+
+/// ON does not run for a row that WHERE removes, wherever the row comes from.
+#[test]
+fn a_left_join_does_not_fail_on_rows_that_where_removes() {
+    let (mut db, _file) = open("left_join_where");
+    for sql in [
+        "CREATE TABLE a (id INTEGER, k INTEGER)",
+        "CREATE TABLE b (k INTEGER, big INTEGER)",
+        "CREATE TABLE d (id INTEGER, k INTEGER)",
+        "INSERT INTO a VALUES (1, 1), (2, 2), (3, NULL)",
+        "INSERT INTO b VALUES (1, 9223372036854775807), (2, 5)",
+    ] {
+        db.execute(sql).unwrap();
+    }
+    let on = "a.k = b.k AND b.big * 2 > 0";
+    let derived = "(SELECT * FROM a) AS a";
+    let kept = |id: i64, big: Value| Ok(vec![vec![Value::Integer(id), big]]);
+    let overflow = Err("integer overflow");
+    let ambiguous = Err("Ambiguous column 'id'");
+    let two = format!("{derived} LEFT JOIN b AS c ON a.k = c.k LEFT JOIN b ON {on}");
+    for (from, filter, want) in [
+        (format!("a LEFT JOIN b ON {on}"), "a.id = 2", kept(2, Value::Integer(5))),
+        (format!("{derived} LEFT JOIN b ON {on}"), "a.id = 2", kept(2, Value::Integer(5))),
+        (format!("{derived} LEFT JOIN b ON {on}"), "a.id = 3", kept(3, Value::Null)),
+        (format!("{derived} LEFT JOIN b ON {on}"), "id = 2 AND b.big = 5", kept(2, Value::Integer(5))),
+        (format!("{derived} LEFT JOIN b ON {on}"), "a.id = 1", overflow.clone()),
+        // This row is in the result without a partner if ON is false, so ON decides.
+        (format!("{derived} LEFT JOIN b ON {on}"), "b.big = 5", overflow.clone()),
+        (format!("{derived} LEFT JOIN b ON b.big * a.id * 2 > 0"), "a.id = 9", Ok(vec![])),
+        (format!("a LEFT JOIN (SELECT * FROM b) AS b ON {on}"), "id = 2", kept(2, Value::Integer(5))),
+        (two.clone(), "c.big = 5", kept(2, Value::Integer(5))),
+        (two.clone(), "a.id + c.k = 4", kept(2, Value::Integer(5))),
+        // The first condition fails for a row that the second one removes.
+        (two, "c.big + 1 > 0 AND a.id = 2", kept(2, Value::Integer(5))),
+        (format!("{derived} LEFT JOIN b ON {on} LEFT JOIN d ON d.k = a.k"), "id = 9", ambiguous.clone()),
+        (format!("{derived} LEFT JOIN b ON a.k = b.k LEFT JOIN d ON d.k = a.k"), "id < 9", ambiguous.clone()),
+        (format!("{derived} LEFT JOIN b ON a.k = b.k"), "a.id * 9223372036854775807 > 0 AND a.id < 3", overflow),
+    ] {
+        let sql = format!("SELECT a.id, b.big FROM {from} WHERE {filter}");
+        let got = run(&mut db, &sql).map(|(_, rows)| rows);
+        match (got, want) {
+            (Ok(got), Ok(want)) => assert_eq!(format!("{got:?}"), format!("{want:?}"), "{sql}"),
+            (Err(got), Err(want)) => assert!(got.to_string().contains(want), "{sql}: {got}"),
+            (got, want) => panic!("{sql}: {got:?} instead of {want:?}"),
+        }
+    }
+    let cte = "WITH w AS (SELECT * FROM a) SELECT w.id, b.big FROM w LEFT JOIN b
+        ON w.k = b.k AND b.big * 2 > 0 WHERE w.id = 2";
+    assert_eq!(format!("{:?}", run(&mut db, cte).unwrap().1), "[[Integer(2), Integer(5)]]");
+}
