@@ -3,7 +3,7 @@
 //! The first pass tests the filter and reads the join keys only. That is enough for the join
 //! planner. The other columns are then read for the rows whose key has a partner on the other side.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 
 use crate::aggregate::Plan;
@@ -46,6 +46,10 @@ pub(crate) struct JoinScan {
 
 /// Hash table of the other side, and the position in `JoinScan::kept` of each part of its key.
 pub(crate) type Partners<'a> = (&'a HashMap<u64, Vec<usize>>, &'a [usize]);
+
+/// Position in `JoinScan::kept` of a key of the join after this one, and the hashes of that key on
+/// its other side.
+pub(crate) type NextKeys = (usize, HashSet<u64>);
 
 impl JoinScan {
     /// `None` if the table is small, an index matches, or the filter needs the row path.
@@ -142,8 +146,14 @@ impl JoinScan {
         hash_value(&page.keys[key].as_ref()?.get_value(page.slots[row - page.before]))
     }
 
-    /// The kept rows in scan order. With `partners`, rows without a partner may be missing.
-    pub(crate) fn rows(self, db: &Database, partners: Option<Partners>) -> Result<Vec<Vec<Value>>> {
+    /// The kept rows in scan order. With `partners`, rows without a partner may be missing. With
+    /// `next` too, so may rows that the next join removes, and the second result counts their pairs.
+    pub(crate) fn rows(
+        self,
+        db: &Database,
+        partners: Option<Partners>,
+        next: Option<NextKeys>,
+    ) -> Result<(Vec<Vec<Value>>, usize)> {
         let what = format!("The rows of '{}'", self.schema.name);
         let (memory, path) = (&db.memory, &db.path);
         // Position in `self.keys` of each part of the key.
@@ -151,6 +161,7 @@ impl JoinScan {
             let parts = key.iter().map(|k| self.keys.iter().position(|own| own == k));
             Some((table, parts.collect::<Option<Vec<usize>>>()?))
         });
+        let next = next.and_then(|(key, hashes)| Some((self.keys.iter().position(|&own| own == key)?, hashes)));
         let mut rest = vec![false; self.schema.columns.len()];
         for (at, &column) in self.kept.iter().enumerate() {
             rest[column] = !self.keys.contains(&at);
@@ -160,10 +171,11 @@ impl JoinScan {
         let workers = memory.workers(db.pool.worker_count(), largest);
         let shards: Vec<&[KeptPage]> =
             self.pages.chunks(self.pages.len().div_ceil(workers).max(1)).collect();
-        let parts = db.pool.execute_indexed(&shards, |_, shard| -> Result<(Vec<Vec<Value>>, Held)> {
+        let parts = db.pool.execute_indexed(&shards, |_, shard| -> Result<(Vec<Vec<Value>>, usize, Held)> {
             let (mut page_held, mut held) = (memory.hold(), memory.hold());
             let mut file = File::open(path)?;
             let mut rows: Vec<Vec<Value>> = Vec::new();
+            let mut skipped = 0;
             for KeptPage { page, slots, keys, .. } in *shard {
                 let value = |column: &Option<ColumnVector>, slot| {
                     column.as_ref().map_or(Value::Null, |column| column.get_value(slot))
@@ -178,7 +190,16 @@ impl JoinScan {
                             for (value_of, &part) in key.iter_mut().zip(parts) {
                                 *value_of = value(&keys[part], slot);
                             }
-                            hash_row_keys(&key, &all).is_some_and(|h| table.contains_key(&h))
+                            let Some(pairs) = hash_row_keys(&key, &all).and_then(|h| table.get(&h)) else {
+                                return false;
+                            };
+                            let stays = next.as_ref().is_none_or(|(part, hashes)| {
+                                hash_value(&value(&keys[*part], slot)).is_some_and(|h| hashes.contains(&h))
+                            });
+                            if !stays {
+                                skipped += pairs.len();
+                            }
+                            stays
                         }));
                         &found
                     }
@@ -201,15 +222,17 @@ impl JoinScan {
                 rows.extend(slots.iter().map(|&slot| columns.iter().map(|c| value(c, slot)).collect()));
                 held.add(&what, || value_rows_bytes(&rows[first..]))?;
             }
-            Ok((rows, held))
+            Ok((rows, skipped, held))
         });
-        let mut rows = Vec::new();
+        let (mut rows, mut skipped) = (Vec::new(), 0);
         for part in parts {
             // The caller counts the rows from here on.
-            rows.extend(part?.0);
+            let part = part?;
+            rows.extend(part.0);
+            skipped += part.1;
         }
         rows.extend(self.hot);
-        Ok(rows)
+        Ok((rows, skipped))
     }
 }
 
@@ -232,7 +255,7 @@ mod tests {
         let schema = db.table_schema("t").unwrap().clone();
         let scan = JoinScan::new(&db, &schema, "t", None, &[2, 1], vec![0, 1]).unwrap().unwrap();
         let hashes: Vec<_> = (0..scan.len).map(|row| [scan.key_hash(row, 0), scan.key_hash(row, 1)]).collect();
-        let rows = scan.rows(&db, None).unwrap();
+        let rows = scan.rows(&db, None, None).unwrap().0;
         let want: Vec<_> = rows.iter().map(|row| [hash_value(&row[0]), hash_value(&row[1])]).collect();
         assert!(rows.len() > 50 && hashes.contains(&[hash_value(&Value::Text("s9".into())), hash_value(&Value::Integer(99))]));
         assert_eq!(hashes, want);
