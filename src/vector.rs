@@ -4494,7 +4494,8 @@ pub(crate) enum TypedGroups {
 
 impl TypedGroups {
     pub(crate) fn new(table: VectorGroupTable) -> Self {
-        if table.global_group.is_none() && table.multi_groups.is_empty() && table.int_groups.is_empty() {
+        let one_column = matches!(table.group_keys[..], [VecGroupKey::Column(_)]);
+        if one_column && table.multi_groups.is_empty() && table.int_groups.is_empty() {
             TypedGroups::Columns(table)
         } else {
             TypedGroups::Rows(table.into_groups())

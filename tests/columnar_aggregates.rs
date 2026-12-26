@@ -1058,6 +1058,54 @@ fn sums_of_a_column_and_a_constant_match_the_row_path() {
     }
 }
 
+/// The typed path picks the groups of the result before it builds their values.
+#[test]
+fn one_key_picks_its_groups_like_the_row_path() {
+    for workers in [1, 4] {
+        let file = TempDb::new(&format!("pick{workers}"));
+        let mut db = file.open(512, workers);
+        db.execute("CREATE TABLE t (id INTEGER, k INTEGER, d TEXT, u TEXT, v INTEGER, big INTEGER, few TEXT)").unwrap();
+        let row = |id: i64| {
+            let n = id * 7919 % 10_007;
+            let null = |every: i64, v: Value| if n % every == 0 { Value::Null } else { v };
+            vec![
+                Value::Integer(id),
+                null(50, Value::Integer(n % 900 - 450)),
+                null(60, Value::Text(format!("d{}", n % 7))),
+                null(70, Value::Text(format!("text {}", n % 1300))),
+                null(4, Value::Integer(n % 13 - 6)),
+                Value::Integer(if n % 900 == 77 { i64::MAX / 2 } else { 1 }),
+                Value::Text(format!("f{}", n % 3)),
+            ]
+        };
+        let check_all = |db: &mut Database, filled: bool| {
+            for key in ["k", "d", "u"] {
+                for having in ["", "HAVING c > 3", "HAVING COUNT(*) <= 2", "HAVING s <> 0", "HAVING s >= 1000000", "HAVING {k} < 'd3'", "HAVING {k} > 17", "HAVING c = NULL"] {
+                    for order in ["ORDER BY {k}", "ORDER BY {k} DESC LIMIT 7", "ORDER BY s DESC, {k} LIMIT 5 OFFSET 3", "ORDER BY m, c DESC, {k}", "ORDER BY few, {k} LIMIT 9 OFFSET 100000", "ORDER BY {k} LIMIT 0"] {
+                        let sql = format!("SELECT COUNT(*) AS c, {{k}}, SUM(v) AS s, MIN(few) AS few, MAX(v) AS m, AVG(v), {{k}} AS again FROM t GROUP BY {{k}} {having} {order}").replace("{k}", key);
+                        assert!(!filled || plan(db, &sql).contains("VECTORIZED COLUMNAR SCAN"), "{sql}");
+                        check_ordered(db, &sql);
+                    }
+                }
+            }
+        };
+        check_all(&mut db, false);
+        db.bulk_insert("t", (0..6000).map(row).collect()).unwrap();
+        db.execute("DELETE FROM t WHERE id BETWEEN 1000 AND 1100; UPDATE t SET v = 40 WHERE id < 30").unwrap();
+        check_all(&mut db, true);
+        // Twelve rows of one group add up to more than fits. HAVING decides on the row path.
+        for sql in [
+            "SELECT k, SUM(big) FROM t GROUP BY k ORDER BY k LIMIT 3",
+            "SELECT k, SUM(big) FROM t GROUP BY k HAVING k < 0 ORDER BY k",
+            "SELECT u, SUM(big) FROM t GROUP BY u ORDER BY u",
+        ] {
+            check_ordered(&mut db, sql);
+        }
+        assert!(run(&mut db, "SELECT k, SUM(big) FROM t GROUP BY k ORDER BY k LIMIT 3").is_err());
+        assert_eq!(rows(&mut db, "SELECT k, SUM(big) FROM t WHERE big = 1 GROUP BY k").len(), 882);
+    }
+}
+
 /// Sums of reals keep the typed path, whose digits depend on the pages of each worker.
 #[test]
 fn few_groups_with_several_keys_use_the_pair_maps_if_nothing_rounds() {
