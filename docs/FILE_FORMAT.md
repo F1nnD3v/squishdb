@@ -59,15 +59,21 @@ One file format can span many crate versions. Every published release so far (`v
 
 ### Rollback
 
-An upgrade cannot be reversed. To be able to go back, make a copy before you open the file with the new release:
+An upgrade cannot be reversed. Before opening a database for writing with a new release, keep a backup that the old reader supports.
 
-1. Run `BACKUP TO 'before.sqdb';` with the old release. You can also close every handle and copy `mydb.sqdb` together with `mydb.sqdb-wal` if it exists.
-2. Open the original with the new release.
-3. To go back, close every handle, delete `mydb.sqdb-wal`, and put the copy back. If you copied a `-wal` file, put that back too.
+For format 4 (`SQSHDB04`), do not open the file with `v0.5.0-alpha.1` to `alpha.3`, even to run `BACKUP TO`. These releases can lose format 4 WAL commits. Follow these steps instead:
 
-Commits made after the upgrade are not in the copy. Move them with `squishdb export` and `squishdb import`.
+1. Stop all processes using the database and close every handle. Do not reopen it with an affected release.
+2. Copy `mydb.sqdb` and its matching `mydb.sqdb-wal`, if present, to a safe location. Keep both files together and leave them untouched.
+3. Make a separate copy of the saved files under a new database path. Open that copy with `v0.6.0-alpha.1` (or a later release that supports format 4) and check that all expected data, including WAL commits, is present after the upgrade.
 
-Releases that share a format version can read and write each other's files, so going back between them needs no copy.
+For a database that the old release reads and writes safely, you can also run `BACKUP TO 'before.sqdb';` with that release before upgrading.
+
+To go back, close all handles and restore the pre-upgrade backup to a separate path. Restore its matching WAL, if one was copied, and use a reader that supports the backup format. Do not reuse the WAL of the upgraded database or delete the only copy of a WAL. Keep the upgraded files until you have verified the restored database.
+
+Commits made after the upgrade are not in the backup. Move them with `squishdb export` and `squishdb import` if the old release supports the exported data.
+
+No format rollback is needed between releases that can both read and write the same file format.
 
 ### Damaged files
 
