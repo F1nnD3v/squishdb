@@ -4715,10 +4715,6 @@ impl Database {
         }
 
         let typed = where_clause.and_then(|e| Plan::for_filter(self, &schema, eff_alias, e));
-        let use_cache_fill = where_clause.is_some()
-            && (allowed_locs.is_some()
-                || candidate_pages.len() * 2 < pages.len().max(1)
-                || pages.len() <= 4);
 
         let what = format!("The rows of '{}'", schema.name);
         let page_bytes = |p_i: usize| scan::decoded_bytes(&pages[p_i], &schema, needed_cols);
@@ -4729,7 +4725,7 @@ impl Database {
             slots.sum::<usize>() * std::mem::size_of::<u32>()
         })?;
 
-        // Parallel Sequential Scan & Filter when scanning >= 4 pages (or >= 2 pages totaling >= 16,384 rows) without cache-fill!
+        // Parallel Sequential Scan & Filter when scanning >= 4 pages (or >= 2 pages totaling >= 16,384 rows)!
         let num_workers = self.pool.worker_count();
         let cand_rows: usize = candidate_pages
             .iter()
@@ -4737,7 +4733,6 @@ impl Database {
             .sum();
         if (candidate_pages.len() >= 4 || (candidate_pages.len() >= 2 && cand_rows >= 16_384))
             && num_workers > 1
-            && !use_cache_fill
             && allowed_locs.is_none()
         {
             let eff_workers = self.memory.workers(num_workers.min(candidate_pages.len()), || {
@@ -4803,86 +4798,45 @@ impl Database {
                 let mut page_held = self.memory.hold();
                 page_held.add(&what, || page_bytes(p_i))?;
 
-                if let Some(cached_rows) = self.cache.get(page_meta.page_id) {
-                    metrics.cache_hits += 1;
-                    if let Some(slots) = slot_filter {
-                        for &slot in slots {
-                            if page_meta.is_deleted(slot) {
-                                continue;
-                            }
-                            if let Some(row) = cached_rows.get(slot as usize) {
-                                if let Some(expr) = where_clause {
-                                    if !keeps_row(expr, &eval_schema, &row.values, Some(row.rowid))? {
-                                        continue;
-                                    }
-                                }
-                                results.push(row.clone());
-                            }
-                        }
+                let Some(slots) = slot_filter else {
+                    let mut reader = PageReader::new(&self.path, &self.cache);
+                    if let Some(expr) = where_clause {
+                        results.extend(scan::matching_rows(
+                            expr,
+                            typed.as_ref(),
+                            &eval_schema,
+                            &schema,
+                            page_meta,
+                            needed_cols,
+                            |cols, rowids| reader.batch(&schema, page_meta, cols, rowids),
+                        )?);
                     } else {
-                        for (slot, row) in cached_rows.iter().enumerate() {
-                            if page_meta.is_deleted(slot as u32) {
-                                continue;
-                            }
-                            if let Some(expr) = where_clause {
-                                if !keeps_row(expr, &eval_schema, &row.values, Some(row.rowid))? {
-                                    continue;
-                                }
-                            }
-                            results.push(row.clone());
-                        }
+                        let live = reader.rows(&schema, page_meta, needed_cols)?.into_iter().enumerate();
+                        let live = live.filter(|&(slot, _)| !page_meta.is_deleted(slot as u32));
+                        results.extend(live.map(|(_, row)| row));
                     }
                     continue;
-                }
-
-                if let (Some(expr), None, false) = (where_clause, slot_filter, use_cache_fill) {
-                    let storage = &mut self.storage;
-                    results.extend(scan::matching_rows(
-                        expr,
-                        typed.as_ref(),
-                        &eval_schema,
-                        &schema,
-                        page_meta,
-                        needed_cols,
-                        |cols, rowids| storage.read_pax_batch(&schema, page_meta, cols, rowids),
-                    )?);
-                    continue;
-                }
-
-                let page_rows = if use_cache_fill {
-                    let full = self.storage.read_pax_page(&schema, page_meta, None)?;
-                    self.cache.insert(page_meta.page_id, full.clone());
-                    full
-                } else {
-                    self.storage.read_pax_page(&schema, page_meta, needed_cols)?
                 };
-
-                if let Some(slots) = slot_filter {
-                    for &slot in slots {
-                        if page_meta.is_deleted(slot) {
+                let full;
+                let page_rows = match self.cache.get(page_meta.page_id) {
+                    Some(rows) => {
+                        metrics.cache_hits += 1;
+                        rows
+                    }
+                    None => {
+                        full = self.storage.read_pax_page(&schema, page_meta, None)?;
+                        self.cache.insert(page_meta.page_id, full.clone());
+                        &full[..]
+                    }
+                };
+                for &slot in slots.iter().filter(|&&slot| !page_meta.is_deleted(slot)) {
+                    let Some(row) = page_rows.get(slot as usize) else { continue };
+                    if let Some(expr) = where_clause {
+                        if !keeps_row(expr, &eval_schema, &row.values, Some(row.rowid))? {
                             continue;
                         }
-                        if let Some(row) = page_rows.get(slot as usize) {
-                            if let Some(expr) = where_clause {
-                                if !keeps_row(expr, &eval_schema, &row.values, Some(row.rowid))? {
-                                    continue;
-                                }
-                            }
-                            results.push(row.clone());
-                        }
                     }
-                } else {
-                    for (slot, row) in page_rows.into_iter().enumerate() {
-                        if page_meta.is_deleted(slot as u32) {
-                            continue;
-                        }
-                        if let Some(expr) = where_clause {
-                            if !keeps_row(expr, &eval_schema, &row.values, Some(row.rowid))? {
-                                continue;
-                            }
-                        }
-                        results.push(row);
-                    }
+                    results.push(row.clone());
                 }
             }
         }
