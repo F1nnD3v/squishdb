@@ -73,6 +73,8 @@ pub(crate) struct Plan<'a> {
     pub(crate) filter: Option<Expr>,
     computed: Vec<(Expr, ColumnType)>,
     keys: Vec<usize>,
+    /// Keys `k<n> + number` over another key, which split no group.
+    shifted: Vec<Expr>,
     aggs: Vec<AggPlan>,
     /// Debug text of the expressions behind `keys` and `aggs`, to find equal ones.
     key_names: Vec<String>,
@@ -230,6 +232,7 @@ impl<'a> Plan<'a> {
             filter: None,
             computed: Vec::new(),
             keys: Vec::new(),
+            shifted: Vec::new(),
             aggs: Vec::new(),
             key_names: Vec::new(),
             agg_names: Vec::new(),
@@ -1967,7 +1970,32 @@ fn key_entries<'k>(parts: impl IntoIterator<Item = &'k [ValueMap]>) -> usize {
 /// An output or sort column: a value of the group, or an expression over them for every group.
 enum Output {
     Slot(usize),
+    /// An INTEGER value of the group plus a number, in range for every group.
+    Shifted(usize, i64),
     Values(Vec<Value>),
+}
+
+impl Output {
+    fn value(&self, groups: &Groups, gid: usize) -> Value {
+        match self {
+            Output::Slot(slot) => groups.value(*slot, gid),
+            Output::Shifted(slot, n) => match groups.value(*slot, gid) {
+                Value::Integer(v) => Value::Integer(v + n),
+                other => other,
+            },
+            Output::Values(values) => values[gid].clone(),
+        }
+    }
+}
+
+/// `column + n` or `column - n` with an integer `n`.
+fn column_plus(expr: &Expr) -> Option<(&Expr, i64)> {
+    let Expr::Binary { left, op, right } = expr else { return None };
+    match (&**left, op, &**right) {
+        (Expr::Column { .. }, BinOp::Add, Expr::Literal(Value::Integer(n))) => Some((left, *n)),
+        (Expr::Column { .. }, BinOp::Sub, Expr::Literal(Value::Integer(n))) => Some((left, n.checked_neg()?)),
+        _ => None,
+    }
 }
 
 /// Runs a single-table aggregate, or returns `None` if the row path has to.
@@ -2086,6 +2114,17 @@ fn output(
                 return Ok(Output::Slot(slot));
             }
         }
+        if let Some((Expr::Column { name, .. }, n)) = column_plus(expr) {
+            if let Some(slot) = names.iter().position(|c| c == name) {
+                let fits = |gid| match groups.value(slot, gid) {
+                    Value::Integer(v) => v.checked_add(n).is_some(),
+                    v => v.is_null(),
+                };
+                if (0..groups.len()).all(fits) {
+                    return Ok(Output::Shifted(slot, n));
+                }
+            }
+        }
         let mut used = vec![false; slots];
         mark_slots(expr, &names, &mut used);
         let evaluate = |gids: std::ops::Range<usize>| -> Result<Vec<Value>> {
@@ -2111,11 +2150,14 @@ fn output(
     let mut output = |expr: &Expr| -> Result<Output> {
         let out = output(expr)?;
         held.add("The GROUP BY result", || match &out {
-            Output::Slot(_) => 0,
+            Output::Slot(_) | Output::Shifted(..) => 0,
             Output::Values(values) => values_bytes(values),
         })?;
         Ok(out)
     };
+
+    // Fails if one of them is out of range, as its key would.
+    plan.shifted.iter().try_for_each(|key| output(key).map(drop))?;
 
     let mut gids: Vec<usize> = (0..groups.len()).collect();
     let number = |expr| match column_and_literal(expr) {
@@ -2133,11 +2175,7 @@ fn output(
         let having = output(having)?;
         let mut kept = Vec::new();
         for gid in gids {
-            let v = match &having {
-                Output::Slot(slot) => groups.value(*slot, gid),
-                Output::Values(values) => values[gid].clone(),
-            };
-            if value_to_bool(v)? == Some(true) {
+            if value_to_bool(having.value(groups, gid))? == Some(true) {
                 kept.push(gid);
             }
         }
@@ -2158,7 +2196,7 @@ fn output(
         let by_order = |&a: &usize, &b: &usize| {
             for (key, asc) in &order {
                 let ord = match key {
-                    Output::Slot(slot) => groups.cmp(*slot, a, b),
+                    Output::Slot(slot) | Output::Shifted(slot, _) => groups.cmp(*slot, a, b),
                     Output::Values(values) => values[a].sql_cmp(&values[b]),
                 };
                 if ord.is_ne() {
@@ -2186,13 +2224,7 @@ fn output(
     }
     let mut rows = Vec::with_capacity(end - start);
     for &gid in &gids[start..end] {
-        let row: Vec<Value> = items
-            .iter()
-            .map(|item| match item {
-                Output::Slot(slot) => groups.value(*slot, gid),
-                Output::Values(values) => values[gid].clone(),
-            })
-            .collect();
+        let row: Vec<Value> = items.iter().map(|item| item.value(groups, gid)).collect();
         held.add("The GROUP BY result", || values_bytes(&row) + ALLOC_BYTES)?;
         rows.push(row);
     }
@@ -2231,17 +2263,36 @@ fn compile(
     if sel.distinct {
         return Ok(None);
     }
+    let mut keys = Vec::with_capacity(sel.group_by.len());
     for expr in &sel.group_by {
         let resolved = substitute_select_aliases(expr, &sel.items, names, false)?;
-        let key = plan.canonical(&resolved, alias).and_then(|key| {
-            let (slot, t) = plan.slot(&key)?;
-            (t != ColumnType::Blob).then_some((slot, key))
-        });
-        let Some((slot, key)) = key else {
+        let Some(key) = plan.canonical(&resolved, alias) else { return Ok(None) };
+        keys.push(key);
+    }
+    let names_of_keys: Vec<String> = keys.iter().map(|key| format!("{:?}", key)).collect();
+    let is_shifted = |key: &Expr| {
+        let is_int = |col| static_type(col, plan.schema) == Some(ColumnType::Integer);
+        column_plus(key).is_some_and(|(col, _)| is_int(col) && names_of_keys.contains(&format!("{:?}", col)))
+    };
+    let (shifted, keys): (Vec<Expr>, Vec<Expr>) = keys.into_iter().partition(is_shifted);
+    for key in keys {
+        let Some((slot, t)) = plan.slot(&key) else { return Ok(None) };
+        if t == ColumnType::Blob {
             return Ok(None);
-        };
+        }
         plan.keys.push(slot);
         plan.key_names.push(format!("{:?}", key));
+    }
+    for key in &shifted {
+        let of_group = |e: &Expr| match e {
+            Expr::Column { .. } => {
+                let name = format!("{:?}", e);
+                Some(column(format!("k{}", plan.key_names.iter().position(|k| *k == name)?)))
+            }
+            _ => Some(e.clone()),
+        };
+        let Some(key) = map_children(key, &mut |e| of_group(e)) else { return Ok(None) };
+        plan.shifted.push(key);
     }
 
     let mut items = Vec::with_capacity(sel.items.len());

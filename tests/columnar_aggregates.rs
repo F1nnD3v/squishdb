@@ -341,6 +341,8 @@ const KEYS: &[&str] = &[
     "gap",
     "id",
     "i + 1",
+    "i - 2",
+    "big + 1",
     "i * 2 - 1",
     "-i",
     "i / 3",
@@ -1316,4 +1318,58 @@ fn a_sum_with_zeros_keeps_its_type() {
     // Another integer keeps the row path.
     let sql = "SELECT SUM(CASE WHEN i = 1 THEN r ELSE 1 END) FROM t";
     assert!(!is_columnar(&mut db, sql) && check(&mut db, sql));
+}
+
+/// Keys that add a number to another key split no group, but their overflow is still an error.
+#[test]
+fn shifted_keys_group_like_the_row_path() {
+    let (min, max) = (i64::MIN, i64::MAX);
+    for workers in [1, 4] {
+        let file = TempDb::new(&format!("shifted{workers}"));
+        let mut db = file.open(64, workers);
+        db.execute("CREATE TABLE t (id INTEGER, k INTEGER, r REAL, d TEXT)").unwrap();
+        let row = |id: i64| {
+            let k = if id % 9 == 0 { Value::Null } else { Value::Integer(id * 7919 % 300 - 150) };
+            vec![Value::Integer(id), k, Value::Real([-0.0, 0.0, 0.5][id as usize % 3]), Value::Text(format!("{}", id % 4))]
+        };
+        db.bulk_insert("t", (0..3000).map(row).collect()).unwrap();
+        let queries = [
+            "SELECT k, k - 1, k - 2, k + 3, COUNT(*) AS c FROM t GROUP BY k, k - 1, k - 2, k + 3 ORDER BY c DESC, k LIMIT 10",
+            "SELECT k - 1, COUNT(*) FROM t GROUP BY k - 1, k ORDER BY k - 1 DESC LIMIT 7 OFFSET 2",
+            "SELECT k + 1 AS a, d, t.k AS b, SUM(id) FROM t WHERE id > 40 GROUP BY a, d, b HAVING k + 1 > 5 ORDER BY a, d",
+            "SELECT COUNT(*) FROM t GROUP BY k, k + 1",
+            "SELECT k + 1, d, COUNT(*) FROM t GROUP BY k + 1, d",
+            "SELECT k, COUNT(*) FROM t GROUP BY k, k + 1 HAVING k + 1",
+            "SELECT k + 1 + 1, (k + 1) * 2, COUNT(*) + 1, SUM(id) - 1, AVG(id) + 1, MIN(d) FROM t GROUP BY k, k + 1 ORDER BY COUNT(*) + 1, k",
+            "SELECT r, r + 1, d, COUNT(*) FROM t GROUP BY r, r + 1, d",
+        ];
+        for sql in queries {
+            assert!(check(&mut db, sql) && is_columnar(&mut db, sql), "{sql}");
+        }
+        db.execute(&format!("INSERT INTO t VALUES (5000, {max}, 1.0, 'x'), (5001, {min}, 1.0, 'x')")).unwrap();
+        for sql in queries {
+            check(&mut db, sql);
+        }
+        for (sql, works) in [
+            ("SELECT k, COUNT(*) FROM t GROUP BY k, k + 1", false),
+            ("SELECT k, COUNT(*) FROM t GROUP BY k, k - 1", false),
+            ("SELECT k, COUNT(*) FROM t GROUP BY k, k + 1 HAVING k < 9 LIMIT 1", false),
+            ("SELECT k, k + 0, COUNT(*) FROM t GROUP BY k, k + 0 ORDER BY k", true),
+            ("SELECT k, k + 1, COUNT(*) FROM t WHERE id <> 5000 GROUP BY k, k + 1 ORDER BY k", true),
+            ("SELECT k, k - 1, COUNT(*) FROM t WHERE k > -900 GROUP BY k, k - 1 ORDER BY k DESC", true),
+            ("SELECT k, COUNT(*) FROM t GROUP BY k, k - 9223372036854775807", false),
+            ("SELECT k, COUNT(*) FROM t WHERE id < 0 GROUP BY k, k + 1", true),
+        ] {
+            assert_eq!(check(&mut db, sql), works, "{sql}");
+        }
+        // Over a join, the two tables have a column of the same name.
+        db.execute("DELETE FROM t WHERE id >= 5000; CREATE TABLE s (id INTEGER PRIMARY KEY, k INTEGER)").unwrap();
+        db.execute("INSERT INTO s SELECT id, id - id / 5 * 5 FROM t WHERE id < 200").unwrap();
+        for sql in [
+            "SELECT s.k, s.k + 1, t.k - 1, COUNT(*) AS c FROM t JOIN s ON s.id = t.id GROUP BY s.k, s.k + 1, t.k, t.k - 1 ORDER BY c DESC, s.k, t.k LIMIT 50",
+            "SELECT t.k, s.k + 1, COUNT(*) AS c FROM t JOIN s ON s.id = t.id GROUP BY t.k, s.k + 1 ORDER BY c DESC, t.k, s.k + 1",
+        ] {
+            assert!(check(&mut db, sql), "{sql}");
+        }
+    }
 }
