@@ -1275,11 +1275,9 @@ fn number_groups(keys: &mut [ValueMap], batch: &ColumnBatch, sel: &[usize], gids
     for (&row, &gid) in sel.iter().zip(&*gids) {
         if gid == next {
             next += 1;
-            let negative = |c: &Option<ColumnVector>| match c {
-                Some(ColumnVector::Float64 { data, valid }) => {
-                    data[row].to_bits() == (-0.0f64).to_bits() && valid.as_ref().map_or(true, |v| v[row])
-                }
-                _ => false,
+            // The value of a NULL does not matter, since its pair has no code.
+            let negative = |c: &Option<ColumnVector>| {
+                matches!(c, Some(ColumnVector::Float64 { data, .. }) if data[row].to_bits() == (-0.0f64).to_bits())
             };
             zeros.extend(reals.iter().filter(|(_, c)| negative(c)).map(|&(k, _)| (gid, k)));
         }
