@@ -40,7 +40,7 @@
   <main id="main" class="wrap">
     <article class="article">
       <h1>How SquishDB stores SQL databases 7x to 24.4x smaller than SQLite in pure Rust</h1>
-      <p class="byline">Written for v0.6.0-alpha.1. File sizes and timings are from the <a href="https://github.com/F1nnD3v/squishdb/tree/80b19061bce169e2762ace85d7330126bfd65e43">benchmark run at 80b1906</a>. File paths link to the source on GitHub.</p>
+      <p class="byline">Written for v0.6.0-alpha.1. File sizes and timings are from the <a href="https://github.com/F1nnD3v/squishdb/tree/ba7e928d9bd881f3d800ef352f8657d91a6ba6cd">benchmark run at ba7e928</a>, which is newer than that release and has faster queries. File paths link to the source on GitHub.</p>
 
       <p>Take 150,000 sensor readings from 64 devices. In a vacuumed SQLite file they use 7.82 MB, or 54.7 bytes per row. In SquishDB they use 0.32 MB, or 2.2 bytes per row, and every value comes back bit for bit.</p>
       <p>SquishDB is an embedded SQL database that keeps everything in one file, like SQLite. The difference in size comes from how it lays out a page and how it encodes each column.</p>
@@ -173,13 +173,13 @@ if roundtrip.to_bits() != v.to_bits() {
       <h2 id="queries">Finding rows in compressed pages</h2>
       <p>Reading one row means decompressing a chunk of up to 16,384 values, so SquishDB tries to skip pages first.</p>
       <p><strong>Minimum and maximum values.</strong> The catalog keeps the range of each column in each page. A filter on a time range skips pages outside it without reading them.</p>
-      <p><strong>Bloom filters.</strong> For integer and text columns that aren't sorted, each page usually gets a filter with 6 bits per distinct value and 4 hash probes. By the standard formula it lets through about 5.6% of the pages that don't contain the value. Without an index, the median UUID lookup took 1.60 ms, against 2.89 ms for a SQLite table scan.</p>
-      <p><strong>Secondary indexes.</strong> <a href="https://github.com/F1nnD3v/squishdb/blob/main/src/index.rs"><code>src/index.rs</code></a> stores sorted keys in leaf blocks of up to 4,096 entries. It front-codes text keys, stores integer keys as differences, and compresses the block. The catalog holds the first and last key of every block, so a lookup finds the right block with a binary search in memory. On 40,000 UUIDs the index takes 932 KB, against 1,752 KB in SQLite. With the index, the median lookup took 0.021 ms, against 0.009 ms in SQLite, so SQLite is 2.27x faster.</p>
+      <p><strong>Bloom filters.</strong> For integer and text columns that aren't sorted, each page usually gets a filter with 6 bits per distinct value and 4 hash probes. By the standard formula it lets through about 5.6% of the pages that don't contain the value. Without an index, the median UUID lookup took 1.24 ms, against 2.31 ms for a SQLite table scan.</p>
+      <p><strong>Secondary indexes.</strong> <a href="https://github.com/F1nnD3v/squishdb/blob/main/src/index.rs"><code>src/index.rs</code></a> stores sorted keys in leaf blocks of up to 4,096 entries. It front-codes text keys, stores integer keys as differences, and compresses the block. The catalog holds the first and last key of every block, so a lookup finds the right block with a binary search in memory. On 40,000 UUIDs the index takes 932 KB, against 1,752 KB in SQLite. With the index, the median lookup took 0.013 ms, against 0.012 ms in SQLite, so SQLite is 1.04x faster.</p>
 
       <h2 id="group-by">GROUP BY on columns</h2>
       <p>A GROUP BY over plain columns runs on decoded column arrays instead of rows. Text columns stay as dictionary positions, so SquishDB doesn't allocate a string for every row.</p>
       <p>When at least 4 pages survive the filter, the worker pool in <a href="https://github.com/F1nnD3v/squishdb/blob/main/src/parallel.rs"><code>src/parallel.rs</code></a> splits them between threads. Each thread opens its own file handle, reads only the chunks it needs and builds a partial result. The calling thread merges the partial results at the end. The default is one thread per CPU core, up to 8.</p>
-      <p>A filtered GROUP BY with COUNT, SUM and AVG over 100,000 orders took a median of 1.73 ms, against 23.57 ms in SQLite. That is 13.59x faster, but SQLite used one thread. Queries with joins take a separate path that works row by row.</p>
+      <p>A filtered GROUP BY with COUNT, SUM and AVG over 100,000 orders took a median of 1.43 ms, against 18.60 ms in SQLite. That is 12.99x faster, but SQLite used one thread. Queries with joins take a separate path that works row by row.</p>
 
       <h2 id="mvcc">Writers in several processes</h2>
       <p>SQLite allows one writer at a time. <code>SharedDatabase</code> in <a href="https://github.com/F1nnD3v/squishdb/blob/main/src/mvcc.rs"><code>src/mvcc.rs</code></a> lets several threads and processes run write transactions together. Each transaction works on its own snapshot and records which row IDs it changed.</p>
@@ -188,7 +188,7 @@ if roundtrip.to_bits() != v.to_bits() {
 
       <h2 id="trade-offs">What you give up</h2>
       <p>Small pages of whole rows make updates cheap, and SquishDB gave that up. An update marks the old slot as deleted and writes the new row elsewhere. The dead slot keeps its space until the whole page is empty or you run <code>VACUUM</code>. <code>VACUUM</code> loads each table into memory, so a table larger than your RAM is a problem today.</p>
-      <p>Single-row commits with fsync reached a median of 7,003 rows per second on a volume that skips disk cache flushes, so batch your writes. SquishDB leaves fsync off by default, and a power cut can then lose the latest commits. Turn on <code>sync_wal</code> if you need each commit on disk.</p>
+      <p>Single-row commits with fsync reached a median of 5,402 rows per second on a volume that skips disk cache flushes, so batch your writes. SquishDB leaves fsync off by default, and a power cut can then lose the latest commits. Turn on <code>sync_wal</code> if you need each commit on disk.</p>
       <p>Stay with SQLite if you update single rows all day, need triggers, views or extensions, or can't risk an alpha file format. Use DuckDB for large analytical queries, for data bigger than memory, or to query Parquet and CSV files directly.</p>
       <p>SquishDB fits data that you append and then query, such as telemetry, market data and logs, when the file has to stay small and the database has to ship inside your program.</p>
 
