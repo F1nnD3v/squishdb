@@ -1017,7 +1017,7 @@ fn few_groups_with_several_keys_use_the_pair_maps_if_nothing_rounds() {
             ("a, r", "COUNT(*)", false),
             ("TIME_BUCKET(5, a), b", "COUNT(*)", false),
         ];
-        let mut check_all = |db: &mut Database, any: bool, pages: bool| {
+        let check_all = |db: &mut Database, any: bool, pages: bool| {
             for (keys, aggs, columnar) in queries {
                 for filter in ["", "WHERE id > 300 AND b >= 1 "] {
                     let sql = format!("SELECT {keys}, {aggs} FROM t {filter}GROUP BY {keys} ORDER BY {keys}");
