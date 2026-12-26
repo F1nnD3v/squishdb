@@ -696,14 +696,10 @@ fn decode_f64_stream(buf: &[u8], pos: &mut usize, count: usize, buffers: &Buffer
                 .checked_mul(8)
                 .ok_or_else(|| Error::Corruption("ByteShuffle byte count overflow".into()))?;
             let raw = read_slice(buf, pos, total_bytes)?;
+            // Slices of a known length need no bounds check per byte.
+            let lanes: [&[u8]; 8] = std::array::from_fn(|lane| &raw[lane * count..][..count]);
             let mut out = buffers.take(count);
-            for i in 0..count {
-                let mut b = [0u8; 8];
-                for lane in 0..8 {
-                    b[lane] = raw[lane * count + i];
-                }
-                out.push(f64::from_bits(u64::from_le_bytes(b)));
-            }
+            out.extend((0..count).map(|i| f64::from_le_bytes(std::array::from_fn(|lane| lanes[lane][i]))));
             Ok(out)
         }
         3 => {
