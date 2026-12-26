@@ -666,15 +666,11 @@ fn decode_f64_stream(buf: &[u8], pos: &mut usize, count: usize) -> Result<Vec<f6
                 .checked_mul(8)
                 .ok_or_else(|| Error::Corruption("ByteShuffle byte count overflow".into()))?;
             let raw = read_slice(buf, pos, total_bytes)?;
-            let mut out = Vec::with_capacity(count);
-            for i in 0..count {
-                let mut b = [0u8; 8];
-                for lane in 0..8 {
-                    b[lane] = raw[lane * count + i];
-                }
-                out.push(f64::from_bits(u64::from_le_bytes(b)));
-            }
-            Ok(out)
+            // Slices of a known length need no bounds check per byte.
+            let lanes: [&[u8]; 8] = std::array::from_fn(|lane| &raw[lane * count..][..count]);
+            Ok((0..count)
+                .map(|i| f64::from_le_bytes(std::array::from_fn(|lane| lanes[lane][i])))
+                .collect())
         }
         3 => {
             let mut out = Vec::with_capacity(count);

@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use crate::fault::{self, Point};
 use crate::index::{
-    decode_btree_block, decode_index_block, encode_btree_block, encode_index_block, BloomFilter,
+    decode_btree_block, decode_index_block, encode_btree_block, encode_index_block, BTreeBlock, BloomFilter,
     BTreeBlockMeta, BTreeLeafEntry, IndexBlockMeta, IndexEntry,
 };
 use crate::pax::{
@@ -1493,11 +1493,14 @@ impl StorageFile {
     }
 
     pub fn read_btree_index_block(&mut self, meta: &BTreeBlockMeta) -> Result<Vec<BTreeLeafEntry>> {
-        let f = self.ensure_file_mut()?;
-        f.seek(SeekFrom::Start(meta.offset))?;
-        let mut stored = vec![0u8; meta.stored_len as usize];
-        f.read_exact(&mut stored)?;
+        let stored = self.read_raw(meta.offset, meta.stored_len as usize)?;
         decode_btree_block(&stored, meta.compression, meta.raw_len, meta.crc32)
+    }
+
+    /// Like `read_btree_index_block`, but decodes the entries when a lookup needs them.
+    pub(crate) fn open_btree_index_block(&mut self, meta: &BTreeBlockMeta) -> Result<BTreeBlock> {
+        let stored = self.read_raw(meta.offset, meta.stored_len as usize)?;
+        BTreeBlock::open(stored, meta.compression, meta.raw_len, meta.crc32)
     }
 
     /// Writes a v4-format superblock + catalog snapshot (for format migration verification).
