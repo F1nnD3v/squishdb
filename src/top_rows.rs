@@ -5,7 +5,6 @@
 //! stable sort of the row path in `sql.rs` does.
 
 use std::cmp::Ordering;
-use std::fs::File;
 
 use crate::aggregate::{canonical, may_fail, Plan};
 use crate::memory::{values_bytes, Held, ALLOC_BYTES};
@@ -15,7 +14,7 @@ use crate::sql::{
     substitute_select_aliases, EvalSchema, Expr, SelectItem, SelectStmt,
 };
 use crate::shared::Shared;
-use crate::storage::{read_pax_batch_from_file, PageMeta};
+use crate::storage::{PageMeta, PageReader};
 use crate::types::{Error, Result, TableSchema, Value};
 use crate::vector::{ColumnBatch, ColumnVector};
 use crate::{Database, ScanMetrics};
@@ -274,7 +273,7 @@ impl Database {
         let parts = self.pool.execute_indexed(&shards, |_, shard| -> Result<(Top, usize, Held)> {
             let mut top = Top::new(order, end);
             let (mut page_held, mut held) = (memory.hold(), memory.hold());
-            let mut file = File::open(&self.path)?;
+            let mut reader = PageReader::new(&self.path, &self.cache);
             let mut scanned = 0;
             for &(number, page) in *shard {
                 if may_skip && top.skips(page) {
@@ -282,7 +281,7 @@ impl Database {
                 }
                 scanned += 1;
                 page_held.set(&what, || page_bytes(page))?;
-                let mut batch = read_pax_batch_from_file(&mut file, schema, page, &plan.needed, false)?;
+                let mut batch = reader.batch(schema, page, &plan.needed, false)?;
                 let sel = plan.prepare(&mut batch, &page.deleted_slots)?;
                 if !sel.is_empty() {
                     top.push(&batch, &sel, number, 0);
@@ -347,8 +346,8 @@ impl Database {
                 let Some(page) = pages.get(found[group[0]].page) else {
                     return Ok(Vec::new());
                 };
-                let mut file = File::open(&self.path)?;
-                let batch = read_pax_batch_from_file(&mut file, schema, page, read, false)?;
+                let mut reader = PageReader::new(&self.path, &self.cache);
+                let batch = reader.batch(schema, page, read, false)?;
                 let value = |c: &Option<ColumnVector>, slot| c.as_ref().map_or(Value::Null, |c| c.get_value(slot));
                 let row = |&i: &usize| batch.columns.iter().map(|c| value(c, found[i].slot)).collect();
                 Ok(group.iter().map(row).collect())

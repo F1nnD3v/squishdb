@@ -1,7 +1,11 @@
+use std::borrow::Cow;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use crate::cache::{ChunkCache, PageCache};
+use crate::encoding::{decode_column_vector, decode_i64_stream};
 use crate::fault::{self, Point};
 use crate::index::{
     decode_btree_block, decode_index_block, encode_btree_block, encode_index_block, BloomFilter,
@@ -9,7 +13,7 @@ use crate::index::{
 };
 use crate::pax::{
     compress_bytes, decode_column_chunk_vector, decode_pax_page, decode_rowids_chunk,
-    decompress_bytes, encode_pax_page, ColumnChunkMeta, ColumnZoneMap, CompressionAlgo, CompressionProfile,
+    decompress_bytes, encode_pax_page, unpack_chunk, ColumnChunkMeta, ColumnZoneMap, CompressionAlgo, CompressionProfile,
     EncodedPaxPage, PaxHeader,
 };
 use crate::shared::Shared;
@@ -872,69 +876,121 @@ pub fn read_pax_batch_from_file(
     needed_cols: &[bool],
     need_rowids: bool,
 ) -> Result<ColumnBatch> {
-    let (data_base, header) = read_pax_header_from_file(file, meta)?;
-    let int_pk_col = schema.integer_pk_col();
-    let need_int_pk = int_pk_col
-        .map(|i| needed_cols.get(i).copied().unwrap_or(false))
-        .unwrap_or(false);
-    let need_pk_rowids = need_rowids || need_int_pk;
+    let header = read_pax_header_from_file(file, meta)?;
+    decode_batch(schema, meta, needed_cols, need_rowids, |col| {
+        Ok(Arc::new(read_chunk(file, meta, &header, col)?))
+    })
+}
 
-    let mut rowids = if need_pk_rowids {
-        let rc = &header.rowids_chunk;
-        let off = validate_chunk_in_page(meta, data_base, rc.rel_offset, rc.stored_len)?;
-        file.seek(SeekFrom::Start(off))?;
-        let mut buf = vec![0u8; rc.stored_len as usize];
-        file.read_exact(&mut buf)?;
-        decode_rowids_chunk(&buf, rc, header.row_count)?
+/// Reads and decompresses a column chunk, or the rowids for `None`. The result is empty for a
+/// column that the page does not store, and no stored chunk is empty.
+fn read_chunk(
+    file: &mut File,
+    meta: &PageMeta,
+    (data_base, header): &(u64, PaxHeader),
+    col: Option<usize>,
+) -> Result<Vec<u8>> {
+    let chunk = match col {
+        None => &header.rowids_chunk,
+        Some(col) if col >= header.stored_col_count => return Ok(Vec::new()),
+        Some(col) => &header.col_chunks[col],
+    };
+    let off = validate_chunk_in_page(meta, *data_base, chunk.rel_offset, chunk.stored_len)?;
+    file.seek(SeekFrom::Start(off))?;
+    let mut buf = vec![0u8; chunk.stored_len as usize];
+    file.read_exact(&mut buf)?;
+    if let Cow::Owned(raw) = unpack_chunk(&buf, chunk, col.is_none())? {
+        return Ok(raw);
+    }
+    Ok(buf)
+}
+
+/// `chunk` returns what `read_chunk` does.
+fn decode_batch(
+    schema: &TableSchema,
+    meta: &PageMeta,
+    needed_cols: &[bool],
+    need_rowids: bool,
+    mut chunk: impl FnMut(Option<usize>) -> Result<Arc<Vec<u8>>>,
+) -> Result<ColumnBatch> {
+    let row_count = meta.row_count as usize;
+    let needed = |col: usize| needed_cols.get(col).copied().unwrap_or(false);
+    let int_pk_col = schema.integer_pk_col();
+    let mut rowids = if need_rowids || int_pk_col.is_some_and(needed) {
+        decode_i64_stream(&chunk(None)?, &mut 0, row_count)?
     } else {
         Vec::new()
     };
 
-    let num_cols = schema.columns.len();
-    let mut columns: Vec<Option<ColumnVector>> = vec![None; num_cols];
-
-    for (c_idx, col_def) in schema.columns.iter().enumerate() {
-        if !needed_cols.get(c_idx).copied().unwrap_or(false) {
-            continue;
-        }
-        if Some(c_idx) == int_pk_col {
-            let pk_data = if need_rowids {
-                rowids.clone()
+    let mut columns: Vec<Option<ColumnVector>> = vec![None; schema.columns.len()];
+    for (c_idx, col_def) in schema.columns.iter().enumerate().filter(|&(c_idx, _)| needed(c_idx)) {
+        columns[c_idx] = Some(if Some(c_idx) == int_pk_col {
+            let data = if need_rowids { rowids.clone() } else { std::mem::take(&mut rowids) };
+            ColumnVector::Int64 { data, valid: None }
+        } else {
+            let raw = chunk(Some(c_idx))?;
+            if raw.is_empty() {
+                ColumnVector::filled(col_def.col_type, col_def.default_value.as_ref(), row_count)
             } else {
-                std::mem::take(&mut rowids)
-            };
-            columns[c_idx] = Some(ColumnVector::Int64 {
-                data: pk_data,
-                valid: None,
-            });
-            continue;
-        }
-        if c_idx >= header.stored_col_count {
-            columns[c_idx] = Some(ColumnVector::filled(
-                col_def.col_type,
-                col_def.default_value.as_ref(),
-                header.row_count,
-            ));
-            continue;
-        }
-        let cm = &header.col_chunks[c_idx];
-        let off = validate_chunk_in_page(meta, data_base, cm.rel_offset, cm.stored_len)?;
-        file.seek(SeekFrom::Start(off))?;
-        let mut buf = vec![0u8; cm.stored_len as usize];
-        file.read_exact(&mut buf)?;
-        columns[c_idx] = Some(decode_column_chunk_vector(
-            col_def.col_type,
-            &buf,
-            cm,
-            header.row_count,
-        )?);
+                decode_column_vector(col_def.col_type, &raw, &mut 0, row_count)?
+            }
+        });
+    }
+    Ok(ColumnBatch { row_count, rowids, columns })
+}
+
+/// Reads pages for one worker of a scan. It opens the file for the first chunk that is not in the
+/// cache.
+pub(crate) struct PageReader<'a> {
+    path: &'a Path,
+    chunks: &'a ChunkCache,
+    file: Option<File>,
+}
+
+impl<'a> PageReader<'a> {
+    pub(crate) fn new(path: &'a Path, cache: &'a PageCache) -> Self {
+        PageReader { path, chunks: &cache.chunks, file: None }
     }
 
-    Ok(ColumnBatch {
-        row_count: header.row_count,
-        rowids,
-        columns,
-    })
+    fn file(&mut self) -> Result<&mut File> {
+        if self.file.is_none() {
+            self.file = Some(File::open(self.path)?);
+        }
+        Ok(self.file.as_mut().unwrap())
+    }
+
+    pub(crate) fn rows(
+        &mut self,
+        schema: &TableSchema,
+        meta: &PageMeta,
+        needed_cols: Option<&[bool]>,
+    ) -> Result<Vec<Row>> {
+        read_pax_page_from_file(self.file()?, schema, meta, needed_cols)
+    }
+
+    pub(crate) fn batch(
+        &mut self,
+        schema: &TableSchema,
+        meta: &PageMeta,
+        needed_cols: &[bool],
+        need_rowids: bool,
+    ) -> Result<ColumnBatch> {
+        let mut header = None;
+        decode_batch(schema, meta, needed_cols, need_rowids, |col| {
+            // A page that another one replaced has another CRC32.
+            let key = (meta.page_id, meta.crc32, col);
+            if let Some(chunk) = self.chunks.get(&key) {
+                return Ok(chunk);
+            }
+            let file = self.file()?;
+            if header.is_none() {
+                header = Some(read_pax_header_from_file(file, meta)?);
+            }
+            let chunk = Arc::new(read_chunk(file, meta, header.as_ref().unwrap(), col)?);
+            self.chunks.insert(key, Arc::clone(&chunk));
+            Ok(chunk)
+        })
+    }
 }
 
 impl StorageFile {
