@@ -160,8 +160,9 @@ fn other_values_and_errors_match() {
             ("SELECT u, COUNT(*) FROM f JOIN one ON a = one.id GROUP BY u", true),
             ("SELECT g, LAST(d, f.id), FIRST(price, f.id) FROM f JOIN one ON a = one.id GROUP BY g", true),
             ("SELECT g, MAX(raw) FROM f JOIN one ON a = one.id GROUP BY g", true),
+            ("SELECT r, COUNT(*) FROM f JOIN one ON a = one.id GROUP BY r", true),
+            ("SELECT r, d, SUM(price) FROM f JOIN one ON a = one.id GROUP BY r, d ORDER BY r DESC, d", true),
             // Keys and joins that stay on the row path.
-            ("SELECT r, COUNT(*) FROM f JOIN one ON a = one.id GROUP BY r", false),
             ("SELECT raw, COUNT(*) FROM f JOIN one ON a = one.id GROUP BY raw", false),
             ("SELECT COUNT(*) FROM f JOIN one ON f.r = one.price", false),
             ("SELECT COUNT(*) FROM f JOIN one ON f.a = one.price", false),
