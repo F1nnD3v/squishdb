@@ -1,0 +1,232 @@
+//! Aggregates over inner joins, which `src/join_columns.rs` runs over columns.
+//!
+//! `SELECT DISTINCT` always takes the row path and joins the tables in the same order, so it is the
+//! reference. Every query here names its group keys, so DISTINCT removes no row. Results must match
+//! bit for bit, in the same order.
+
+use squishdb::types::Value;
+use squishdb::{Database, DbOptions, QueryResult};
+
+struct TempDb(std::path::PathBuf);
+
+impl Drop for TempDb {
+    fn drop(&mut self) {
+        for suffix in ["", "-wal", ".lock"] {
+            let _ = std::fs::remove_file(format!("{}{}", self.0.display(), suffix));
+        }
+    }
+}
+
+fn open(name: &str, workers: usize) -> (Database, TempDb) {
+    let file = format!("squishdb_join_aggregates_{name}_{workers}_{}.sqdb", std::process::id());
+    let file = TempDb(std::env::temp_dir().join(file));
+    let opts = DbOptions { page_rows: 64, parallel_workers: workers, ..Default::default() };
+    (Database::open_with_options(&file.0, opts).unwrap(), file)
+}
+
+fn run(db: &mut Database, sql: &str) -> Result<(Vec<String>, Vec<Vec<Value>>), String> {
+    match db.execute(sql).map_err(|e| e.to_string())?.pop() {
+        Some(QueryResult::Rows { columns, rows, .. }) => Ok((columns, rows)),
+        other => panic!("Expected rows for `{sql}`, got {other:?}"),
+    }
+}
+
+fn is_columnar(db: &mut Database, sql: &str) -> bool {
+    match db.execute(&format!("EXPLAIN {sql}")).as_deref() {
+        Ok([QueryResult::Message(plan)]) => plan.contains("COLUMNAR HASH AGGREGATE"),
+        _ => false,
+    }
+}
+
+/// Returns the number of rows, or `None` if the query fails on both paths.
+fn check(db: &mut Database, sql: &str) -> Option<usize> {
+    let rest = sql.strip_prefix("SELECT ").unwrap();
+    let reference = format!("SELECT DISTINCT {rest}");
+    assert!(!is_columnar(db, &reference));
+    let (got, want) = (run(db, sql), run(db, &reference));
+    // Debug keeps -0.0, the type and all digits of each value.
+    assert_eq!(format!("{got:?}"), format!("{want:?}"), "{sql}");
+    got.ok().map(|(_, rows)| rows.len())
+}
+
+/// `f` has the most rows. `one` has a row for each key, and `few` fits in the row buffer.
+fn tables(db: &mut Database) {
+    db.execute(
+        "CREATE TABLE f (id INTEGER, a INTEGER, b INTEGER, r REAL, d TEXT, u TEXT, big INTEGER);
+         CREATE TABLE one (id INTEGER PRIMARY KEY, g INTEGER, name TEXT, price REAL, raw BLOB);
+         CREATE TABLE two (x INTEGER, y INTEGER, label TEXT, w REAL);
+         CREATE TABLE few (k INTEGER, r REAL, t TEXT);",
+    )
+    .unwrap();
+    let null = |n: i64, every: i64, v: Value| if n % every == 0 { Value::Null } else { v };
+    let reals = [0.0, -0.0, f64::NAN, 0.1, 1e300, -2.7];
+    let f = |i: i64| {
+        let n = i * 7919 % 10_007;
+        vec![
+            Value::Integer(i),
+            null(n, 11, Value::Integer(n % 700)),
+            null(n, 7, Value::Integer(n % 23 - 3)),
+            null(n, 9, Value::Real(if n % 5 == 0 { reals[n as usize % 6] } else { n as f64 / 7.0 })),
+            null(n, 8, Value::Text(["", "a", "A", "\u{e9}"][n as usize % 4].into())),
+            null(n, 13, Value::Text(format!("text {}", n % 1500))),
+            Value::Integer(if i == 1999 { i64::MAX - 5 } else { 1 }),
+        ]
+    };
+    let one = |i: i64| {
+        let name = Value::Text(format!("name {}", i % 90));
+        vec![Value::Integer(i), null(i, 6, Value::Integer(i % 12)), name, Value::Real(i as f64 / 3.0), Value::Blob(vec![i as u8])]
+    };
+    // Extreme keys, for which the range of a key does not fit in an integer.
+    let two = |i: i64| {
+        let x = if i < 2 { [i64::MIN, i64::MAX][i as usize] } else { i % 40 };
+        let label = Value::Text(if i % 2 == 0 { "even".into() } else { format!("label {i}") });
+        vec![null(i + 1, 10, Value::Integer(x)), Value::Integer(i % 23 - 3), label, null(i, 5, Value::Real(0.1 * i as f64))]
+    };
+    db.bulk_insert("f", (0..2000).map(f).collect()).unwrap();
+    db.bulk_insert("one", (0..600).map(one).collect()).unwrap();
+    db.bulk_insert("two", (0..300).map(two).collect()).unwrap();
+    db.execute(
+        "ALTER TABLE f ADD COLUMN late INTEGER DEFAULT 5;
+         ALTER TABLE f ADD COLUMN gap TEXT;
+         DELETE FROM f WHERE id BETWEEN 100 AND 300 OR id = 7;
+         UPDATE f SET a = 3, d = 'new' WHERE id BETWEEN 1500 AND 1520;
+         DELETE FROM one WHERE id = 50;
+         INSERT INTO few VALUES (1, 0.5, 'x'), (2, NULL, 'y'), (2, 1.5, NULL), (NULL, 2.5, 'x'), (4, -0.0, 'z');
+         INSERT INTO f VALUES (9000, 9, 2, 0.3, 'hot', 'hot', 1, 6, 'gap'), (9001, NULL, NULL, NULL, NULL, NULL, 1, NULL, NULL);
+         INSERT INTO two VALUES (9, 2, 'hot', 0.7), (NULL, NULL, NULL, NULL);",
+    )
+    .unwrap();
+}
+
+const JOINS: &[&str] = &[
+    "f JOIN one ON f.a = one.id",
+    "one JOIN f ON one.id = f.a AND one.g = f.b",
+    "f JOIN one ON f.a = one.id JOIN two ON two.y = f.b",
+    "f JOIN two ON two.x = f.b JOIN few ON few.k = two.y",
+    "few JOIN one ON few.k = one.g JOIN f ON f.a = one.id JOIN two ON two.x = f.a",
+    "two JOIN one ON two.x = one.id",
+    "f JOIN one ON f.a = one.id AND (f.r > one.price OR one.name LIKE '%7%')",
+    "f JOIN few ON f.b = few.k AND f.r > few.r",
+    "f AS f JOIN one ON f.a = one.id AND f.b * 3 > one.g",
+];
+
+#[test]
+fn columns_match_rows() {
+    for workers in [1, 4] {
+        let (mut db, _file) = open("shapes", workers);
+        tables(&mut db);
+        let (mut columnar, mut filled) = (0, 0);
+        for step in ["", "BEGIN; DELETE FROM f WHERE b = 4; UPDATE one SET g = 3 WHERE id < 40; INSERT INTO few VALUES (3, 0.1, 'tx')", "ROLLBACK", "CHECKPOINT"] {
+            db.execute(step).unwrap();
+            for join in JOINS {
+                let mut sides = vec![("f", "f.d", "f.r"), ("one", "one.g", "one.price"), ("two", "two.label", "two.w"), ("few", "few.t", "few.r")];
+                sides.retain(|(table, ..)| join.split([' ', '.']).any(|word| word == *table));
+                for filter in ["", " WHERE {t}.{c} > 1", " WHERE f.d <> 'a' AND f.id < 1700", " WHERE f.id < 0"] {
+                    let (t, key, real) = sides[sides.len() - 1];
+                    let c = real.split('.').nth(1).unwrap();
+                    let filter = filter.replace("{t}", t).replace("{c}", c);
+                    if filter.contains("f.") && !join.contains("f.") {
+                        continue;
+                    }
+                    let (_, other, sum) = sides[0];
+                    for sql in [
+                        format!("SELECT COUNT(*), SUM({real}), AVG({sum}), MIN({key}), MAX({other}) FROM {join}{filter}"),
+                        format!("SELECT {key} AS k, COUNT(*) AS c, SUM({real} * {sum}), COUNT({sum}), COUNT(DISTINCT {other}) FROM {join}{filter} GROUP BY {key}"),
+                        format!("SELECT {key}, {other}, SUM({sum}) AS s, MAX({real}) FROM {join}{filter} GROUP BY {other}, {key} HAVING COUNT(*) > 1 ORDER BY s DESC LIMIT 9 OFFSET 1"),
+                    ] {
+                        columnar += is_columnar(&mut db, &sql) as usize;
+                        filled += check(&mut db, &sql).is_some_and(|rows| rows > 0) as usize;
+                    }
+                }
+            }
+        }
+        assert!(columnar > 330 && filled > 250, "{columnar} over columns, {filled} with rows");
+    }
+}
+
+#[test]
+fn other_values_and_errors_match() {
+    for workers in [1, 4] {
+        let (mut db, _file) = open("values", workers);
+        tables(&mut db);
+        for (sql, columnar) in [
+            // Names of both tables, aliases and expressions.
+            ("SELECT x.id, COUNT(*), MIN(y.id) FROM one AS x JOIN one AS y ON x.id = y.g GROUP BY x.id", true),
+            // Both sides have as many rows, so the order depends on which one the join hashes.
+            ("SELECT y.id, COUNT(*) FROM one AS x JOIN one AS y ON x.id = y.g GROUP BY y.id", true),
+            ("SELECT name AS n, SUM(late), MAX(gap), MIN(u) FROM f JOIN one ON a = one.id GROUP BY n ORDER BY n DESC", true),
+            ("SELECT g + 1, CASE WHEN d = 'a' THEN 1 ELSE 0 END, COUNT(u) FROM f JOIN one ON a = one.id GROUP BY g + 1, CASE WHEN d = 'a' THEN 1 ELSE 0 END", true),
+            ("SELECT 2 * SUM(r) / COUNT(*) AS x, 1 FROM f JOIN one ON a = one.id ORDER BY x", true),
+            ("SELECT u, COUNT(*) FROM f JOIN one ON a = one.id GROUP BY u", true),
+            ("SELECT g, LAST(d, f.id), FIRST(price, f.id) FROM f JOIN one ON a = one.id GROUP BY g", true),
+            ("SELECT g, MAX(raw) FROM f JOIN one ON a = one.id GROUP BY g", true),
+            // Keys and joins that stay on the row path.
+            ("SELECT r, COUNT(*) FROM f JOIN one ON a = one.id GROUP BY r", false),
+            ("SELECT raw, COUNT(*) FROM f JOIN one ON a = one.id GROUP BY raw", false),
+            ("SELECT COUNT(*) FROM f JOIN one ON f.r = one.price", false),
+            ("SELECT COUNT(*) FROM f JOIN one ON f.a = one.price", false),
+            ("SELECT COUNT(*) FROM few AS x JOIN few AS y ON x.r = y.r", false),
+            ("SELECT COUNT(*) FROM f JOIN one ON f.u = one.name", false),
+            ("SELECT COUNT(*) FROM few JOIN one ON few.k < one.g", false),
+            ("SELECT COUNT(*), SUM(two.w) FROM f JOIN one ON f.a = one.id AND f.r > one.price JOIN two ON two.y = f.b", false),
+            ("SELECT COUNT(*), MAX(few.t) FROM f JOIN one ON f.a = one.id LEFT JOIN few ON few.k = one.g", false),
+            ("SELECT COUNT(*), SUM(f.id) FROM f JOIN one ON f.a = one.id LEFT JOIN few ON few.k = one.g", false),
+            ("SELECT COUNT(*) FROM f JOIN one ON f.a = one.id WHERE f.b IN (SELECT k FROM few)", true),
+            ("SELECT COUNT(*), MAX(s.n) FROM f JOIN (SELECT id, name AS n FROM one) AS s ON f.a = s.id", false),
+            // The largest value fits, and more than one of them does not.
+            ("SELECT SUM(big) FROM f JOIN one ON a = one.id WHERE f.id <> 1999", true),
+            ("SELECT f.id, SUM(big) FROM f JOIN one ON a = one.id GROUP BY f.id", true),
+        ] {
+            assert!(check(&mut db, sql).is_some_and(|rows| rows > 0), "{sql}");
+            assert_eq!(is_columnar(&mut db, sql), columnar, "{sql}");
+        }
+        db.execute("UPDATE f SET a = 3 WHERE id = 1999").unwrap();
+        for sql in [
+            "SELECT SUM(big) FROM f JOIN one ON a = one.id",
+            "SELECT SUM(big + 10) FROM f JOIN one ON a = one.id",
+            "SELECT COUNT(*) FROM f JOIN one ON a = one.id AND f.big + 10 > one.g",
+            "SELECT SUM(id) FROM f JOIN one ON a = one.id",
+            "SELECT missing, COUNT(*) FROM f JOIN one ON a = one.id GROUP BY missing",
+            "SELECT COUNT(*) FROM f JOIN one ON a = one.id WHERE missing = 1",
+            "SELECT COUNT(*) FROM f JOIN one ON a = one.id WHERE id = 1",
+        ] {
+            assert_eq!(check(&mut db, sql), None, "{sql}");
+        }
+        // A row that the join or a condition removes causes no error.
+        assert_eq!(check(&mut db, "SELECT SUM(big + 10) FROM f JOIN one ON a = one.id AND f.big < one.id + 9"), Some(1));
+        assert_eq!(check(&mut db, "SELECT SUM(CASE WHEN f.big < 5 THEN f.big + 10 ELSE 0 END) FROM f JOIN one ON a = one.id"), Some(1));
+        assert_eq!(check(&mut db, "SELECT COUNT(*) FROM f JOIN one ON a = one.id AND (f.big > one.g + 600 OR f.big + 10 > one.g)"), Some(1));
+        db.execute("DELETE FROM one").unwrap();
+        assert_eq!(check(&mut db, "SELECT COUNT(*), SUM(r), MIN(u) FROM f JOIN one ON a = one.id"), Some(1));
+        assert_eq!(check(&mut db, "SELECT g, COUNT(*) FROM f JOIN one ON a = one.id GROUP BY g"), Some(0));
+    }
+}
+
+#[test]
+fn a_join_respects_the_memory_limit() {
+    let (mut db, _file) = open("memory", 4);
+    tables(&mut db);
+    let sql = "SELECT u, COUNT(*), MAX(label) FROM f JOIN two ON two.y = f.b GROUP BY u ORDER BY u";
+    assert!(is_columnar(&mut db, sql));
+    let want = format!("{:?}", run(&mut db, sql).unwrap());
+    let (mut fits, mut fails) = (0, 0);
+    for kib in (64..4096).step_by(64) {
+        db.set_memory_limit(Some(kib << 10));
+        match run(&mut db, sql) {
+            Ok(got) => {
+                assert_eq!(format!("{got:?}"), want);
+                fits += 1;
+            }
+            Err(err) => {
+                assert!(err.contains("memory_limit"), "{err}");
+                fails += 1;
+            }
+        }
+    }
+    assert!(fits > 5 && fails > 0, "{fits} {fails}");
+    // Every row pairs with every row.
+    db.set_memory_limit(Some(8 << 20));
+    db.execute("UPDATE f SET late = 1; ").unwrap();
+    let err = run(&mut db, "SELECT COUNT(*) FROM f AS x JOIN f AS y ON x.late = y.late JOIN f AS z ON z.late = y.late").unwrap_err();
+    assert!(err.contains("memory_limit"), "{err}");
+}
