@@ -4660,8 +4660,8 @@ fn find_explicit_select_alias(items: &[SelectItem], name: &str) -> Result<Option
 }
 
 /// Groups with several keys that a worker of the typed path may hold. It allocates two vectors for
-/// each, so `try_aggregate` is faster with more groups, and slower with few.
-const MAX_TYPED_GROUPS: usize = 4096;
+/// each, so `try_aggregate` is faster with more groups.
+pub(crate) const MAX_TYPED_GROUPS: usize = 4096;
 
 /// The rows that `ORDER BY`, `OFFSET` and `LIMIT` leave, in order. Equal rows keep their order.
 ///
@@ -4985,7 +4985,23 @@ fn try_vectorized_group_by(
             found => found.map(Some),
         }
     };
-    let Some(found) = group_by(db, MAX_TYPED_GROUPS)? else {
+    // `try_aggregate` is faster with few groups too, except for texts with small dictionaries and time
+    // buckets. It adds reals up in another order, which changes the last digits.
+    let is_real = |c: usize| base_schema.columns[c].col_type == ColumnType::Real;
+    let same_digits = |kind: &VecAggKind| match *kind {
+        VecAggKind::CountStar | VecAggKind::Count(_) => true,
+        VecAggKind::Sum(c) | VecAggKind::Min(c) | VecAggKind::Max(c) => !is_real(c),
+        _ => false,
+    };
+    let limit = if group_keys.len() > 1
+        && !group_keys.iter().any(|key| matches!(key, VecGroupKey::TimeBucket { .. }))
+        && agg_kinds.iter().all(same_digits)
+    {
+        0
+    } else {
+        MAX_TYPED_GROUPS
+    };
+    let Some(found) = group_by(db, limit)? else {
         return Ok(None);
     };
     let (mut groups, m) = match found {
