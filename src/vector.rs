@@ -2808,15 +2808,26 @@ impl StrGroupMap {
         self.rehash_to(needed);
     }
 
+    /// A map of texts that all differ, with their hashes. The next insert fills the slots.
+    pub(crate) fn from_distinct<'t>(texts: impl ExactSizeIterator<Item = (&'t str, u64)> + Clone) -> Self {
+        let mut map = StrGroupMap::new();
+        map.key_bytes.reserve_exact(texts.clone().map(|(text, _)| text.len()).sum());
+        map.offsets.reserve_exact(texts.len() + 1);
+        map.hashes.reserve_exact(texts.len());
+        map.offsets.push(0);
+        for (text, hash) in texts {
+            map.key_bytes.push_str(text);
+            map.offsets.push(map.key_bytes.len());
+            map.hashes.push(hash);
+        }
+        map
+    }
+
     #[cold]
     #[inline(never)]
     fn grow(&mut self) {
-        let new_cap = if self.slots.is_empty() {
-            64
-        } else {
-            self.slots.len() * 2
-        };
-        self.rehash_to(new_cap);
+        // `from_distinct` leaves texts without slots.
+        self.rehash_to((self.hashes.len() + 1).next_power_of_two().max(32) * 2);
     }
 
     fn rehash_to(&mut self, new_cap: usize) {

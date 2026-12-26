@@ -1187,6 +1187,49 @@ fn many_groups_of_one_integer_key_leave_the_typed_path() {
 }
 
 #[test]
+fn many_different_texts_merge_in_the_order_of_the_rows() {
+    for workers in [1, 4] {
+        let file = TempDb::new(&format!("texts{workers}"));
+        let mut db = file.open(512, workers);
+        // `u` hardly repeats in a page, but it does between pages. `few` has a dictionary.
+        db.execute("CREATE TABLE t (id INTEGER, u TEXT, few TEXT, k INTEGER, r REAL)").unwrap();
+        let row = |id: i64| {
+            let n = id * 7919 % 10_007;
+            let null = |every: i64, v: Value| if n % every == 0 { Value::Null } else { v };
+            let text = match n % 700 {
+                0 => String::new(),
+                1 => "\u{e9}t\u{e9}".into(),
+                _ => format!("{:x}/text {}", n * n, n / 2),
+            };
+            let real = Value::Real([0.0, -0.0, f64::NAN, 1.5][n as usize % 4] + (n % 300) as f64);
+            vec![Value::Integer(id), null(90, Value::Text(text)), Value::Text(format!("f{}", n % 5)), null(8, Value::Integer(n % 6)), real]
+        };
+        db.bulk_insert("t", (0..12_000).map(row).collect()).unwrap();
+        db.execute("DELETE FROM t WHERE id BETWEEN 100 AND 900; UPDATE t SET u = 'mine' WHERE id > 11900").unwrap();
+        db.execute("INSERT INTO t VALUES (90000, 'late', 'late', 1, 0.5), (90001, NULL, NULL, 1, NULL), (90002, 'mine', 'f1', 1, 1.0)").unwrap();
+        for sql in [
+            "SELECT u, COUNT(*) AS c, SUM(k), MAX(few) FROM t GROUP BY u ORDER BY u",
+            "SELECT u, COUNT(*) AS c, MIN(id) FROM t GROUP BY u ORDER BY c DESC, u LIMIT 9",
+            "SELECT u, COUNT(*) AS c FROM t WHERE u <> 'mine' GROUP BY u ORDER BY c DESC, u LIMIT 9",
+            "SELECT few, COUNT(*) AS c FROM t GROUP BY few ORDER BY few",
+            "SELECT COUNT(DISTINCT u), COUNT(DISTINCT id), COUNT(DISTINCT few), SUM(k) FROM t",
+            "SELECT COUNT(DISTINCT r), COUNT(DISTINCT u) FROM t WHERE k > 2",
+            "SELECT k, COUNT(DISTINCT u), COUNT(DISTINCT id), COUNT(*) FROM t GROUP BY k ORDER BY k",
+            "SELECT u, k, COUNT(DISTINCT few), COUNT(DISTINCT u) FROM t GROUP BY u, k ORDER BY u, k",
+            "SELECT r, u, COUNT(*) FROM t GROUP BY r, u ORDER BY u, r LIMIT 3000",
+        ] {
+            assert!(check_ordered(&mut db, sql).unwrap() > 0, "{sql}");
+        }
+        // Without ORDER BY, the groups come in the order of their first rows.
+        assert!(check(&mut db, "SELECT u, COUNT(DISTINCT id), MIN(few) FROM t GROUP BY u"));
+        for (key, columnar) in [("u", true), ("few", false)] {
+            let sql = format!("SELECT {key}, COUNT(*) FROM t GROUP BY {key}");
+            assert_eq!(is_columnar(&mut db, &sql), columnar && workers > 1, "{sql}");
+        }
+    }
+}
+
+#[test]
 fn few_groups_with_several_keys_use_the_pair_maps_if_nothing_rounds() {
     for workers in [1, 4] {
         let file = TempDb::new(&format!("few{workers}"));

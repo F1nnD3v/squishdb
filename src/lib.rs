@@ -4265,13 +4265,18 @@ impl Database {
         };
         let is_full = |t: &VectorGroupTable| t.is_full || t.group_count() > limit.max(sql::MAX_TYPED_GROUPS);
         // About 920 different keys in 1,024 rows are what 4,600 keys in random order give.
+        // A page has no dictionary if its texts hardly repeat.
         let many_keys = |batch: &ColumnBatch| match group_keys {
-            [VecGroupKey::Column(c)] => matches!(&batch.columns[*c], Some(ColumnVector::Int64 { data, .. }) if {
-                let mut sample: Vec<i64> = data.iter().take(1024).copied().collect();
-                sample.sort_unstable();
-                sample.dedup();
-                sample.len() > 920
-            }),
+            [VecGroupKey::Column(c)] => match &batch.columns[*c] {
+                Some(ColumnVector::Int64 { data, .. }) => {
+                    let mut sample: Vec<i64> = data.iter().take(1024).copied().collect();
+                    sample.sort_unstable();
+                    sample.dedup();
+                    sample.len() > 920
+                }
+                Some(ColumnVector::Text { .. }) => true,
+                _ => false,
+            },
             _ => false,
         };
         let mut group_table = new_table();
