@@ -5578,6 +5578,70 @@ fn join_columns(sel: &SelectStmt, alias: &str, schema: &TableSchema) -> Result<V
     Ok((0..used.len()).filter(|&c| used[c]).collect())
 }
 
+/// The columns that `e` names, without those of a subquery.
+fn collect_col_refs<'a>(
+    e: &'a Expr,
+    out: &mut Vec<(Option<&'a str>, &'a str)>,
+) {
+    match e {
+        Expr::Column { table, name } => {
+            out.push((table.as_deref(), name.as_str()));
+        }
+        Expr::UnaryNot(x)
+        | Expr::UnaryNeg(x)
+        | Expr::IsNull { expr: x, .. }
+        | Expr::Cast { expr: x, .. } => collect_col_refs(x, out),
+        Expr::Binary { left, right, .. } => {
+            collect_col_refs(left, out);
+            collect_col_refs(right, out);
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            collect_col_refs(expr, out);
+            collect_col_refs(low, out);
+            collect_col_refs(high, out);
+        }
+        Expr::InList { expr, list, .. } => {
+            collect_col_refs(expr, out);
+            for it in list {
+                collect_col_refs(it, out);
+            }
+        }
+        Expr::Function { args, .. } => {
+            for a in args {
+                collect_col_refs(a, out);
+            }
+        }
+        Expr::Case { whens, else_expr } => {
+            for (c, v) in whens {
+                collect_col_refs(c, out);
+                collect_col_refs(v, out);
+            }
+            if let Some(el) = else_expr {
+                collect_col_refs(el, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// What an `OR` says about one side of a join. `(a.x = 1 AND b.y = 2) OR a.x = 3` can only be true
+/// if `a.x = 1 OR a.x = 3` is. `None` if `expr` is no `OR`, or if one of its parts has no condition
+/// on that side alone.
+fn implied_by_or(expr: &Expr, on_side: &dyn Fn(&Expr) -> bool) -> Option<Expr> {
+    fn one_part(expr: &Expr, on_side: &dyn Fn(&Expr) -> bool) -> Option<Expr> {
+        let mut conditions = Vec::new();
+        split_and_conjuncts(expr, &mut conditions);
+        combine_and_exprs(conditions.into_iter().filter(|c| on_side(c)).cloned().collect())
+    }
+    let Expr::Binary { left, op: BinOp::Or, right } = expr else {
+        return None;
+    };
+    let side = |expr: &Expr| implied_by_or(expr, on_side).or_else(|| one_part(expr, on_side));
+    Some(Expr::Binary { left: Box::new(side(left)?), op: BinOp::Or, right: Box::new(side(right)?) })
+}
+
 /// Whether no condition removes a row. Marks in `failed` the ones that end in an error, for the
 /// caller to test again on the rows that all the others keep.
 fn keeps_or_fails(conditions: &[Expr], failed: &mut [bool], es: &EvalSchema, values: &[Value]) -> bool {
@@ -6512,8 +6576,37 @@ fn execute_select_with_ctes(
                     right_len
                 ));
 
+                // Rows that no pair can keep leave before the join. The side to hash stays the one
+                // with fewer rows before that, because it decides the order of the result.
+                let implied = |side: std::ops::Range<usize>| -> Vec<Expr> {
+                    let on_side = |e: &Expr| {
+                        let mut names = Vec::new();
+                        collect_col_refs(e, &mut names);
+                        !names.is_empty()
+                            && names.iter().all(|(table, name)| {
+                                eval_schema.resolve(*table, name).is_ok_and(|c| side.contains(&c))
+                            })
+                    };
+                    residuals.iter().filter_map(|r| implied_by_or(r, &on_side)).collect()
+                };
+                let on_left = implied(0..left_width);
+                let on_right = implied(left_width..left_width + right_width);
+                // The join tests a condition that fails again.
+                let mut ignored = vec![false; residuals.len()];
+                if !on_left.is_empty() {
+                    rows.retain(|(_, row)| keeps_or_fails(&on_left, &mut ignored, &eval_schema, row));
+                }
+                let right_schema =
+                    EvalSchema::from_names(&right_alias, &right_col_names).with_now(db.stmt_now());
+                let mut keep_right = |mut right_rows: Vec<Vec<Value>>| {
+                    if !on_right.is_empty() {
+                        right_rows.retain(|row| keeps_or_fails(&on_right, &mut ignored, &right_schema, row));
+                    }
+                    right_rows
+                };
+
                 if build_right {
-                    let right_rows = load(db, next_ri, None)?;
+                    let right_rows = keep_right(load(db, next_ri, None)?);
                     let mut ht: HashMap<u64, Vec<usize>> = HashMap::with_capacity(right_rows.len());
                     for (ri, rrow) in right_rows.iter().enumerate() {
                         if let Some(h) = hash_row_keys(rrow, &r_idxs) {
@@ -6548,7 +6641,7 @@ fn execute_select_with_ctes(
                             ht.entry(h).or_default().push(li_pos);
                         }
                     }
-                    let right_rows = load(db, next_ri, Some((&ht, &r_idxs)))?;
+                    let right_rows = keep_right(load(db, next_ri, Some((&ht, &r_idxs)))?);
                     for rrow in &right_rows {
                         if let Some(h) = hash_row_keys(rrow, &r_idxs) {
                             if let Some(bucket) = ht.get(&h) {
@@ -6683,52 +6776,6 @@ fn execute_select_with_ctes(
                     } else {
                         // Leading LEFT JOIN: safely push single-table WHERE conjuncts that ONLY
                         // reference the preserved left table so indexes, Bloom filters, and zone maps work!
-                        fn collect_col_refs<'a>(
-                            e: &'a Expr,
-                            out: &mut Vec<(Option<&'a str>, &'a str)>,
-                        ) {
-                            match e {
-                                Expr::Column { table, name } => {
-                                    out.push((table.as_deref(), name.as_str()));
-                                }
-                                Expr::UnaryNot(x)
-                                | Expr::UnaryNeg(x)
-                                | Expr::IsNull { expr: x, .. }
-                                | Expr::Cast { expr: x, .. } => collect_col_refs(x, out),
-                                Expr::Binary { left, right, .. } => {
-                                    collect_col_refs(left, out);
-                                    collect_col_refs(right, out);
-                                }
-                                Expr::Between {
-                                    expr, low, high, ..
-                                } => {
-                                    collect_col_refs(expr, out);
-                                    collect_col_refs(low, out);
-                                    collect_col_refs(high, out);
-                                }
-                                Expr::InList { expr, list, .. } => {
-                                    collect_col_refs(expr, out);
-                                    for it in list {
-                                        collect_col_refs(it, out);
-                                    }
-                                }
-                                Expr::Function { args, .. } => {
-                                    for a in args {
-                                        collect_col_refs(a, out);
-                                    }
-                                }
-                                Expr::Case { whens, else_expr } => {
-                                    for (c, v) in whens {
-                                        collect_col_refs(c, out);
-                                        collect_col_refs(v, out);
-                                    }
-                                    if let Some(el) = else_expr {
-                                        collect_col_refs(el, out);
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
                         let mut push_parts: Vec<Expr> = Vec::new();
                         let mut rem_parts: Vec<Expr> = Vec::new();
                         if let Some(ref w) = sel_eff.where_clause {

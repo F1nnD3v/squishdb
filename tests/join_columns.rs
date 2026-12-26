@@ -300,3 +300,40 @@ fn a_join_keeps_the_scan_order() {
         }
     }
 }
+
+/// The join takes conditions for each side out of an `OR`. It does not look into a `CASE`.
+#[test]
+fn an_or_over_both_sides_keeps_its_rows() {
+    let (mut db, _file) = open("or");
+    tables(&mut db);
+    let mut filled = 0;
+    for (on, or) in [
+        ("a.id = b.id", "(a.k = 3 AND b.v = '1') OR (b.v = '2' AND a.k > 6 AND a.id > b.k)"),
+        ("a.k = b.k", "a.name = 'n1' OR (a.name = 'n2' AND b.only_b > 1) OR a.id < 9"),
+        ("a.id = b.id", "a.k = 3 OR b.v = '1' OR b.k IS NULL"),
+        ("a.k = b.k", "(late = 5 AND wide <> 'w') OR (late = 6 AND only_b = 1.5)"),
+        ("a.k = b.k", "NOT (a.name = 'n1' OR b.v = '2')"),
+        ("b.k = a.k AND a.id > b.id", "(a.k = 3 AND b.v = '1') OR (a.k = 4 AND b.v = '3' AND 1 = 1)"),
+    ] {
+        for from in ["ta AS a JOIN tb AS b", "tb AS b JOIN ta AS a", "tc AS c JOIN tb AS b ON b.k = c.k JOIN ta AS a"] {
+            for filter in ["", " AND a.id > 100", " AND b.id < 9"] {
+                let sql = |or: &str| format!("SELECT a.id, b.* FROM {from} ON {on} AND {or}{filter}");
+                let got = run(&mut db, &sql(&format!("({or})"))).unwrap().1;
+                let want = run(&mut db, &sql(&format!("CASE WHEN {or} THEN 1 ELSE 0 END = 1"))).unwrap().1;
+                assert_eq!(format!("{got:?}"), format!("{want:?}"), "{}", sql(or));
+                filled += usize::from(!got.is_empty());
+            }
+        }
+    }
+    assert!(filled > 35, "{filled}");
+    // Row 1 of `tb` has the largest `id`, `k = 1` and `v = '1'`.
+    for (or, fails) in [
+        ("b.id * 2 > 60 OR b.id < 5", true),
+        ("(b.id * 2 > 60 AND a.id > 5) OR (b.id < 5 AND a.k = 2)", true),
+        ("(b.id * 2 > 60 AND b.v = '2') OR b.v = '3'", false),
+        ("b.v = '1' OR b.id * 2 > 60", false),
+    ] {
+        let sql = format!("SELECT COUNT(*) FROM ta AS a JOIN tb AS b ON a.k = b.k AND ({or})");
+        assert_eq!(run(&mut db, &sql).is_err(), fails, "{sql}");
+    }
+}
