@@ -159,6 +159,12 @@ impl TextBuffer {
         Some(&self.data[start..end])
     }
 
+    /// Bytes of text `idx`, or 0 if there is none.
+    #[inline]
+    pub(crate) fn byte_len_at(&self, idx: usize) -> usize {
+        self.offsets.get(idx + 1).map_or(0, |end| end - self.offsets[idx])
+    }
+
     #[inline]
     pub fn as_str_at(&self, idx: usize) -> &str {
         let start = self.offsets[idx];

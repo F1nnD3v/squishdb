@@ -4,9 +4,11 @@
 //! planner. The other columns are then read for the rows whose key has a partner on the other side.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
 
 use crate::aggregate::Plan;
 use crate::index::hash_value;
+use crate::join_columns::{concat, gather};
 use crate::memory::{value_rows_bytes, Held};
 use crate::scan::{decoded_bytes, pages_to_scan};
 use crate::shared::Shared;
@@ -98,7 +100,8 @@ impl JoinScan {
                 if slots.is_empty() {
                     continue;
                 }
-                let keys: Vec<_> = keys.iter().map(|&key| batch.columns[kept[key]].clone()).collect();
+                let keys: Vec<_> = keys.iter().map(|&key| batch.columns[kept[key]].take()).collect();
+                plan.buffers.give_columns(batch.columns);
                 held.add(&what, || {
                     let keys: usize = keys.iter().flatten().map(ColumnVector::mem_bytes).sum();
                     keys + slots.len() * std::mem::size_of::<usize>()
@@ -143,6 +146,111 @@ impl JoinScan {
         };
         let key = self.keys.iter().position(|&k| k == key)?;
         hash_value(&page.keys[key].as_ref()?.get_value(page.slots[row - page.before]))
+    }
+
+    /// The INTEGER join key in column `key` of every row. `None` if `key` is no join key.
+    pub(crate) fn key_column(&self, db: &Database, key: usize) -> Option<ColumnVector> {
+        let at = self.keys.iter().position(|&k| k == key)?;
+        let ints = |page: &KeptPage| matches!(page.keys[at], Some(ColumnVector::Int64 { .. }));
+        if !self.pages.iter().all(ints) {
+            return None;
+        }
+        let mut data = vec![0; self.len];
+        let mut valid = Vec::new();
+        self.fill_key(db, at, &mut data, |key, slot| if let ColumnVector::Int64 { data, .. } = key { data[slot] } else { 0 });
+        let hot = &mut data[self.len - self.hot.len()..];
+        for (value, row) in hot.iter_mut().zip(&self.hot) {
+            *value = if let Value::Integer(v) = row[key] { v } else { 0 };
+        }
+        let has_null = |page: &KeptPage| matches!(&page.keys[at], Some(ColumnVector::Int64 { valid: Some(_), .. }));
+        if self.pages.iter().any(has_null) || self.hot.iter().any(|row| row[key].is_null()) {
+            valid = vec![true; self.len];
+            self.fill_key(db, at, &mut valid, ColumnVector::is_valid);
+            let hot = &mut valid[self.len - self.hot.len()..];
+            hot.iter_mut().zip(&self.hot).for_each(|(valid, row)| *valid = !row[key].is_null());
+        }
+        Some(ColumnVector::Int64 { data, valid: (!valid.is_empty()).then_some(valid) })
+    }
+
+    /// Sets the values of the rows in pages, page by page on all workers.
+    fn fill_key<T: Send>(
+        &self,
+        db: &Database,
+        at: usize,
+        mut values: &mut [T],
+        value: impl Fn(&ColumnVector, usize) -> T + Sync,
+    ) {
+        let mut parts = Vec::with_capacity(self.pages.len());
+        for page in &self.pages {
+            let (part, rest) = values.split_at_mut(page.slots.len());
+            parts.push((page, Mutex::new(part)));
+            values = rest;
+        }
+        db.pool.execute_each(&parts, |(page, part)| {
+            let mut part = part.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(key) = &page.keys[at] {
+                part.iter_mut().zip(&page.slots).for_each(|(out, &slot)| *out = value(key, slot));
+            }
+        });
+    }
+
+    /// The columns of the result that `needed` marks, for the ascending `rows` of the kept rows.
+    pub(crate) fn columns(
+        &self,
+        db: &Database,
+        needed: &[bool],
+        rows: &[usize],
+    ) -> Result<Vec<Option<ColumnVector>>> {
+        let what = format!("The rows of '{}'", self.schema.name);
+        let memory = &db.memory;
+        let mut rest = vec![false; self.schema.columns.len()];
+        self.kept.iter().zip(needed).for_each(|(&column, &needed)| rest[column] = needed);
+        let page_bytes = |page: &PageMeta| decoded_bytes(page, &self.schema, Some(&rest));
+        let largest = || self.pages.iter().map(|p| page_bytes(&p.page)).max().unwrap_or(0);
+        let mut used = Vec::new();
+        let mut left = rows;
+        for page in &self.pages {
+            let end = left.partition_point(|&row| row < page.before + page.slots.len());
+            if end > 0 {
+                used.push((page, &left[..end]));
+            }
+            left = &left[end..];
+        }
+        let workers = memory.workers(db.pool.worker_count(), largest).min(used.len()).max(1);
+        let shards: Vec<&[(&KeptPage, &[usize])]> = used.chunks(used.len().div_ceil(workers).max(1)).collect();
+        let read: Vec<usize> = (0..self.kept.len()).filter(|&at| needed[at]).collect();
+        let parts = db.pool.execute_indexed(&shards, |_, shard| -> Result<Vec<Vec<ColumnVector>>> {
+            let mut page_held = memory.hold();
+            let mut reader = PageReader::new(&db.path, &db.cache);
+            let mut parts: Vec<Vec<ColumnVector>> = read.iter().map(|_| Vec::new()).collect();
+            for (page, rows) in *shard {
+                page_held.set(&what, || page_bytes(&page.page))?;
+                let batch = reader.batch(&self.schema, &page.page, &rest, false)?;
+                let slots = rows.iter().map(|row| page.slots[row - page.before]);
+                for (part, &at) in parts.iter_mut().zip(&read) {
+                    let column = &self.schema.columns[self.kept[at]];
+                    part.push(match &batch.columns[self.kept[at]] {
+                        Some(read) => gather(read, slots.clone(), &db.cache.buffers),
+                        None => ColumnVector::filled(column.col_type, None, rows.len()),
+                    });
+                }
+                db.cache.buffers.give_columns(batch.columns);
+            }
+            Ok(parts)
+        });
+        let mut parts = parts.into_iter().collect::<Result<Vec<_>>>()?;
+        let stored = self.len - self.hot.len();
+        let mut columns: Vec<Option<ColumnVector>> = self.kept.iter().map(|_| None).collect();
+        for (n, &at) in read.iter().enumerate() {
+            let col_type = self.schema.columns[self.kept[at]].col_type;
+            let mut pages: Vec<ColumnVector> = parts.iter_mut().flat_map(|part| std::mem::take(&mut part[n])).collect();
+            let hot: Vec<Value> = left.iter().map(|row| self.hot[row - stored][at].clone()).collect();
+            if !hot.is_empty() || pages.is_empty() {
+                pages.push(ColumnVector::from_values(col_type, hot));
+            }
+            columns[at] = Some(concat(col_type, pages));
+        }
+        Ok(columns)
     }
 
     /// The kept rows in scan order. With `partners`, rows without a partner may be missing. With

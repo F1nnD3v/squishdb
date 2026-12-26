@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::index::{hash_value, splitmix64, BloomFilter, IndexKind, RangeBound};
 use crate::aggregate::{canonical, may_fail, try_aggregate};
+use crate::join_columns::{try_join_aggregate, Input, Side, Step};
 use crate::join_scan::{JoinScan, Partners};
 use crate::join_stats::distinct_keys;
 use crate::pax::ColumnZoneMap;
@@ -3157,7 +3158,7 @@ impl EvalSchema {
     }
 
     #[inline]
-    fn resolve(&self, table: Option<&str>, name: &str) -> Result<usize> {
+    pub(crate) fn resolve(&self, table: Option<&str>, name: &str) -> Result<usize> {
         if let Some(t) = table {
             let mut found: Option<usize> = None;
             for (idx, (ta, cn)) in self.cols.iter().enumerate() {
@@ -5649,6 +5650,85 @@ fn keeps_or_fails(conditions: &[Expr], failed: &mut [bool], es: &EvalSchema, val
     })
 }
 
+/// Takes the conditions of a join that have all their tables in `active_mask`. Returns the pairs of
+/// equal columns, one before `left_width` and one counted from there, and the other conditions.
+fn take_join_conjuncts(
+    conjuncts: &[(u64, Expr)],
+    used: &mut [bool],
+    active_mask: u64,
+    names: &EvalSchema,
+    left_width: usize,
+) -> (Step, Vec<Expr>) {
+    let mut equi_pairs = Vec::new();
+    let mut residuals = Vec::new();
+    for ((mask, expr), used) in conjuncts.iter().zip(used) {
+        if *used || (*mask & !active_mask) != 0 {
+            continue;
+        }
+        *used = true;
+        let column = |e: &Expr| match e {
+            Expr::Column { table, name } => names.resolve(table.as_deref(), name).ok(),
+            _ => None,
+        };
+        let sides = match expr {
+            Expr::Binary { left, op: BinOp::Eq, right } => (column(left), column(right)),
+            _ => (None, None),
+        };
+        match sides {
+            (Some(a), Some(b)) if a < left_width && b >= left_width => equi_pairs.push((a, b - left_width)),
+            (Some(a), Some(b)) if b < left_width && a >= left_width => equi_pairs.push((b, a - left_width)),
+            _ => residuals.push(expr.clone()),
+        }
+    }
+    (equi_pairs, residuals)
+}
+
+/// Runs an inner join of tables with aggregates over columns, or returns `None` if the row path has
+/// to run it. `rows` and `scans` hold the rows of each table.
+fn join_over_columns(
+    db: &Database,
+    sel: &SelectStmt,
+    metas: &[RelMeta],
+    order: &[usize],
+    conjuncts: &[(u64, Expr)],
+    rows: &[Vec<Vec<Value>>],
+    scans: &[Option<JoinScan>],
+) -> Result<Option<(Vec<String>, Vec<Vec<Value>>, Vec<String>)>> {
+    let mut sides = Vec::with_capacity(order.len());
+    let mut names = EvalSchema { cols: Vec::new(), now: db.stmt_now() };
+    let (mut steps, mut rest) = (Vec::new(), Vec::new());
+    let (mut active_mask, mut used) = (0, vec![false; conjuncts.len()]);
+    for &ri in order {
+        let meta = &metas[ri];
+        let Some(schema) = meta.physical_table.as_ref().and_then(|table| db.table_schema(table)) else {
+            return Ok(None);
+        };
+        let left_width = names.cols.len();
+        names.extend(&meta.alias, &meta.col_names);
+        active_mask |= if ri < 64 { 1u64 << ri } else { 0 };
+        if !sides.is_empty() {
+            // A condition before the last join would change the number of rows, on which the side to
+            // hash depends.
+            if !rest.is_empty() {
+                return Ok(None);
+            }
+            let step;
+            (step, rest) = take_join_conjuncts(conjuncts, &mut used, active_mask, &names, left_width);
+            steps.push(step);
+        }
+        sides.push(Side {
+            alias: &meta.alias,
+            columns: meta.kept_cols.iter().map(|&c| schema.columns[c].clone()).collect(),
+            input: scans[ri].as_ref().map_or(Input::Rows(&rows[ri]), Input::Scan),
+        });
+    }
+    match try_join_aggregate(db, sel, &sides, &steps, &names, combine_and_exprs(rest).as_ref()) {
+        // The row path decides which statements fail, and with which message.
+        Err(Error::Sql(_)) => Ok(None),
+        other => other,
+    }
+}
+
 /// Calls `probe` for each row on all workers. The joined rows keep the order of `rows`, and the
 /// first error is that of the first part.
 fn join_in_parts<T: Sync>(
@@ -6482,12 +6562,8 @@ fn execute_select_with_ctes(
             })
         };
 
-        let edge_keys: Vec<f64> = equi_edges
-            .iter()
-            .map(|&(ra, ca, rb, cb)| {
-                distinct(ra, ca).max(distinct(rb, cb))
-            })
-            .collect();
+        let edge_keys: Vec<f64> =
+            db.pool.execute_each(&equi_edges, |&(ra, ca, rb, cb)| distinct(ra, ca).max(distinct(rb, cb)));
         let join_order = plan_inner_join_order(
             &all_metas[..inner_count],
             &filtered_cards,
@@ -6502,6 +6578,19 @@ fn execute_select_with_ctes(
             "COST-BASED JOIN ORDER [{}]",
             order_desc.join(" -> ")
         ));
+
+        let has_aggregate = |item: &SelectItem| matches!(item, SelectItem::Expr { expr, .. } if expr_contains_aggregate(expr));
+        let has_groups =
+            !sel_eff.group_by.is_empty() || sel_eff.having.is_some() || sel_eff.items.iter().any(has_aggregate);
+        if has_groups && inner_count == all_metas.len() && post_where.is_empty() {
+            let found =
+                join_over_columns(db, &sel_eff, &all_metas, &join_order, &join_conjuncts, &rel_rows, &rel_scans)?;
+            if let Some((labels, rows, notes)) = found {
+                plan_notes.extend(notes);
+                plan_notes.push(format!("COLUMNAR HASH AGGREGATE (group_by={}) -> {} groups", sel_eff.group_by.len(), rows.len()));
+                return Ok((labels, rows, plan_notes.join("\n  -> ")));
+            }
+        }
 
         // Execute left-deep joins in optimal cost order with multi-column smaller-side hash joins
         let first_ri = join_order[0];
@@ -6565,51 +6654,8 @@ fn execute_select_with_ctes(
                 active_mask |= 1u64 << next_ri;
             }
 
-            // Pull all join conjuncts now completely covered by `active_mask`
-            let mut equi_pairs: Vec<(usize, usize)> = Vec::new();
-            let mut residuals: Vec<Expr> = Vec::new();
-            for (ci, (cmask, cexpr)) in join_conjuncts.iter().enumerate() {
-                if used_conjunct[ci] || (*cmask & !active_mask) != 0 {
-                    continue;
-                }
-                used_conjunct[ci] = true;
-                let mut extracted = false;
-                if let Expr::Binary {
-                    left,
-                    op: BinOp::Eq,
-                    right,
-                } = cexpr
-                {
-                    if let (
-                        Expr::Column {
-                            table: lt,
-                            name: ln,
-                        },
-                        Expr::Column {
-                            table: rt,
-                            name: rn,
-                        },
-                    ) = (left.as_ref(), right.as_ref())
-                    {
-                        let li = eval_schema.resolve(lt.as_deref(), ln).ok();
-                        let ri = eval_schema.resolve(rt.as_deref(), rn).ok();
-                        match (li, ri) {
-                            (Some(a), Some(b)) if a < left_width && b >= left_width => {
-                                equi_pairs.push((a, b - left_width));
-                                extracted = true;
-                            }
-                            (Some(a), Some(b)) if b < left_width && a >= left_width => {
-                                equi_pairs.push((b, a - left_width));
-                                extracted = true;
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                if !extracted {
-                    residuals.push(cexpr.clone());
-                }
-            }
+            let (equi_pairs, residuals) =
+                take_join_conjuncts(&join_conjuncts, &mut used_conjunct, active_mask, &eval_schema, left_width);
 
             let mut failed = vec![false; residuals.len()];
             let mut joined = HeldRows::new(db.memory());
