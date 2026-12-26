@@ -3311,9 +3311,10 @@ impl VectorGroupTable {
         groups * row + heap
     }
 
-    /// Number of groups with several keys. Groups whose hashes collide count once.
-    pub(crate) fn multi_len(&self) -> usize {
-        self.multi_groups.len()
+    /// Number of groups with one INTEGER key or several keys. Groups with several keys whose hashes
+    /// collide count once.
+    pub(crate) fn group_count(&self) -> usize {
+        self.multi_groups.len() + self.int_keys.len()
     }
 
     fn merge_multi_entry(&mut self, key: Vec<Value>, accs: Vec<VecAggAcc>) {

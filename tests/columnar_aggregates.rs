@@ -1141,6 +1141,52 @@ fn one_key_picks_its_groups_like_the_row_path() {
 
 /// Sums of reals keep the typed path, whose digits depend on the pages of each worker.
 #[test]
+fn many_groups_of_one_integer_key_leave_the_typed_path() {
+    for workers in [1, 4] {
+        let file = TempDb::new(&format!("one_integer{workers}"));
+        let mut db = file.open(2048, workers);
+        // `sorted` repeats in neighboring rows, `mixed` does not. `few` has few values.
+        db.execute("CREATE TABLE t (id INTEGER, sorted INTEGER, mixed INTEGER, few INTEGER, r REAL, d TEXT)").unwrap();
+        let row = |id: i64| {
+            let n = id * 7919 % 40_009;
+            let null = |every: i64, v: Value| if n % every == 0 { Value::Null } else { v };
+            let mixed = match n % 5000 {
+                1 => i64::MIN,
+                2 => i64::MAX,
+                _ => n / 2,
+            };
+            vec![
+                Value::Integer(id),
+                null(31, Value::Integer(id / 2 - 9000)),
+                null(37, Value::Integer(mixed)),
+                null(7, Value::Integer(n % 5)),
+                // These add up without rounding, in any order.
+                Value::Real(n as f64 / 8.0),
+                Value::Text(format!("d{}", n % 3)),
+            ]
+        };
+        db.bulk_insert("t", (0..40_000).map(row).collect()).unwrap();
+        db.execute("DELETE FROM t WHERE id BETWEEN 100 AND 900; UPDATE t SET mixed = 77 WHERE id > 39900").unwrap();
+        db.execute("INSERT INTO t VALUES (90000, 1, 1, 1, 0.5, 'late'), (90001, NULL, NULL, 1, NULL, NULL), (90002, 1000000, 1000000, 1, 1.0, 'a')")
+            .unwrap();
+        for (key, many) in [("sorted", true), ("mixed", true), ("few", false)] {
+            for (sum, columnar) in [("SUM(few)", many), ("SUM(r)", false)] {
+                let base = format!("SELECT {key}, COUNT(*) AS c, {sum}, MIN(d), MAX(id) FROM t");
+                for rest in ["", "ORDER BY c DESC, {k} LIMIT 9", "WHERE id > 20000 {g} ORDER BY {k}", "WHERE few = 1 {g} ORDER BY {k} DESC", "{g} HAVING c > 1 ORDER BY {k}"] {
+                    let group = format!("GROUP BY {key}");
+                    let rest = if rest.contains("{g}") { rest.to_string() } else { format!("{{g}} {rest}") };
+                    let rest = if rest.contains("ORDER BY") { rest } else { rest + " ORDER BY {k}" };
+                    let sql = format!("{base} {rest}").replace("{g}", &group).replace("{k}", key);
+                    assert!(check_ordered(&mut db, &sql).unwrap() > 0, "{sql}");
+                }
+                let sql = format!("{base} GROUP BY {key} ORDER BY {key}");
+                assert_eq!(is_columnar(&mut db, &sql), columnar, "{sql}");
+            }
+        }
+    }
+}
+
+#[test]
 fn few_groups_with_several_keys_use_the_pair_maps_if_nothing_rounds() {
     for workers in [1, 4] {
         let file = TempDb::new(&format!("few{workers}"));
