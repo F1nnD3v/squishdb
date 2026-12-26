@@ -28,7 +28,7 @@ paramstyle = "qmark"
 try:
     __version__ = _metadata.version("squishdb")
 except _metadata.PackageNotFoundError:
-    __version__ = "0.6.0a1"
+    __version__ = "0.6.0a2"
 
 
 class Error(Exception):
