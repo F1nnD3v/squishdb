@@ -1484,18 +1484,16 @@ impl Database {
                 });
             let parts = parts.into_iter().collect::<Result<Vec<_>>>()?;
             let entries: usize = parts.iter().flat_map(|(part, _)| &part.keys).map(|key| key.map.pairs.len()).sum();
-            // Besides the parts, `merge_all` holds a copy of each pair and four numbers for it.
+            // Besides the parts, `merge_all` holds up to four copies of each pair and ten numbers for it.
             let mut merge_held = memory.hold();
-            let copies = || entries * (std::mem::size_of::<Pair>() + 4 * std::mem::size_of::<u32>());
+            let copies = || entries * (4 * std::mem::size_of::<Pair>() + 10 * std::mem::size_of::<u32>());
             let fits = merge_held.add(&what, copies).is_ok();
-            if entries < MERGE_TOGETHER || !fits {
-                merge_held.shrink_to(0);
-            }
             if entries >= MERGE_TOGETHER && fits {
                 let (parts, held): (Vec<Groups>, Vec<Held>) = parts.into_iter().unzip();
                 groups.merge_all(&self.pool, &parts);
                 held.into_iter().for_each(|held| groups_held.absorb(held));
             } else {
+                merge_held.shrink_to(0);
                 for (part, held) in parts {
                     groups.merge(part);
                     groups_held.absorb(held);
@@ -1787,6 +1785,44 @@ fn compile(
 mod tests {
     use super::*;
     use crate::DbOptions;
+
+    #[test]
+    fn maps_merge_together_like_one_after_another() {
+        for (workers, count, values) in [(1, 3, 50), (4, 1, 700), (4, 5, 700), (3, 9, 40), (8, 8, 5000)] {
+            let pool = ParallelPool::new(workers);
+            // Two levels of keys, a text and an integer. Texts and numbers repeat between the maps.
+            let maps: Vec<[ValueMap; 2]> = (0..count)
+                .map(|m| {
+                    let (mut text, mut number) = (ValueMap::new(0), ValueMap::new(0));
+                    text.is_text = true;
+                    for i in 0..(values * m as u64) {
+                        let n = splitmix64(i + 1000 * m as u64);
+                        let null = n % 17 == 0;
+                        let id = text.texts.get_or_insert(&format!("t{}", n % values)).0;
+                        let (prev, _) = text.map.insert(Pair { prev: 0, null, code: if null { 0 } else { id as i64 } });
+                        let null = n % 13 == 0;
+                        number.map.insert(Pair { prev, null, code: if null { 0 } else { (n >> 20) as i64 % 3 - 1 } });
+                    }
+                    [text, number]
+                })
+                .collect();
+            let (mut together, mut serial) = ([ValueMap::new(0), ValueMap::new(0)], [ValueMap::new(0), ValueMap::new(0)]);
+            let mut ids = vec![vec![0u32]; count];
+            let mut want = ids.clone();
+            for level in 0..2 {
+                let others: Vec<&ValueMap> = maps.iter().map(|m| &m[level]).collect();
+                ids = together[level].merge_all(&pool, &others, &ids);
+                want = others.iter().zip(&want).map(|(o, prevs)| serial[level].merge(o, prevs).map(|(id, _)| id).collect()).collect();
+                assert_eq!(ids, want);
+                assert!(together[level].map.pairs == serial[level].map.pairs);
+                assert_eq!(together[level].texts.len(), serial[level].texts.len());
+                // A later insert finds the merged pairs.
+                for (id, &pair) in serial[level].map.pairs.iter().enumerate() {
+                    assert_eq!(together[level].map.insert(pair), (id as u32, false));
+                }
+            }
+        }
+    }
 
     #[test]
     fn sums_are_shared_only_if_nothing_can_overflow() {
