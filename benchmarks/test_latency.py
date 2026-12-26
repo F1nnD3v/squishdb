@@ -120,7 +120,7 @@ def engines(n, **ms):
     } for name, t in ms.items()}}}
 
 
-RUN = {"mode": "full", "os": "TestOS 1", "sizes": {"load_runs": 3},
+RUN = {"mode": "full", "commit": "0123456789abcdef", "os": "TestOS 1", "sizes": {"load_runs": 3},
        "hardware": {"cpu": "Test CPU", "logical_cores": 4, "ram_bytes": 8 * 2**30}}
 V2 = {
     "verified": True,
@@ -184,6 +184,7 @@ class Publication(unittest.TestCase):
             self.assertIn(line, text)
         self.assertIn("2.00 ms (2.00x faster)", svg)
         self.assertIn("0.100 ms (2.00x slower)", svg)
+        self.assertIn("Measured at commit 0123456.", svg)
 
     def test_published_reports_render_the_same_results(self):
         first = self.render()
