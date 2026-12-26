@@ -1510,6 +1510,23 @@ mod tests {
             let expected: Vec<i64> = offsets.iter().map(|&o| (o as i64).wrapping_sub(3)).collect();
             assert_eq!(decode_i64_stream(&stream, &mut 0, 1500).unwrap(), expected, "width {width}");
         }
+        let n = 0..1500i64;
+        let columns: [Vec<i64>; 7] = [
+            vec![-9; 1500],
+            n.clone().map(|i| i * 7919 % 1000).collect(),
+            n.clone().map(|i| i * 3 + i % 2).collect(),
+            n.clone().map(|i| if i % 97 == 0 { i << 40 } else { i }).collect(),
+            n.clone().map(|i| i / 300 * 1_000_003).collect(),
+            n.clone().map(|i| (i * 7919 % 5) << 50).collect(),
+            n.map(|i| (i * i).wrapping_mul(0x1e37_79b9_7f4a_7c15)).collect(),
+        ];
+        let codecs = columns.map(|vals| {
+            let mut stream = Vec::new();
+            let codec = encode_i64_stream(&vals, &mut stream);
+            assert_eq!(decode_i64_stream(&stream, &mut 0, vals.len()).unwrap(), vals, "{codec:?}");
+            codec as u8
+        });
+        assert_eq!(codecs, [0, 1, 2, 3, 4, 5, 6]);
         // Index 2 of a dictionary with two entries.
         let mut stream = vec![IntCodec::Dictionary as u8];
         write_uvarint(2, &mut stream);
