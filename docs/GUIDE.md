@@ -756,7 +756,7 @@ Queries do not spill to disk. `LIMIT` cuts the result after the scan, so it does
 Outside the limit:
 
 - Rows after the call returns them. `query` and `execute` build the complete result, which counts until they return, and then your program owns it. Rows you pass to `insert_batch` or `bulk_insert` are yours too.
-- The page cache, the column cache and the index block cache. With a limit, each gets at most a sixteenth of it, or one entry.
+- The page cache, the column cache, the cache of decompressed column chunks and the index block cache. The chunks take up to 1 MiB per page of `cache_pages`, which is 64 MiB by default. With a limit, each cache gets at most a sixteenth of it, or one entry.
 - The table catalog, with the metadata of every page and index. It grows with the file.
 - The WAL replay when a database opens, and rows that another connection committed. A lower limit never hides committed rows.
 - The compressor. With the `max` profile each worker takes 32 MiB or more, because Brotli allocates a table of that size for a column chunk of 64 KiB or less. Every checkpoint does this once, for the catalog, in the `balanced` profile as well. Set fewer workers if you use `max` on a small machine.
