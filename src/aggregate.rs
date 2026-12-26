@@ -1014,6 +1014,10 @@ struct ValueMap {
     slot: usize,
     texts: StrGroupMap,
     is_text: bool,
+    is_real: bool,
+    /// Pairs whose first row has `-0.0`, which has the code of `0.0`, and the key it is in. Both
+    /// ascend. Only the last key of a group has them, since a group takes the values of its first row.
+    negative_zeros: Vec<(u32, usize)>,
     map: PairMap,
 }
 
@@ -1023,6 +1027,8 @@ impl ValueMap {
             slot,
             texts: StrGroupMap::new(),
             is_text: false,
+            is_real: false,
+            negative_zeros: Vec::new(),
             map: PairMap::default(),
         }
     }
@@ -1041,22 +1047,25 @@ impl ValueMap {
             Some(ColumnVector::Int64 { data, valid }) => {
                 rows.for_each(|(i, row)| f(map, i, some(valid, row).then(|| data[row])));
             }
-            Some(ColumnVector::Float64 { data, valid }) => rows.for_each(|(i, row)| {
-                let code = |v: f64| {
-                    if v.is_nan() {
-                        f64::NAN
-                    } else if v == 0.0 {
-                        0.0
-                    } else {
-                        v
-                    }
-                };
-                f(
-                    map,
-                    i,
-                    some(valid, row).then(|| code(data[row]).to_bits() as i64),
-                );
-            }),
+            Some(ColumnVector::Float64 { data, valid }) => {
+                self.is_real = true;
+                rows.for_each(|(i, row)| {
+                    let code = |v: f64| {
+                        if v.is_nan() {
+                            f64::NAN
+                        } else if v == 0.0 {
+                            0.0
+                        } else {
+                            v
+                        }
+                    };
+                    f(
+                        map,
+                        i,
+                        some(valid, row).then(|| code(data[row]).to_bits() as i64),
+                    );
+                });
+            }
             Some(ColumnVector::Text { data, valid }) => {
                 self.is_text = true;
                 rows.for_each(|(i, row)| {
@@ -1089,6 +1098,7 @@ impl ValueMap {
     /// Adds the texts of `other` and returns their new numbers.
     fn merge_texts(&mut self, other: &ValueMap) -> Vec<i64> {
         self.is_text |= other.is_text;
+        self.is_real |= other.is_real;
         let new = |id| self.texts.get_or_insert_with_hash(other.texts.key(id), other.texts.hash(id)).0;
         (0..other.texts.len()).map(new).map(|id| id as i64).collect()
     }
@@ -1148,11 +1158,13 @@ impl ValueMap {
             ids
         });
         self.map.pairs.reserve_exact(numbered.iter().map(|(_, first)| first.len()).sum());
-        for (ids, (pairs, _)) in ids.iter_mut().zip(&split) {
+        for ((ids, (pairs, _)), other) in ids.iter_mut().zip(&split).zip(others) {
             for (id, pair) in ids.iter_mut().zip(pairs).filter(|(id, _)| **id != EMPTY) {
                 *id = self.map.pairs.len() as u32;
                 self.map.pairs.push(*pair);
             }
+            let zeros = other.negative_zeros.iter().map(|&(zero, key)| (ids[zero as usize], key));
+            self.negative_zeros.extend(zeros.filter(|&(id, _)| id != EMPTY));
         }
         let firsts = pool.execute_each(&numbered, |(_, first)| {
             first.iter().map(|&(part, id)| ids[part][id as usize]).collect::<Vec<u32>>()
@@ -1176,22 +1188,29 @@ impl ValueMap {
         prevs: &'m [u32],
     ) -> impl Iterator<Item = (u32, bool)> + 'm {
         let texts = self.merge_texts(other);
-        other.map.pairs.iter().map(move |p| {
+        let mut negative_zeros = other.negative_zeros.iter().peekable();
+        other.map.pairs.iter().enumerate().map(move |(from, p)| {
             let code = if other.is_text && !p.null {
                 texts[p.code as usize]
             } else {
                 p.code
             };
-            self.map.insert(Pair {
+            let (id, new) = self.map.insert(Pair {
                 prev: prevs[p.prev as usize],
                 null: p.null,
                 code,
-            })
+            });
+            while let Some(&(_, key)) = negative_zeros.next_if(|&&(zero, _)| zero as usize == from) {
+                if new {
+                    self.negative_zeros.push((id, key));
+                }
+            }
+            (id, new)
         })
     }
 
     fn mem_bytes(&self) -> usize {
-        self.map.mem_bytes() + self.texts.mem_bytes()
+        self.map.mem_bytes() + self.texts.mem_bytes() + self.negative_zeros.len() * 16
     }
 }
 
@@ -1240,11 +1259,33 @@ fn number_groups(keys: &mut [ValueMap], batch: &ColumnBatch, sel: &[usize], gids
         // Such a batch has no computed columns.
         return;
     }
-    for key in keys {
+    let mut next = keys.last().map_or(0, |key| key.map.pairs.len() as u32);
+    for key in keys.iter_mut() {
         key.each_code(batch, sel, |map, i, code| {
             let pair = Pair { prev: gids[i], null: code.is_none(), code: code.unwrap_or(0) };
             gids[i] = map.insert(pair).0;
         });
+    }
+    let columns = keys.iter().enumerate().map(|(k, key)| (k, &batch.columns[key.slot]));
+    let reals: Vec<_> = columns.filter(|(_, c)| matches!(c, Some(ColumnVector::Float64 { .. }))).collect();
+    if reals.is_empty() {
+        return;
+    }
+    let mut zeros = Vec::new();
+    for (&row, &gid) in sel.iter().zip(&*gids) {
+        if gid == next {
+            next += 1;
+            let negative = |c: &Option<ColumnVector>| match c {
+                Some(ColumnVector::Float64 { data, valid }) => {
+                    data[row].to_bits() == (-0.0f64).to_bits() && valid.as_ref().map_or(true, |v| v[row])
+                }
+                _ => false,
+            };
+            zeros.extend(reals.iter().filter(|(_, c)| negative(c)).map(|&(k, _)| (gid, k)));
+        }
+    }
+    if let Some(last) = keys.last_mut() {
+        last.negative_zeros.extend(zeros);
     }
 }
 
@@ -1389,6 +1430,12 @@ impl Groups {
             Some(key) => match self.key_code(slot, gid) {
                 None => Value::Null,
                 Some(code) if key.is_text => Value::Text(key.texts.key(code as usize).to_owned()),
+                Some(0) if key.is_real => {
+                    let zeros = self.keys.last().map_or(&[][..], |last| &last.negative_zeros);
+                    let negative = zeros.binary_search(&(gid as u32, slot)).is_ok();
+                    Value::Real(if negative { -0.0 } else { 0.0 })
+                }
+                Some(code) if key.is_real => Value::Real(f64::from_bits(code as u64)),
                 Some(code) => Value::Integer(code),
             },
             None => match &self.aggs[slot - self.keys.len()] {
@@ -1408,8 +1455,8 @@ impl Groups {
                 };
                 text(a).cmp(&text(b))
             }
-            Some(_) => self.key_code(slot, a).cmp(&self.key_code(slot, b)),
-            None => self.value(slot, a).sql_cmp(&self.value(slot, b)),
+            Some(key) if !key.is_real => self.key_code(slot, a).cmp(&self.key_code(slot, b)),
+            _ => self.value(slot, a).sql_cmp(&self.value(slot, b)),
         }
     }
 }
@@ -1807,11 +1854,9 @@ fn compile(
     }
     for expr in &sel.group_by {
         let resolved = substitute_select_aliases(expr, &sel.items, names, false)?;
-        // `-0.0` and `0.0` are one group, whose value is that of its first row, so a REAL key
-        // would need more than the pair maps hold.
         let key = plan.canonical(&resolved, alias).and_then(|key| {
             let (slot, t) = plan.slot(&key)?;
-            matches!(t, ColumnType::Integer | ColumnType::Text).then_some((slot, key))
+            (t != ColumnType::Blob).then_some((slot, key))
         });
         let Some((slot, key)) = key else {
             return Ok(None);

@@ -550,12 +550,12 @@ fn issue_shapes_leave_the_row_path_and_the_others_keep_it() {
         "SELECT SUM(r * (1 - i)) FROM t WHERE d LIKE '%a%'",
         "SELECT 1, u, COUNT(*) FROM t GROUP BY 1, u",
         "SELECT i, id / 60 - id / 3600 * 60 AS m, COUNT(*) FROM t GROUP BY i, m",
+        "SELECT r, COUNT(DISTINCT i) FROM t GROUP BY r",
     ] {
         assert!(is_columnar(&mut db, sql), "{sql}\n{}", plan(&mut db, sql));
         assert!(check(&mut db, sql));
     }
     for sql in [
-        "SELECT r, COUNT(DISTINCT i) FROM t GROUP BY r",
         "SELECT u, COUNT(DISTINCT i) FROM t GROUP BY i",
         "SELECT DISTINCT COUNT(DISTINCT i) FROM t GROUP BY d",
         "SELECT COUNT(DISTINCT b) FROM t",
@@ -812,8 +812,8 @@ fn many_groups_with_several_keys_leave_the_typed_path() {
             ("few, later, u", true),
             ("few, d", false),
             ("later, few, d", false),
-            // `try_aggregate` has no REAL keys, so the typed path starts again.
-            ("k, r", false),
+            ("k, r", true),
+            ("r, u", true),
         ];
         for step in [
             "",
@@ -1072,7 +1072,7 @@ fn few_groups_with_several_keys_use_the_pair_maps_if_nothing_rounds() {
             ("a, b", "SUM(r)", false),
             ("a, b", "AVG(a)", false),
             ("a, b", "MIN(r)", false),
-            ("a, r", "COUNT(*)", false),
+            ("a, r", "COUNT(*)", true),
             ("TIME_BUCKET(5, a), b", "COUNT(*)", false),
         ];
         let check_all = |db: &mut Database, any: bool, pages: bool| {
