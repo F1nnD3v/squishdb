@@ -177,20 +177,11 @@ pub struct SquishBatch {
     current: Vec<Value>,
 }
 
-enum FfiValue {
-    Null,
-    Integer(i64),
-    Real(f64),
-    /// Stored with a trailing NUL byte so C callers can read it directly,
-    /// while `len` holds the exact UTF-8 byte length (excluding the trailing NUL).
-    Text { buf: Vec<u8>, len: usize },
-    Blob(Vec<u8>),
-}
-
 enum FfiResultItem {
     Rows {
         columns: Vec<Vec<u8>>, // NUL-terminated UTF-8 names
-        rows: Vec<Vec<FfiValue>>,
+        /// Every text ends with a NUL that is not part of the value, so C can read it in place.
+        rows: Vec<Vec<Value>>,
     },
     Affected(u64),
     Message(Vec<u8>), // NUL-terminated UTF-8 message
@@ -198,6 +189,9 @@ enum FfiResultItem {
 
 pub struct SquishResults {
     items: Vec<FfiResultItem>,
+    /// Statement and row where the next `squishdb_results_next_pickle` starts.
+    pickle_pos: (usize, usize),
+    pickle: Vec<u8>,
 }
 
 fn to_nul_terminated(s: String) -> Vec<u8> {
@@ -210,37 +204,27 @@ fn convert_results(results: Vec<QueryResult>) -> SquishResults {
     let items = results
         .into_iter()
         .map(|r| match r {
-            QueryResult::Rows { columns, rows } => {
-                let cols = columns.into_iter().map(to_nul_terminated).collect();
-                let ffi_rows = rows
-                    .into_iter()
-                    .map(|row| {
-                        row.into_iter()
-                            .map(|v| match v {
-                                Value::Null => FfiValue::Null,
-                                Value::Integer(i) => FfiValue::Integer(i),
-                                Value::Real(f) => FfiValue::Real(f),
-                                Value::Text(s) => {
-                                    let len = s.len();
-                                    let mut buf = s.into_bytes();
-                                    buf.push(0);
-                                    FfiValue::Text { buf, len }
-                                }
-                                Value::Blob(b) => FfiValue::Blob(b),
-                            })
-                            .collect()
-                    })
-                    .collect();
+            QueryResult::Rows { columns, mut rows } => {
+                for v in rows.iter_mut().flatten() {
+                    if let Value::Text(s) = v {
+                        s.reserve_exact(1);
+                        s.push('\0');
+                    }
+                }
                 FfiResultItem::Rows {
-                    columns: cols,
-                    rows: ffi_rows,
+                    columns: columns.into_iter().map(to_nul_terminated).collect(),
+                    rows,
                 }
             }
             QueryResult::Affected(n) => FfiResultItem::Affected(n as u64),
             QueryResult::Message(m) => FfiResultItem::Message(to_nul_terminated(m)),
         })
         .collect();
-    SquishResults { items }
+    SquishResults {
+        items,
+        pickle_pos: (0, 0),
+        pickle: Vec::new(),
+    }
 }
 
 // ============================================================================
@@ -697,7 +681,7 @@ unsafe fn get_value<'a>(
     stmt_idx: usize,
     row_idx: usize,
     col_idx: usize,
-) -> Option<&'a FfiValue> {
+) -> Option<&'a Value> {
     if res.is_null() {
         return None;
     }
@@ -715,11 +699,11 @@ pub unsafe extern "C" fn squishdb_result_value_type(
     col_idx: usize,
 ) -> c_int {
     match get_value(res, stmt_idx, row_idx, col_idx) {
-        Some(FfiValue::Null) => SQUISHDB_TYPE_NULL,
-        Some(FfiValue::Integer(_)) => SQUISHDB_TYPE_INTEGER,
-        Some(FfiValue::Real(_)) => SQUISHDB_TYPE_REAL,
-        Some(FfiValue::Text { .. }) => SQUISHDB_TYPE_TEXT,
-        Some(FfiValue::Blob(_)) => SQUISHDB_TYPE_BLOB,
+        Some(Value::Null) => SQUISHDB_TYPE_NULL,
+        Some(Value::Integer(_)) => SQUISHDB_TYPE_INTEGER,
+        Some(Value::Real(_)) => SQUISHDB_TYPE_REAL,
+        Some(Value::Text(_)) => SQUISHDB_TYPE_TEXT,
+        Some(Value::Blob(_)) => SQUISHDB_TYPE_BLOB,
         None => -1,
     }
 }
@@ -732,7 +716,7 @@ pub unsafe extern "C" fn squishdb_result_value_int(
     col_idx: usize,
 ) -> i64 {
     match get_value(res, stmt_idx, row_idx, col_idx) {
-        Some(FfiValue::Integer(i)) => *i,
+        Some(Value::Integer(i)) => *i,
         _ => 0,
     }
 }
@@ -745,8 +729,8 @@ pub unsafe extern "C" fn squishdb_result_value_real(
     col_idx: usize,
 ) -> c_double {
     match get_value(res, stmt_idx, row_idx, col_idx) {
-        Some(FfiValue::Real(f)) => *f,
-        Some(FfiValue::Integer(i)) => *i as f64,
+        Some(Value::Real(f)) => *f,
+        Some(Value::Integer(i)) => *i as f64,
         _ => 0.0,
     }
 }
@@ -760,11 +744,11 @@ pub unsafe extern "C" fn squishdb_result_value_text(
     out_len: *mut usize,
 ) -> *const c_char {
     match get_value(res, stmt_idx, row_idx, col_idx) {
-        Some(FfiValue::Text { buf, len }) => {
+        Some(Value::Text(s)) => {
             if !out_len.is_null() {
-                *out_len = *len;
+                *out_len = s.len() - 1;
             }
-            buf.as_ptr() as *const c_char
+            s.as_ptr() as *const c_char
         }
         _ => {
             if !out_len.is_null() {
@@ -784,7 +768,7 @@ pub unsafe extern "C" fn squishdb_result_value_blob(
     out_len: *mut usize,
 ) -> *const u8 {
     match get_value(res, stmt_idx, row_idx, col_idx) {
-        Some(FfiValue::Blob(b)) => {
+        Some(Value::Blob(b)) => {
             if !out_len.is_null() {
                 *out_len = b.len();
             }
@@ -799,6 +783,173 @@ pub unsafe extern "C" fn squishdb_result_value_blob(
                 *out_len = 0;
             }
             &EMPTY_BYTE as *const u8
+        }
+    }
+}
+
+// ============================================================================
+// Results as Python Pickles
+// ============================================================================
+
+/// A part ends after the row that reaches this size, so a large result needs no second full copy.
+const PICKLE_PART_BYTES: usize = 1 << 20;
+
+// Opcodes of pickle protocol 4. They only build plain data, never import or call anything.
+const PICKLE_PROTO_4: &[u8] = b"\x80\x04";
+const PICKLE_TRUE: u8 = 0x88;
+const PICKLE_FALSE: u8 = 0x89;
+const PICKLE_LONG1: u8 = 0x8a;
+
+/// Writes the opcode for the length of `bytes` (1, 4 or 8 length bytes), the length and `bytes`.
+fn pickle_bytes(out: &mut Vec<u8>, opcodes: [u8; 3], bytes: &[u8]) {
+    let len = bytes.len();
+    if let Ok(n) = u8::try_from(len) {
+        out.extend_from_slice(&[opcodes[0], n]);
+    } else if let Ok(n) = u32::try_from(len) {
+        out.push(opcodes[1]);
+        out.extend_from_slice(&n.to_le_bytes());
+    } else {
+        out.push(opcodes[2]);
+        out.extend_from_slice(&(len as u64).to_le_bytes());
+    }
+    out.extend_from_slice(bytes);
+}
+
+/// `text` is UTF-8 with a trailing NUL that is not part of the value.
+fn pickle_text(out: &mut Vec<u8>, text: &[u8]) {
+    pickle_bytes(out, [0x8c, b'X', 0x8d], &text[..text.len() - 1]);
+}
+
+fn pickle_value(out: &mut Vec<u8>, value: &Value) {
+    match value {
+        Value::Null => out.push(b'N'),
+        Value::Integer(i) => {
+            if let Ok(small) = i32::try_from(*i) {
+                out.push(b'J');
+                out.extend_from_slice(&small.to_le_bytes());
+            } else {
+                out.extend_from_slice(&[PICKLE_LONG1, 8]);
+                out.extend_from_slice(&i.to_le_bytes());
+            }
+        }
+        Value::Real(f) => {
+            out.push(b'G');
+            out.extend_from_slice(&f.to_be_bytes());
+        }
+        Value::Text(s) => pickle_text(out, s.as_bytes()),
+        Value::Blob(b) => pickle_bytes(out, [b'C', b'B', 0x8e], b),
+    }
+}
+
+/// Appends a list of row tuples, from `*row` until the part is full. Moves `*row` past them.
+/// Takes at least one row, even into a part that long column names already filled.
+fn pickle_rows(out: &mut Vec<u8>, rows: &[Vec<Value>], row: &mut usize) {
+    out.extend_from_slice(b"](");
+    for values in &rows[*row..] {
+        out.push(b'(');
+        for value in values {
+            pickle_value(out, value);
+        }
+        out.push(b't');
+        *row += 1;
+        if out.len() >= PICKLE_PART_BYTES {
+            break;
+        }
+    }
+    out.push(b'e');
+}
+
+impl SquishResults {
+    /// Writes the next part to `self.pickle` as `(rows, results, more)`.
+    fn pickle_next(&mut self) {
+        let out = &mut self.pickle;
+        out.clear();
+        out.extend_from_slice(PICKLE_PROTO_4);
+        out.push(b'(');
+        let (stmt, row) = &mut self.pickle_pos;
+
+        // Rows of the result that the last part left unfinished.
+        match self.items.get(*stmt) {
+            Some(FfiResultItem::Rows { rows, .. }) if *row > 0 => {
+                pickle_rows(out, rows, row);
+                if *row == rows.len() {
+                    (*stmt, *row) = (*stmt + 1, 0);
+                }
+            }
+            _ => out.extend_from_slice(b"]"),
+        }
+
+        out.extend_from_slice(b"](");
+        while *row == 0 && out.len() < PICKLE_PART_BYTES {
+            let Some(item) = self.items.get(*stmt) else { break };
+            out.extend_from_slice(b"}(");
+            pickle_text(out, b"kind\0");
+            match item {
+                FfiResultItem::Rows { columns, rows } => {
+                    pickle_text(out, b"rows\0");
+                    pickle_text(out, b"columns\0");
+                    out.extend_from_slice(b"](");
+                    for name in columns {
+                        pickle_text(out, name);
+                    }
+                    out.push(b'e');
+                    pickle_text(out, b"rows\0");
+                    pickle_rows(out, rows, row);
+                    if *row == rows.len() {
+                        *row = 0;
+                    }
+                }
+                FfiResultItem::Affected(n) => {
+                    pickle_text(out, b"affected\0");
+                    pickle_text(out, b"affected\0");
+                    // The ninth byte keeps a count above i64::MAX positive.
+                    out.extend_from_slice(&[PICKLE_LONG1, 9]);
+                    out.extend_from_slice(&n.to_le_bytes());
+                    out.push(0);
+                }
+                FfiResultItem::Message(m) => {
+                    pickle_text(out, b"message\0");
+                    pickle_text(out, b"message\0");
+                    pickle_text(out, m);
+                }
+            }
+            out.push(b'u');
+            if *row == 0 {
+                *stmt += 1;
+            }
+        }
+        out.push(b'e');
+        let more = *stmt < self.items.len();
+        out.push(if more { PICKLE_TRUE } else { PICKLE_FALSE });
+        out.extend_from_slice(b"t.");
+    }
+}
+
+/// Returns the next part of the results as a pickle, for bindings to Python.
+///
+/// A part is the tuple `(rows, results, more)`. `rows` continues the last result of the part
+/// before, `results` is a list of new results, and `more` tells whether to call again. The bytes
+/// belong to `res` and stay valid until the next call or `squishdb_results_free`.
+#[no_mangle]
+pub unsafe extern "C" fn squishdb_results_next_pickle(
+    res: *mut SquishResults,
+    out_len: *mut usize,
+) -> *const u8 {
+    if res.is_null() || out_len.is_null() {
+        set_last_error_code(SQUISHDB_ERR_NULL, "Null SquishResults or length pointer");
+        return ptr::null();
+    }
+    match catch_unwind(AssertUnwindSafe(|| (*res).pickle_next())) {
+        Ok(()) => {
+            *out_len = (*res).pickle.len();
+            (*res).pickle.as_ptr()
+        }
+        Err(_) => {
+            set_last_error_code(
+                SQUISHDB_ERR_PANIC,
+                "Internal panic in squishdb_results_next_pickle",
+            );
+            ptr::null()
         }
     }
 }

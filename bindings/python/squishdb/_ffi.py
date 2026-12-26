@@ -6,18 +6,17 @@ import ctypes
 from ctypes import (
     POINTER,
     byref,
-    c_char,
     c_char_p,
     c_double,
     c_int,
     c_int64,
     c_size_t,
-    c_uint8,
     c_uint64,
     c_void_p,
 )
 import os
 from pathlib import Path
+import pickle
 import platform
 import sys
 from typing import Optional
@@ -148,10 +147,10 @@ def _configure_signatures(lib: ctypes.CDLL) -> ctypes.CDLL:
     lib.squishdb_params_push_real.argtypes = [c_void_p, c_double]
     lib.squishdb_params_push_real.restype = None
 
-    lib.squishdb_params_push_text.argtypes = [c_void_p, POINTER(c_char), c_size_t]
+    lib.squishdb_params_push_text.argtypes = [c_void_p, c_char_p, c_size_t]
     lib.squishdb_params_push_text.restype = c_int
 
-    lib.squishdb_params_push_blob.argtypes = [c_void_p, POINTER(c_uint8), c_size_t]
+    lib.squishdb_params_push_blob.argtypes = [c_void_p, c_char_p, c_size_t]
     lib.squishdb_params_push_blob.restype = c_int
 
     lib.squishdb_execute.argtypes = [c_void_p, c_char_p]
@@ -211,6 +210,9 @@ def _configure_signatures(lib: ctypes.CDLL) -> ctypes.CDLL:
     ]
     lib.squishdb_result_value_blob.restype = c_void_p
 
+    lib.squishdb_results_next_pickle.argtypes = [c_void_p, POINTER(c_size_t)]
+    lib.squishdb_results_next_pickle.restype = c_void_p
+
     lib.squishdb_batch_new.argtypes = [c_size_t]
     lib.squishdb_batch_new.restype = c_void_p
 
@@ -226,10 +228,10 @@ def _configure_signatures(lib: ctypes.CDLL) -> ctypes.CDLL:
     lib.squishdb_batch_push_real.argtypes = [c_void_p, c_double]
     lib.squishdb_batch_push_real.restype = None
 
-    lib.squishdb_batch_push_text.argtypes = [c_void_p, POINTER(c_char), c_size_t]
+    lib.squishdb_batch_push_text.argtypes = [c_void_p, c_char_p, c_size_t]
     lib.squishdb_batch_push_text.restype = c_int
 
-    lib.squishdb_batch_push_blob.argtypes = [c_void_p, POINTER(c_uint8), c_size_t]
+    lib.squishdb_batch_push_blob.argtypes = [c_void_p, c_char_p, c_size_t]
     lib.squishdb_batch_push_blob.restype = c_int
 
     lib.squishdb_insert_batch.argtypes = [c_void_p, c_char_p, c_void_p]
@@ -336,14 +338,12 @@ def push_value_to_params(lib: ctypes.CDLL, params_ptr: int, value: object) -> No
         lib.squishdb_params_push_real(params_ptr, value)
     elif isinstance(value, str):
         raw = value.encode("utf-8")
-        buf = (c_char * len(raw)).from_buffer_copy(raw) if raw else None
-        rc = lib.squishdb_params_push_text(params_ptr, buf, len(raw))
+        rc = lib.squishdb_params_push_text(params_ptr, raw, len(raw))
         if rc != SQUISHDB_OK:
             raise ValueError(last_error(lib))
     elif isinstance(value, (bytes, bytearray, memoryview)):
         raw = bytes(value)
-        buf = (c_uint8 * len(raw)).from_buffer_copy(raw) if raw else None
-        rc = lib.squishdb_params_push_blob(params_ptr, buf, len(raw))
+        rc = lib.squishdb_params_push_blob(params_ptr, raw, len(raw))
         if rc != SQUISHDB_OK:
             raise ValueError(last_error(lib))
     else:
@@ -361,14 +361,12 @@ def push_value_to_batch(lib: ctypes.CDLL, batch_ptr: int, value: object) -> None
         lib.squishdb_batch_push_real(batch_ptr, value)
     elif isinstance(value, str):
         raw = value.encode("utf-8")
-        buf = (c_char * len(raw)).from_buffer_copy(raw) if raw else None
-        rc = lib.squishdb_batch_push_text(batch_ptr, buf, len(raw))
+        rc = lib.squishdb_batch_push_text(batch_ptr, raw, len(raw))
         if rc != SQUISHDB_OK:
             raise ValueError(last_error(lib))
     elif isinstance(value, (bytes, bytearray, memoryview)):
         raw = bytes(value)
-        buf = (c_uint8 * len(raw)).from_buffer_copy(raw) if raw else None
-        rc = lib.squishdb_batch_push_blob(batch_ptr, buf, len(raw))
+        rc = lib.squishdb_batch_push_blob(batch_ptr, raw, len(raw))
         if rc != SQUISHDB_OK:
             raise ValueError(last_error(lib))
     else:
@@ -376,55 +374,20 @@ def push_value_to_batch(lib: ctypes.CDLL, batch_ptr: int, value: object) -> None
 
 
 def extract_results(lib: ctypes.CDLL, res_ptr: int) -> list[dict]:
+    """Return every result as a dict and free `res_ptr`."""
     out: list[dict] = []
+    length = c_size_t()
     try:
-        count = lib.squishdb_results_count(res_ptr)
-        for s in range(count):
-            kind = lib.squishdb_result_kind(res_ptr, s)
-            if kind == RESULT_ROWS:
-                ncols = lib.squishdb_result_column_count(res_ptr, s)
-                nrows = lib.squishdb_result_row_count(res_ptr, s)
-                cols = [
-                    lib.squishdb_result_column_name(res_ptr, s, c).decode("utf-8")
-                    for c in range(ncols)
-                ]
-                rows = []
-                length = c_size_t(0)
-                for r in range(nrows):
-                    row = []
-                    for c in range(ncols):
-                        t = lib.squishdb_result_value_type(res_ptr, s, r, c)
-                        if t == TYPE_NULL:
-                            row.append(None)
-                        elif t == TYPE_INTEGER:
-                            row.append(int(lib.squishdb_result_value_int(res_ptr, s, r, c)))
-                        elif t == TYPE_REAL:
-                            row.append(float(lib.squishdb_result_value_real(res_ptr, s, r, c)))
-                        elif t == TYPE_TEXT:
-                            p = lib.squishdb_result_value_text(res_ptr, s, r, c, byref(length))
-                            raw = ctypes.string_at(p, length.value) if length.value > 0 else b""
-                            row.append(raw.decode("utf-8"))
-                        elif t == TYPE_BLOB:
-                            p = lib.squishdb_result_value_blob(res_ptr, s, r, c, byref(length))
-                            row.append(
-                                ctypes.string_at(p, length.value) if length.value > 0 else b""
-                            )
-                        else:
-                            row.append(None)
-                    rows.append(tuple(row))
-                out.append({"kind": "rows", "columns": cols, "rows": rows})
-            elif kind == RESULT_AFFECTED:
-                out.append(
-                    {"kind": "affected", "affected": int(lib.squishdb_result_affected(res_ptr, s))}
-                )
-            else:
-                msg = lib.squishdb_result_message(res_ptr, s)
-                out.append(
-                    {
-                        "kind": "message",
-                        "message": msg.decode("utf-8") if msg else "",
-                    }
-                )
+        more = True
+        while more:
+            part = lib.squishdb_results_next_pickle(res_ptr, byref(length))
+            if not part:
+                raise RuntimeError(last_error(lib))
+            # The library built these bytes from plain values, so unpickling cannot run code.
+            rows, results, more = pickle.loads(ctypes.string_at(part, length.value))
+            if rows:
+                out[-1]["rows"] += rows
+            out += results
     finally:
         lib.squishdb_results_free(res_ptr)
     return out

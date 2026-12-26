@@ -546,6 +546,22 @@ enum Token {
     Eof,
 }
 
+/// Reads the text between two quotes and moves `i` from its first byte past the closing quote.
+/// A doubled quote stands for one. `None` if the closing quote is missing.
+fn read_quoted(input: &str, i: &mut usize, quote: char) -> Option<String> {
+    let mut s = String::new();
+    loop {
+        let len = input[*i..].find(quote)?;
+        s.push_str(&input[*i..*i + len]);
+        *i += len + 1;
+        if !input[*i..].starts_with(quote) {
+            return Some(s);
+        }
+        s.push(quote);
+        *i += 1;
+    }
+}
+
 fn tokenize(input: &str) -> Result<Vec<Token>> {
     let bytes = input.as_bytes();
     let mut i = 0;
@@ -649,53 +665,14 @@ fn tokenize(input: &str) -> Result<Vec<Token>> {
             }
             b'\'' => {
                 i += 1;
-                let mut s = String::new();
-                let mut closed = false;
-                while i < bytes.len() {
-                    if bytes[i] == b'\'' {
-                        if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
-                            s.push('\'');
-                            i += 2;
-                        } else {
-                            i += 1;
-                            closed = true;
-                            break;
-                        }
-                    } else {
-                        let ch = input[i..].chars().next().unwrap();
-                        s.push(ch);
-                        i += ch.len_utf8();
-                    }
-                }
-                if !closed {
-                    return Err(Error::Sql("Unterminated string literal".into()));
-                }
+                let s = read_quoted(input, &mut i, '\'')
+                    .ok_or_else(|| Error::Sql("Unterminated string literal".into()))?;
                 tokens.push(Token::Str(s));
             }
             b'"' | b'`' => {
-                let quote = b;
                 i += 1;
-                let mut s = String::new();
-                let mut closed = false;
-                while i < bytes.len() {
-                    if bytes[i] == quote {
-                        if i + 1 < bytes.len() && bytes[i + 1] == quote {
-                            s.push(quote as char);
-                            i += 2;
-                        } else {
-                            i += 1;
-                            closed = true;
-                            break;
-                        }
-                    } else {
-                        let ch = input[i..].chars().next().unwrap();
-                        s.push(ch);
-                        i += ch.len_utf8();
-                    }
-                }
-                if !closed {
-                    return Err(Error::Sql("Unterminated quoted identifier".into()));
-                }
+                let s = read_quoted(input, &mut i, b as char)
+                    .ok_or_else(|| Error::Sql("Unterminated quoted identifier".into()))?;
                 tokens.push(Token::QuotedIdent(s));
             }
             b'x' | b'X' if i + 1 < bytes.len() && bytes[i + 1] == b'\'' => {
@@ -6036,19 +6013,19 @@ fn execute_select_with_ctes(
     }
 
     // 2. Check if base FROM is a real physical table (enables fast paths: COUNT(*), Vectorized GROUP BY, Index/Bloom/ZM!)
-    let physical_base: Option<TableSchema> = match &sel_eff.from.factor {
+    let physical_table = match &sel_eff.from.factor {
         TableFactor::Table(name) if !ctes.contains_key(&name.to_ascii_lowercase()) => {
-            Some(
-                db.table_schema(name)
-                    .ok_or_else(|| Error::Schema(format!("No such table: '{}'", name)))?
-                    .clone(),
-            )
+            let idx = db
+                .find_table_idx(name)
+                .ok_or_else(|| Error::Schema(format!("No such table: '{}'", name)))?;
+            Some(db.catalog.tables[idx].clone())
         }
         _ => None,
     };
+    let physical_base: Option<&TableSchema> = physical_table.as_ref().map(|t| &t.schema);
 
     // Fast path A: SELECT COUNT(*) FROM physical_table
-    if let Some(ref base_schema) = physical_base {
+    if let Some(base_schema) = physical_base {
         let base_alias = sel_eff.from.alias.as_deref().unwrap_or(&base_schema.name);
         if sel_eff.joins.is_empty()
             && sel_eff.where_clause.is_none()
@@ -6181,7 +6158,7 @@ fn execute_select_with_ctes(
                             if let Some(lim) = sel_eff.limit {
                                 found_rows.truncate(lim);
                             }
-                            let plan = format!(
+                            let plan = if !db.explain { String::new() } else { format!(
                                 "FAST INDEXED POINT LOOKUP '{}' | total_pages={} | pruned: index={} zonemap={} | scanned={} (cache_hits={}, idx_blocks={}){}",
                                 base_schema.name,
                                 m.total_pages,
@@ -6194,7 +6171,7 @@ fn execute_select_with_ctes(
                                     .as_ref()
                                     .map(|ix| format!(" | index='{}'", ix))
                                     .unwrap_or_default()
-                            );
+                            ) };
                             return Ok((out_cols, found_rows, plan));
                         }
                     }
@@ -6711,7 +6688,7 @@ fn execute_select_with_ctes(
                         crows.iter().cloned().map(|v| (None, v)).collect(),
                     )
                 } else {
-                    let base_schema = physical_base.as_ref().unwrap();
+                    let base_schema = physical_base.unwrap();
                     let alias = sel_eff.from.alias.as_deref().unwrap_or(&base_schema.name);
                     let mut es = EvalSchema::from_single(alias, base_schema).with_now(db.stmt_now());
                     let scanned = if sel_eff.joins.is_empty() {
@@ -7643,7 +7620,10 @@ fn execute_statement_inner(db: &mut Database, stmt: Statement) -> Result<QueryRe
             Ok(QueryResult::Rows { columns, rows })
         }
         Statement::Explain(sel) => {
-            let (_, _, plan) = execute_select(db, &sel)?;
+            db.explain = true;
+            let res = execute_select(db, &sel);
+            db.explain = false;
+            let (_, _, plan) = res?;
             Ok(QueryResult::Message(format!("QUERY PLAN:\n  -> {}", plan)))
         }
         Statement::Update {
