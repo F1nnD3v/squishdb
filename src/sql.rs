@@ -1669,11 +1669,24 @@ impl<'a> Parser<'a> {
         Ok((TableRef { factor, alias }, depth))
     }
 
+    /// A term of ORDER BY or GROUP BY. A bare integer literal there is the number of a result
+    /// column, so a parameter gets a CAST around it, which keeps it a value.
+    fn parse_term_with_depth(&mut self) -> Result<(Expr, usize)> {
+        let start = self.pos;
+        let (expr, h) = self.parse_expr_with_depth()?;
+        let is_param = |t: &Token| matches!(t, Token::Question | Token::DollarParam(_));
+        if column_number(&expr).is_none() || !self.tokens[start..self.pos].iter().any(is_param) {
+            return Ok((expr, h));
+        }
+        let h = self.check_expr_depth(h + 1)?;
+        Ok((Expr::Cast { expr: Box::new(expr), target_type: ColumnType::Integer }, h))
+    }
+
     fn parse_order_by_list_with_depth(&mut self) -> Result<(Vec<(Expr, bool)>, usize)> {
         let mut order_by = Vec::new();
         let mut max_depth = 0usize;
         loop {
-            let (e, h) = self.parse_expr_with_depth()?;
+            let (e, h) = self.parse_term_with_depth()?;
             max_depth = max_depth.max(h);
             let asc = if self.eat_kw("DESC") {
                 false
@@ -1777,7 +1790,7 @@ impl<'a> Parser<'a> {
         if self.eat_kw("GROUP") {
             self.expect_kw("BY")?;
             loop {
-                let (e, h) = self.parse_expr_with_depth()?;
+                let (e, h) = self.parse_term_with_depth()?;
                 max_depth = max_depth.max(h);
                 group_by.push(e);
                 if matches!(self.peek(), Token::Comma) {
@@ -4641,6 +4654,51 @@ fn compile_vec_group_key(
     }
 }
 
+/// The number in a term of ORDER BY or GROUP BY that is only an integer literal.
+fn column_number(term: &Expr) -> Option<i64> {
+    match term {
+        Expr::Literal(Value::Integer(n)) => Some(*n),
+        Expr::UnaryNeg(e) => column_number(e).map(i64::wrapping_neg),
+        _ => None,
+    }
+}
+
+/// Position of the result column that an ORDER BY term names by its number.
+pub(crate) fn numbered_column(term: &Expr) -> Option<usize> {
+    usize::try_from(column_number(term)?).ok()?.checked_sub(1)
+}
+
+/// Fails if a term has the number of a column that the result does not have.
+pub(crate) fn check_column_numbers<'e>(
+    clause: &str,
+    terms: impl Iterator<Item = &'e Expr>,
+    columns: usize,
+) -> Result<()> {
+    for (at, term) in terms.enumerate() {
+        if column_number(term).is_some() && !numbered_column(term).is_some_and(|c| c < columns) {
+            return Err(Error::Sql(format!(
+                "{clause} term {} is out of range: {} is not between 1 and {columns}",
+                at + 1,
+                column_number(term).unwrap_or(0),
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Puts the expressions of the result columns in the place of their numbers in GROUP BY, and checks
+/// the numbers in ORDER BY. Must run once, because a column can be an integer literal itself.
+fn resolve_column_numbers(sel: &mut SelectStmt, columns: &[Expr]) -> Result<()> {
+    check_column_numbers("GROUP BY", sel.group_by.iter(), columns.len())?;
+    check_column_numbers("ORDER BY", sel.order_by.iter().map(|(e, _)| e), columns.len())?;
+    for term in &mut sel.group_by {
+        if let Some(column) = numbered_column(term) {
+            *term = columns[column].clone();
+        }
+    }
+    Ok(())
+}
+
 fn find_explicit_select_alias(items: &[SelectItem], name: &str) -> Result<Option<usize>> {
     let mut found: Option<usize> = None;
     for (pos, item) in items.iter().enumerate() {
@@ -4953,6 +5011,10 @@ fn try_vectorized_group_by(
     // Pre-validate ORDER BY references before scanning
     let mut order_plan: Vec<(VecSelectItem, bool)> = Vec::with_capacity(sel.order_by.len());
     for (oexpr, asc) in &sel.order_by {
+        if let Some(pos) = numbered_column(oexpr) {
+            order_plan.push((item_plan[pos], *asc));
+            continue;
+        }
         if let Expr::Column { table: None, name } = oexpr {
             if let Some(pos) = find_explicit_select_alias(&sel.items, name)? {
                 order_plan.push((item_plan[pos], *asc));
@@ -6057,6 +6119,15 @@ fn execute_select_with_ctes(
     }
     for (o, _) in &mut sel_eff.order_by {
         *o = resolve_subqueries_in_expr(db, o, &ctes)?;
+    }
+    // With a wildcard, the columns are known once the tables are.
+    let columns = sel_eff.items.iter().map(|item| match item {
+        SelectItem::Expr { expr, .. } => Some(expr.clone()),
+        SelectItem::Wildcard(_) => None,
+    });
+    let columns: Option<Vec<Expr>> = columns.collect();
+    if let Some(columns) = &columns {
+        resolve_column_numbers(&mut sel_eff, columns)?;
     }
 
     // 2. Check if base FROM is a real physical table (enables fast paths: COUNT(*), Vectorized GROUP BY, Index/Bloom/ZM!)
@@ -7181,6 +7252,26 @@ fn execute_select_with_ctes(
         order
     };
 
+    if columns.is_none() {
+        let column = |i: usize| {
+            let (table, name) = &eval_schema.cols[i];
+            Expr::Column { table: Some(table.clone()), name: name.clone() }
+        };
+        let mut columns = Vec::new();
+        for item in &sel_eff.items {
+            match item {
+                SelectItem::Wildcard(None) => columns.extend(wildcard_indices.iter().map(|&i| column(i))),
+                SelectItem::Wildcard(Some(table)) => columns.extend(
+                    (0..eval_schema.cols.len())
+                        .filter(|&i| eval_schema.cols[i].0.eq_ignore_ascii_case(table))
+                        .map(column),
+                ),
+                SelectItem::Expr { expr, .. } => columns.push(expr.clone()),
+            }
+        }
+        resolve_column_numbers(&mut sel_eff, &columns)?;
+    }
+
     // GROUP BY may name a SELECT alias (`SELECT TIME_BUCKET('1m', ts) AS b ... GROUP BY b`).
     // Real columns win over aliases, matching SQLite.
     if !sel_eff.group_by.is_empty() {
@@ -7393,6 +7484,10 @@ fn execute_select_with_ctes(
             }
             let mut skeys = Vec::with_capacity(sel_eff.order_by.len());
             for (raw_oexpr, sub_oexpr) in sel_eff.order_by.iter().zip(&order_resolved) {
+                if let Some(column) = numbered_column(&raw_oexpr.0) {
+                    skeys.push(proj[column].clone());
+                    continue;
+                }
                 if let Expr::Column { table: None, name } = &raw_oexpr.0 {
                     if let Some(pos) = out_cols
                         .iter()
@@ -7512,6 +7607,10 @@ fn execute_select_with_ctes(
             }
             let mut skeys = Vec::with_capacity(sel_eff.order_by.len());
             for (raw_oexpr, sub_oexpr) in sel_eff.order_by.iter().zip(&order_resolved) {
+                if let Some(column) = numbered_column(&raw_oexpr.0) {
+                    skeys.push(proj[column].clone());
+                    continue;
+                }
                 if let Expr::Column { table: None, name } = &raw_oexpr.0 {
                     let matches: Vec<usize> = out_cols
                         .iter()

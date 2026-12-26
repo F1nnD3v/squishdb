@@ -644,11 +644,11 @@ Supported query syntax:
 - `SELECT [DISTINCT]`, column and table aliases, qualified wildcards (`t.*`), and quoted identifiers (`"a""b"`).
 - `INNER JOIN` and `LEFT [OUTER] JOIN` with cost-based join reordering, single-table predicate pushdown, multi-column smaller-side hash join, and nested-loop fallback. `RIGHT`, `FULL`, `CROSS`, and `NATURAL` joins return an explicit error.
 - `WHERE` with 3-valued `NULL` logic: `AND`, `OR`, `NOT`, `IS [NOT] NULL`, `[NOT] BETWEEN`, `[NOT] IN (...)`, `[NOT] IN (SELECT ...)`, `[NOT] LIKE`, and `CASE WHEN ... THEN ... ELSE ... END`. `LIKE` ignores the case of ASCII letters only, as in SQLite, so `'É' LIKE 'é'` is false. `_` matches one character.
-- Single-column and multi-column vectorized `GROUP BY`, `HAVING`, `COUNT(*)`, `COUNT([DISTINCT] expr)`, `SUM`, `AVG`, `MIN`, and `MAX`. `GROUP BY` also takes expressions and `SELECT` aliases.
+- Single-column and multi-column vectorized `GROUP BY`, `HAVING`, `COUNT(*)`, `COUNT([DISTINCT] expr)`, `SUM`, `AVG`, `MIN`, and `MAX`. `GROUP BY` also takes expressions, `SELECT` aliases, and the numbers of result columns, as in `GROUP BY 1`.
 - Time-series functions `TIME_BUCKET`, `NOW`, `FIRST`, and `LAST`. See [Time series](#time-series).
 - `INSERT INTO t [(cols)] SELECT ...`.
 - Window functions: `ROW_NUMBER()`, `RANK()`, `COUNT(*) OVER (...)`, `SUM(...) OVER (...)`, and `AVG(...) OVER (...)` with SQL `RANGE` peer-tie semantics when `ORDER BY` is present.
-- `ORDER BY ... [ASC|DESC]`, `LIMIT`, and `OFFSET`.
+- `ORDER BY ... [ASC|DESC]`, `LIMIT`, and `OFFSET`. `ORDER BY 2` sorts by the second column of the result. A parameter, as in `ORDER BY ?`, is a value and not a column number.
 - `EXPLAIN <SELECT>` to print the execution plan and pruning counts.
 - `PRAGMA STATS;` to print the storage and cache report.
 

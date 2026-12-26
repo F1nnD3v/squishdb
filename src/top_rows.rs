@@ -10,8 +10,8 @@ use crate::aggregate::{canonical, may_fail, Plan};
 use crate::memory::{values_bytes, Held, ALLOC_BYTES};
 use crate::scan::{decoded_bytes, pages_to_scan};
 use crate::sql::{
-    alias_matches, collect_expr_columns, default_expr_label, eval_expr_ctx,
-    substitute_select_aliases, EvalSchema, Expr, SelectItem, SelectStmt,
+    alias_matches, check_column_numbers, collect_expr_columns, default_expr_label, eval_expr_ctx,
+    numbered_column, substitute_select_aliases, EvalSchema, Expr, SelectItem, SelectStmt,
 };
 use crate::shared::Shared;
 use crate::storage::{PageMeta, PageReader};
@@ -185,11 +185,12 @@ fn run(
         collect_expr_columns(item, schema, &mut read)?;
     }
 
+    check_column_numbers("ORDER BY", sel.order_by.iter().map(|(e, _)| e), items.len())?;
     let names = EvalSchema::from_single(alias, schema);
     let mut order = Vec::with_capacity(sel.order_by.len());
     for (expr, asc) in &sel.order_by {
+        let mut item = numbered_column(expr);
         // A bare name is a column of the result first.
-        let mut item = None;
         if let Expr::Column { table: None, name } = expr {
             let mut same = (0..labels.len()).filter(|&i| labels[i].eq_ignore_ascii_case(name));
             item = same.next();
