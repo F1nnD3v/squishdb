@@ -852,6 +852,64 @@ fn many_groups_with_several_keys_leave_the_typed_path() {
 }
 
 #[test]
+fn groups_of_all_workers_merge_in_the_order_of_the_rows() {
+    let file = TempDb::new("merge");
+    let mut db = file.open(64, 4);
+    db.execute("CREATE TABLE t (id INTEGER, k INTEGER, few INTEGER, big INTEGER, r REAL, u TEXT)").unwrap();
+    let row = |id: i64| {
+        let n = id * 7919 % 10_007;
+        let null = |every: i64, v: Value| if n % every == 0 { Value::Null } else { v };
+        vec![
+            Value::Integer(id),
+            null(11, Value::Integer(n / 3)),
+            null(7, Value::Integer(n % 5)),
+            Value::Integer(if id == 9000 { i64::MAX - 5 } else { 1 }),
+            null(9, Value::Real([0.0, -0.0, f64::NAN, 2.5][n as usize % 4])),
+            null(13, Value::Text(format!("u{}", n / 2))),
+        ]
+    };
+    db.bulk_insert("t", (0..12_000).map(row).collect()).unwrap();
+    db.execute("DELETE FROM t WHERE id BETWEEN 100 AND 900; UPDATE t SET u = 'mine' WHERE few = 2 AND k > 900").unwrap();
+    db.execute("INSERT INTO t VALUES (90000, 1, 1, 1, 0.5, 'late'), (90001, NULL, NULL, 1, NULL, NULL)").unwrap();
+    // With buffered rows and without.
+    for step in ["", "CHECKPOINT"] {
+        db.execute(step).unwrap();
+        for keys in ["k", "k, few", "u", "u, k", "few, u, k", "id"] {
+            for rest in ["", "HAVING COUNT(*) > 1", "ORDER BY c DESC LIMIT 7", "ORDER BY most, few DESC LIMIT 30 OFFSET 40", "ORDER BY least DESC LIMIT 5000"] {
+                let sql = format!(
+                    "SELECT {keys}, COUNT(*) AS c, COUNT(DISTINCT few), SUM(few), MIN(r), MAX(u) AS most, MIN(k) AS least, COUNT(DISTINCT u) \
+                     FROM t GROUP BY {keys} {rest}"
+                );
+                assert!(check(&mut db, &sql), "{sql}");
+            }
+        }
+    }
+    // The total of one group fits, and the total of the other does not.
+    assert!(check(&mut db, "SELECT id, SUM(big) FROM t GROUP BY id"));
+    assert!(!check(&mut db, "SELECT id / 100000, k * 0, SUM(big) FROM t WHERE k > 0 OR id = 9000 GROUP BY id / 100000, k * 0"));
+
+    let sql = "SELECT u, k, COUNT(*), MAX(u) FROM t GROUP BY u, k ORDER BY u, k LIMIT 50";
+    let want = rows(&mut db, sql);
+    let (mut fits, mut fails) = (0, 0);
+    for kib in (64..8192).step_by(64) {
+        db.set_memory_limit(Some(kib << 10));
+        match db.execute(sql) {
+            Ok(mut got) => {
+                let Some(QueryResult::Rows { rows, .. }) = got.pop() else { panic!() };
+                assert!(same(&rows, &want), "{kib} KiB");
+                fits += 1;
+            }
+            Err(Error::MemoryLimit(_)) => {
+                assert_eq!(fits, 0, "{kib} KiB fails, and less was enough");
+                fails += 1;
+            }
+            Err(e) => panic!("{e}"),
+        }
+    }
+    assert!(fits > 5 && fails > 0, "{fits} {fails}");
+}
+
+#[test]
 fn the_typed_path_keeps_4096_groups_with_several_keys() {
     for (groups, columnar) in [(4096, false), (4097, true)] {
         let file = TempDb::new("boundary");

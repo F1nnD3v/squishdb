@@ -5001,7 +5001,10 @@ fn try_vectorized_group_by(
     } else {
         MAX_TYPED_GROUPS
     };
-    let Some(found) = group_by(db, limit)? else {
+    // Only texts have dictionaries.
+    let is_text = |key: &VecGroupKey| matches!(*key, VecGroupKey::Column(c) if base_schema.columns[c].col_type == ColumnType::Text);
+    let found = if limit > 0 || group_keys.iter().all(is_text) { group_by(db, limit)? } else { Some(None) };
+    let Some(found) = found else {
         return Ok(None);
     };
     let (mut groups, m) = match found {
