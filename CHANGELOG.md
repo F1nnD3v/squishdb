@@ -34,7 +34,7 @@ Four changes can affect existing queries. A number in `ORDER BY` or `GROUP BY` n
 - The Python binding reads results in parts of about 1 MiB instead of value by value. In a local test a UUID lookup went from about 14.7 to 10.9 microseconds, and a fetch of 40,000 rows with 6 columns from 336 to 52 ms.
 - Opening a database no longer starts the worker threads, and the first indexed lookup decodes only part of an index block. Open and first query went from 3.1 to 2.5 ms in a local test.
 - Random `SELECT *` lookups on wide tables with small pages keep all columns in the cache. With 21 columns and 64 pages, a lookup takes about 0.07 ms instead of 0.6 ms.
-- Rust:  and `insert_btree` in `squishdb::cache` work with a partly decoded `BTreeBlock` instead of a list of entries.
+- Rust: `PageCache::get_btree` and `insert_btree` in `squishdb::cache` work with a partly decoded `BTreeBlock` instead of a list of entries.
 - The README, guide and site have benchmark results measured at commit 923fb1f, with a chart that includes DuckDB. SquishDB beats SQLite on all 74 real workload queries that ran and DuckDB on 18 of them.
 - `benchmarks/real_world.py` tries a download again after a server error or a timeout.
 
