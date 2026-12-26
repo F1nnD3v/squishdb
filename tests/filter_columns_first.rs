@@ -270,3 +270,28 @@ fn rows_without_a_match_do_not_count_against_the_memory_limit() {
         assert!(run(&mut db, "SELECT body FROM t WHERE id + 0 >= 0").is_err());
     }
 }
+
+/// Zone maps leave one, two or six of 15 pages, with deleted rows, added columns and rows in the
+/// buffer. An index lookup fills the row cache before the second round.
+#[test]
+fn few_pages_match_a_scan_of_whole_rows() {
+    for workers in [1, 3] {
+        let (mut db, _file) = open("few", workers, None);
+        fill(&mut db);
+        let mut filled = 0;
+        for step in ["CHECKPOINT", "CREATE INDEX by_text ON t (u)"] {
+            db.execute(step).unwrap();
+            assert_eq!(check(&mut db, "SELECT * FROM t WHERE u = 'https://example.org/7919'"), Some(1));
+            for filter in FILTERS {
+                for range in ["id < 30", "id BETWEEN 60 AND 100", "id > 310"] {
+                    let filter = format!("{range} AND ({filter})");
+                    filled += check(&mut db, &format!("SELECT * FROM t WHERE {filter}")).unwrap_or(0);
+                    check(&mut db, &format!("SELECT u, id FROM t WHERE {filter}"));
+                    let by_rowid = run(&mut db, &format!("SELECT ROWID, i FROM t WHERE {filter}"));
+                    assert_eq!(format!("{:?}", by_rowid.map(|r| r.1)), format!("{:?}", run(&mut db, &format!("SELECT id, i FROM t WHERE {filter}")).map(|r| r.1)));
+                }
+            }
+        }
+        assert!(filled > 5000, "{filled}");
+    }
+}

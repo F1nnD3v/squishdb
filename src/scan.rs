@@ -54,8 +54,8 @@ pub(crate) fn column_bytes(meta: &PageMeta, schema: &TableSchema, needed: &[bool
 
 /// The live rows of a page for which `filter` is true, with the columns in `needed`.
 ///
-/// Reads the columns of the filter first, and the others only if some row matches. `read` returns
-/// the given columns, with rowids if the second argument is true. `typed` tests a page column by
+/// Reads the columns of the filter first, and the rowids and the others only if some row
+/// matches. `read` returns the given columns, with rowids if the second argument is true. `typed` tests a page column by
 /// column, and is `None` if the filter needs the row path.
 pub(crate) fn matching_rows(
     filter: &Expr,
@@ -69,7 +69,7 @@ pub(crate) fn matching_rows(
     let count = schema.columns.len();
     let mut tested = vec![false; count];
     collect_expr_columns(filter, schema, &mut tested)?;
-    let mut batch = read(&tested, true)?;
+    let mut batch = read(&tested, false)?;
     let tested: Vec<usize> = (0..count).filter(|&c| tested[c]).collect();
     let value = |batch: &ColumnBatch, col: usize, slot: usize| {
         batch.columns[col].as_ref().map_or(Value::Null, |v| v.get_value(slot))
@@ -79,6 +79,7 @@ pub(crate) fn matching_rows(
         Some(Ok(slots)) => slots,
         // One row at a time decides whether the statement fails.
         None | Some(Err(Error::Sql(_))) => {
+            batch.rowids = read(&vec![false; count], true)?.rowids;
             let mut row = Row { rowid: 0, values: vec![Value::Null; count] };
             let mut slots = Vec::new();
             for slot in (0..batch.row_count).filter(|&slot| !meta.is_deleted(slot as u32)) {
@@ -95,13 +96,19 @@ pub(crate) fn matching_rows(
         Some(Err(err)) => return Err(err),
     };
     if slots.is_empty() {
+        if let Some(plan) = typed {
+            plan.give(batch, slots);
+        }
         return Ok(Vec::new());
     }
 
     let wanted = |c: usize| needed.map_or(true, |n| n.get(c).copied().unwrap_or(true));
     let rest: Vec<bool> = (0..count).map(|c| wanted(c) && batch.columns[c].is_none()).collect();
-    if rest.contains(&true) {
-        let mut others = read(&rest, false)?;
+    if batch.rowids.is_empty() || rest.contains(&true) {
+        let mut others = read(&rest, batch.rowids.is_empty())?;
+        if batch.rowids.is_empty() {
+            batch.rowids = others.rowids;
+        }
         for c in (0..count).filter(|&c| rest[c]) {
             batch.columns[c] = others.columns[c].take();
         }
@@ -115,6 +122,9 @@ pub(crate) fn matching_rows(
         for (row, &slot) in rows.iter_mut().zip(&slots) {
             row.values[c] = value(&batch, c, slot);
         }
+    }
+    if let Some(plan) = typed {
+        plan.give(batch, slots);
     }
     Ok(rows)
 }
