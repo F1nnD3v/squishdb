@@ -340,6 +340,8 @@ pub struct Database {
     next_internal_sp: u64,
     dirty: bool,
     stmt_now: Option<std::time::SystemTime>,
+    /// The running SELECT belongs to an EXPLAIN. Others skip the plan text of a point lookup.
+    explain: bool,
     // Declared LAST so Rust drops `storage` and `wal` handles BEFORE releasing OS file locks.
     _mvcc_snap_lock: Option<OsFileLock>,
     _lock: Option<OsFileLock>,
@@ -421,6 +423,7 @@ impl Database {
             // The base file lacks the replayed WAL frames, so `backup_to` must refuse.
             dirty: !frames.is_empty(),
             stmt_now: None,
+            explain: false,
             _mvcc_snap_lock: mvcc_snap_lock,
             _lock: Some(lock),
         };
@@ -473,6 +476,7 @@ impl Database {
             next_internal_sp: 0,
             dirty: migrated,
             stmt_now: None,
+            explain: false,
             _mvcc_snap_lock: None,
             _lock: Some(lock),
         };
@@ -535,6 +539,7 @@ impl Database {
             next_internal_sp: 0,
             dirty: migrated,
             stmt_now: None,
+            explain: false,
             _mvcc_snap_lock: None,
             _lock: Some(lock),
         };
@@ -703,6 +708,7 @@ impl Database {
             next_internal_sp: 0,
             dirty: false,
             stmt_now: None,
+            explain: false,
             _mvcc_snap_lock: None,
             _lock: None,
         };
@@ -2806,26 +2812,10 @@ impl Database {
             for b_i in cand_blocks {
                 let bmeta = &ix.btree_blocks[b_i];
                 held.add("The index lookup", || 4 * bmeta.entry_count as usize)?;
-                if let Some(cached) = index_cache.get_btree(bmeta.offset) {
-                    IndexEntry::search_btree_slice(
-                        cached,
-                        spec,
-                        &ix.desc,
-                        &ix.removed_pages,
-                        &mut by_page,
-                    );
-                } else {
-                    blocks_read += 1;
-                    let decoded = storage.read_btree_index_block(bmeta)?;
-                    IndexEntry::search_btree_slice(
-                        &decoded,
-                        spec,
-                        &ix.desc,
-                        &ix.removed_pages,
-                        &mut by_page,
-                    );
-                    index_cache.insert_btree(bmeta.offset, decoded);
-                }
+                let (block, missed) = index_cache
+                    .get_or_load_btree(bmeta.offset, || storage.open_btree_index_block(bmeta))?;
+                blocks_read += usize::from(missed);
+                block.search(spec, &ix.desc, &ix.removed_pages, &mut by_page)?;
             }
         }
         for slots in by_page.values_mut() {
@@ -4390,17 +4380,15 @@ impl Database {
             Some(i) => i,
             None => return Err(Error::Schema(format!("No such table: '{}'", table))),
         };
-        let table_name_matches = self.catalog.tables[t_idx].schema.name.clone();
-        let col_name = self.catalog.tables[t_idx].schema.columns[filter_col_idx]
-            .name
-            .clone();
+        let schema = &self.catalog.tables[t_idx].schema;
+        let col_name = &schema.columns[filter_col_idx].name;
 
         // Find any index where `col_name` is the sole column (Hash) or leading column (BTree)
         let ix_idx = match self.catalog.indexes.iter().position(|i| {
-            i.table_name.eq_ignore_ascii_case(&table_name_matches)
+            i.table_name.eq_ignore_ascii_case(&schema.name)
                 && i.columns
                     .first()
-                    .map(|c| c.eq_ignore_ascii_case(&col_name))
+                    .map(|c| c.eq_ignore_ascii_case(col_name))
                     .unwrap_or(false)
                 && (i.kind == IndexKind::BTree || i.columns.len() == 1)
         }) {
@@ -4558,7 +4546,8 @@ impl Database {
         };
 
         let mut held = self.memory.hold();
-        let what = format!("The rows of '{}'", table_name);
+        // Only a memory limit reads this name.
+        let what = self.memory.limit.map(|_| format!("The rows of '{}'", table_name)).unwrap_or_default();
         held.add(&what, || 2 * std::mem::size_of_val(matched_locs.as_slice()))?;
         let mut out_rows: Vec<Vec<Value>> = Vec::new();
         let filter_ck = col_key_for(Some(filter_col_idx));
