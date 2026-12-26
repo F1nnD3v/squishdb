@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 480" width="760" height="480" role="img" aria-label="Disk size comparison between SQLite, Parquet, and SquishDB">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 500" width="760" height="500" role="img" aria-label="Disk size comparison between SQLite, Parquet, and SquishDB">
   <defs>
     <style>
       .bg { fill: #0d1117; stroke: #30363d; stroke-width: 1; }
@@ -18,7 +18,7 @@
     </style>
   </defs>
 
-  <rect class="bg" x="0.5" y="0.5" width="759" height="479" rx="10" />
+  <rect class="bg" x="0.5" y="0.5" width="759" height="499" rx="10" />
 
   <text class="title" x="24" y="34">Disk size on identical rows in the same row order (MB, lower is better)</text>
 
@@ -28,11 +28,11 @@
   <rect class="bar-parquet-orig" x="184" y="48" width="10" height="10" rx="2" />
   <text class="legend" x="200" y="57">Parquet (Zstd L9), original order</text>
   <rect class="bar-squish-orig" x="424" y="48" width="10" height="10" rx="2" />
-  <text class="legend" x="440" y="57">SquishDB at ba7e928 (balanced), original order</text>
+  <text class="legend" x="440" y="57">SquishDB (balanced), original order</text>
   <rect class="bar-parquet" x="184" y="66" width="10" height="10" rx="2" />
   <text class="legend" x="200" y="75">Parquet (Zstd L9), clustered</text>
   <rect class="bar-squish" x="424" y="66" width="10" height="10" rx="2" />
-  <text class="legend" x="440" y="75">SquishDB at ba7e928 (balanced), clustered</text>
+  <text class="legend" x="440" y="75">SquishDB (balanced), clustered</text>
 
   <line class="grid" x1="195.0" y1="92" x2="195.0" y2="452" />
   <text class="axis" x="195.0" y="468" text-anchor="middle">0 MB</text>
@@ -93,4 +93,5 @@
   <text class="val" x="410.8" y="425">7.85 MB</text>
   <rect class="bar-squish-orig" x="195" y="430" width="208.4" height="11" rx="2" />
   <text class="val-sq" x="409.9" y="439">7.81 MB (+0.58 B/row)</text>
+  <text class="sub" x="24" y="488">Measured at commit ba7e928, after v0.6.0-alpha.1.</text>
 </svg>

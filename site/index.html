@@ -91,14 +91,18 @@
 
     <section id="benchmarks" aria-labelledby="benchmarks-title">
       <h2 id="benchmarks-title">Benchmarks</h2>
-      <p>Repetitive structured data shrinks the most. The UUID dataset shrinks by 1.96x, and random bytes barely shrink at all. All datasets are synthetic, and the generators are in the <a href="https://github.com/F1nnD3v/squishdb/tree/main/benchmarks">benchmarks folder</a>.</p>
+      <p>Repetitive structured data shrinks the most. The UUID dataset shrinks by 1.96x, and random bytes barely shrink at all. The datasets of the first two charts and the tables are synthetic, and the generators are in the <a href="https://github.com/F1nnD3v/squishdb/tree/main/benchmarks">benchmarks folder</a>.</p>
+      <p>The third chart has 74 queries on flights, taxi trips, GitHub events, web page views and generated TPC-H tables. DuckDB is faster than SquishDB on 71 of them, and SQLite on one. SquishDB cannot run 13 other queries. <a href="https://github.com/F1nnD3v/squishdb/blob/main/docs/benchmarks/REAL_WORKLOADS.md">Every query with its times</a> is on GitHub.</p>
 
       <div class="charts">
         <div class="scroll" tabindex="0" role="region" aria-label="Storage chart">
-          <img src="assets/storage-comparison.svg" width="760" height="480" alt="Bar chart of disk size for SQLite, Parquet and SquishDB on five datasets, with Parquet and SquishDB in original and clustered row order for IoT, logs and orders.">
+          <img src="assets/storage-comparison.svg" width="760" height="500" alt="Bar chart of disk size for SQLite, Parquet and SquishDB on five datasets, with Parquet and SquishDB in original and clustered row order for IoT, logs and orders.">
         </div>
         <div class="scroll" tabindex="0" role="region" aria-label="Speed chart">
-          <img src="assets/speed-comparison.svg" width="760" height="355" alt="Bar chart of query latency for SQLite and SquishDB, and of SquishDB insert throughput. The table below lists the timings.">
+          <img src="assets/speed-comparison.svg" width="760" height="375" alt="Bar chart of query latency for SQLite and SquishDB, and of SquishDB insert throughput. The table below lists the timings.">
+        </div>
+        <div class="scroll" tabindex="0" role="region" aria-label="Real workloads chart">
+          <img src="assets/real-workloads.svg" width="760" height="808" alt="Chart of the time of 74 queries in SQLite and DuckDB relative to SquishDB">
         </div>
       </div>
 

@@ -11,8 +11,8 @@ Everything in this file was written for `v0.5.0-alpha.3`, and its numbers were m
 ## Visual assets (PNG, ready for daily.dev upload)
 
 - Cover image (1280x640 px, PNG, < 200 KB): `docs/assets/social-preview.png`
-- Storage benchmark chart (1520x960 px, 2x PNG): `docs/assets/storage-comparison.png`
-- Query speed and throughput chart (1520x710 px, 2x PNG): `docs/assets/speed-comparison.png`
+- Storage benchmark chart (1520x1000 px, 2x PNG): `docs/assets/storage-comparison.png`
+- Query speed and throughput chart (1520x750 px, 2x PNG): `docs/assets/speed-comparison.png`
 
 ## Recommended Squads and tags
 

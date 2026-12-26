@@ -272,14 +272,16 @@ A database lives in one `.sqdb` file with double-buffered A/B CRC32 superblocks,
 
 ## Benchmarks
 
-All datasets up to [Real workloads](#real-workloads) are synthetic. [benchmarks/bench_v2.py](benchmarks/bench_v2.py) and [benchmarks/compare_industry.py](benchmarks/compare_industry.py) generate them from fixed seeds and compare SquishDB with vacuumed SQLite C and Apache Parquet at Zstd level 9. The numbers come from one run on a GitHub Actions runner with Linux, 4 logical cores of an AMD EPYC 9V74 and 16 GiB of RAM, at commit [ba7e928](https://github.com/F1nnD3v/squishdb/tree/ba7e928d9bd881f3d800ef352f8657d91a6ba6cd). That is `main` after `v0.6.0-alpha.1`. The release does not have the query changes made since then, so do not expect these query times from it. [docs/benchmarks](docs/benchmarks) has the raw reports:
+All datasets up to [Real workloads](#real-workloads) are synthetic. [benchmarks/bench_v2.py](benchmarks/bench_v2.py) and [benchmarks/compare_industry.py](benchmarks/compare_industry.py) generate them from fixed seeds and compare SquishDB with vacuumed SQLite C and Apache Parquet at Zstd level 9. The numbers come from one run on a GitHub Actions runner with Linux, 4 logical cores of an AMD EPYC 9V74 and 16 GiB of RAM, at commit [ba7e928](https://github.com/F1nnD3v/squishdb/tree/ba7e928d9bd881f3d800ef352f8657d91a6ba6cd). That is `main` after `v0.6.0-alpha.1`. The release does not have the query changes made since then, so do not expect these query times from it. [docs/benchmarks](docs/benchmarks) has the raw reports. The third chart covers the 74 queries of the [real workloads](#real-workloads), whose five runs used the same commit:
 
 ![Disk size comparison on identical rows](docs/charts/storage-comparison.svg)
 
 ![Query latency and insert throughput comparison](docs/charts/speed-comparison.svg)
 
+![Time of 74 queries in SQLite and DuckDB relative to SquishDB](docs/charts/real-workloads.svg)
+
 <!-- headline-table:start -->
-| Benchmark | SQLite C | Parquet (Zstd L9) | SquishDB at ba7e928 | Comparison |
+| Benchmark | SQLite C | Parquet (Zstd L9) | SquishDB | Comparison |
 |---|---:|---:|---:|---:|
 | GROUP BY + SUM/AVG/COUNT, median (100k rows) | 18.60 ms, 9.21 MB | n/a | 1.43 ms, 1.15 MB | 12.99x faster, 8.02x smaller |
 | UUID lookup, median (40k rows, B-tree) | 0.012 ms, 4.64 MB | n/a | 0.013 ms, 2.41 MB | 1.04x slower, 1.93x smaller |

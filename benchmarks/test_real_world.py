@@ -15,6 +15,7 @@ import os
 import subprocess
 import tempfile
 import unittest
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from unittest import mock
 
@@ -167,6 +168,14 @@ class RealWorldTests(unittest.TestCase):
         self.assertIn("python3 benchmarks/real_world.py --preset flights\n", page)
         self.assertIn("| real | 5,000 |", block)
         self.assertIn("| 0 of 3 |", block)
+        with mock.patch.object(update_charts, "CHARTS_DIR", str(self.dir)):
+            update_charts.generate_real_svg(reports)
+        svg = (self.dir / "real-workloads.svg").read_text(encoding="utf-8")
+        ET.fromstring(svg)
+        self.assertIn("SquishDB is faster on 0 queries, SQLite on 3", svg)
+        self.assertIn("SquishDB: timeout", svg)
+        self.assertIn("SquishDB cannot run 1: Q9", svg)
+        self.assertIn(f"Measured at commit {commit[:7]}", svg)
         self.assertRegex(page, r"\| full scan aggregate \| full scan \| .*\| 50\.00 \| [\d,]+ MiB \|")
         self.assertIn("| timeout after 120 s | n/a |", page)
         self.assertIn("| out of memory | n/a |", page)
