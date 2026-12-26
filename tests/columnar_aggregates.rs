@@ -1064,7 +1064,7 @@ fn one_key_picks_its_groups_like_the_row_path() {
     for workers in [1, 4] {
         let file = TempDb::new(&format!("pick{workers}"));
         let mut db = file.open(512, workers);
-        db.execute("CREATE TABLE t (id INTEGER, k INTEGER, d TEXT, u TEXT, v INTEGER, big INTEGER, few TEXT)").unwrap();
+        db.execute("CREATE TABLE t (id INTEGER, k INTEGER, d TEXT, u TEXT, v INTEGER, big INTEGER, few TEXT, r REAL)").unwrap();
         let row = |id: i64| {
             let n = id * 7919 % 10_007;
             let null = |every: i64, v: Value| if n % every == 0 { Value::Null } else { v };
@@ -1076,10 +1076,11 @@ fn one_key_picks_its_groups_like_the_row_path() {
                 null(4, Value::Integer(n % 13 - 6)),
                 Value::Integer(if n % 900 == 77 { i64::MAX / 2 } else { 1 }),
                 Value::Text(format!("f{}", n % 3)),
+                null(80, Value::Real([-0.0, 0.0, 0.5][n as usize % 3] * (n % 40) as f64)),
             ]
         };
         let check_all = |db: &mut Database, filled: bool| {
-            for key in ["k", "d", "u"] {
+            for key in ["k", "d", "u", "r"] {
                 for having in ["", "HAVING c > 3", "HAVING COUNT(*) <= 2", "HAVING s <> 0", "HAVING s >= 1000000", "HAVING {k} < 'd3'", "HAVING {k} > 17", "HAVING c = NULL"] {
                     for order in ["ORDER BY {k}", "ORDER BY {k} DESC LIMIT 7", "ORDER BY s DESC, {k} LIMIT 5 OFFSET 3", "ORDER BY m, c DESC, {k}", "ORDER BY few, {k} LIMIT 9 OFFSET 100000", "ORDER BY {k} LIMIT 0"] {
                         let sql = format!("SELECT COUNT(*) AS c, {{k}}, SUM(v) AS s, MIN(few) AS few, MAX(v) AS m, AVG(v), {{k}} AS again FROM t GROUP BY {{k}} {having} {order}").replace("{k}", key);
@@ -1098,6 +1099,7 @@ fn one_key_picks_its_groups_like_the_row_path() {
             "SELECT k, SUM(big) FROM t GROUP BY k ORDER BY k LIMIT 3",
             "SELECT k, SUM(big) FROM t GROUP BY k HAVING k < 0 ORDER BY k",
             "SELECT u, SUM(big) FROM t GROUP BY u ORDER BY u",
+            "SELECT few, SUM(big) FROM t GROUP BY few ORDER BY few",
         ] {
             check_ordered(&mut db, sql);
         }
