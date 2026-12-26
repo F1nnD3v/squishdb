@@ -301,6 +301,122 @@ fn a_join_keeps_the_scan_order() {
     }
 }
 
+/// The scan of a join leaves out rows that the next join removes. The next join still hashes the
+/// side that it would hash with all rows, so the order stays.
+#[test]
+fn the_next_join_keeps_the_order_of_the_rows() {
+    let integer = |v: &Value| if let Value::Integer(i) = v { Some(*i) } else { None };
+    for (unused, fewer) in [(40, 0), (400, 8)] {
+        let (mut db, _file) = open(&format!("next_{unused}"));
+        db.execute(
+            "CREATE TABLE big (id INTEGER, pad TEXT, k INTEGER);
+             CREATE TABLE few (k INTEGER, name TEXT);
+             CREATE TABLE next (used INTEGER, tag TEXT, id REAL);
+             INSERT INTO few VALUES (5, 'five'), (12, 'twelve'), (5, 'again'), (NULL, 'null')",
+        )
+        .unwrap();
+        let null = |yes: bool, v: i64| if yes { Value::Null } else { Value::Integer(v) };
+        let row = |i: i64| vec![null(i % 40 == 7, i), Value::Text(format!("p{i}")), null(i % 50 == 0, i * 7919 % 97)];
+        db.bulk_insert("big", (0..990).map(row).collect()).unwrap();
+        db.execute("INSERT INTO big VALUES (990, 'hot', 5), (991, 'hot', 5), (NULL, 'hot', 5)").unwrap();
+        db.execute("DELETE FROM big WHERE id BETWEEN 100 AND 180").unwrap();
+        let mut pairs = Vec::new();
+        for row in run(&mut db, "SELECT * FROM big").unwrap().1 {
+            let names: &[&str] = match row[2] {
+                Value::Integer(5) => &["five", "again"],
+                Value::Integer(12) => &["twelve"],
+                _ => &[],
+            };
+            pairs.extend(names.iter().map(|name| (row.clone(), name.to_string())));
+        }
+        // Descending, so the order shows which side was hashed.
+        let mut ids: Vec<i64> = pairs.iter().filter_map(|(row, _)| integer(&row[0])).collect();
+        ids.dedup();
+        ids.reverse();
+        let mut next: Vec<(Option<i64>, i64)> = ids.iter().step_by(4).map(|&id| (Some(id), 1)).collect();
+        next.extend([(None, 1), next[1]]);
+        next.extend((next.len()..pairs.len() - fewer).map(|i| (Some(5000 + i as i64), 1)));
+        let used = next.len();
+        next.extend((0..unused).map(|i| (Some(ids[i % ids.len()]), 0)));
+        let rows = next.iter().enumerate().map(|(i, (id, used))| {
+            vec![Value::Integer(*used), Value::Text(format!("t{i}")), id.map_or(Value::Null, |id| Value::Real(id as f64))]
+        });
+        db.bulk_insert("next", rows.collect()).unwrap();
+
+        let joined = |(row, name): &(Vec<Value>, String), i: usize| {
+            let same = next[i].0.is_some() && next[i].0 == integer(&row[0]);
+            same.then(|| [&row[..], &[Value::Text(name.clone()), Value::Text(format!("t{i}"))]].concat())
+        };
+        let by_pair: Vec<_> = pairs.iter().flat_map(|pair| (0..used).filter_map(|i| joined(pair, i))).collect();
+        assert!(by_pair.len() > 5 && by_pair.len() * 2 < used, "{} of {used}", by_pair.len());
+        // This removes some pairs, so the join with `next` hashes the pairs. It does so only if no
+        // other row is counted.
+        let few: Vec<_> = pairs.iter().filter(|(row, _)| integer(&row[0]).is_some_and(|id| id > 400)).collect();
+        let by_next: Vec<_> = (0..used).flat_map(|i| few.iter().filter_map(move |pair| joined(pair, i))).collect();
+        assert!(by_next.len() > 3 && few.len() < used && used <= pairs.len());
+        for (more, want) in [("", &by_pair), (" AND big.id + few.k * 0 > 400", &by_next)] {
+            for on in ["next.id = big.id", "big.id = next.id"] {
+                let sql = format!(
+                    "SELECT big.*, few.name, next.tag FROM few JOIN big ON big.k = few.k
+                     JOIN next ON {on} WHERE next.used = 1{more}"
+                );
+                assert_eq!(format!("{:?}", run(&mut db, &sql).unwrap().1), format!("{want:?}"), "{sql}");
+                let Some(QueryResult::Message(plan)) = db.execute(&format!("EXPLAIN {sql}")).unwrap().pop() else {
+                    panic!("No plan for `{sql}`");
+                };
+                assert!(plan.contains(&format!("[few(4) -> big(914) -> next({used})]")), "{plan}");
+            }
+        }
+    }
+}
+
+/// A join on several workers returns the rows and errors of a join on one, in the same order.
+#[test]
+fn the_number_of_workers_does_not_change_a_join() {
+    let open = |workers: usize, memory_limit: Option<usize>| {
+        let file = format!("squishdb_join_columns_workers_{workers}_{}_{}.sqdb", memory_limit.is_some(), std::process::id());
+        let file = TempDb(std::env::temp_dir().join(file));
+        let opts = DbOptions { page_rows: 256, parallel_workers: workers, memory_limit, ..Default::default() };
+        let mut db = Database::open_with_options(&file.0, opts).unwrap();
+        db.execute("CREATE TABLE a (id INTEGER, k INTEGER, big INTEGER); CREATE TABLE b (id INTEGER, k REAL, s TEXT)").unwrap();
+        let null = |i: i64, v| if i % 31 == 0 { Value::Null } else { v };
+        // Only the last part of `a` has a value that overflows.
+        let big = |i: i64| if i == 5990 { i64::MAX } else { i };
+        let a = |i: i64| vec![Value::Integer(i), null(i, Value::Integer(i * 7919 % 2003)), Value::Integer(big(i))];
+        let b = |i: i64| vec![Value::Integer(i), null(i, Value::Real((i * 31 % 2503) as f64)), Value::Text(format!("s{}", i % 9))];
+        db.bulk_insert("a", (0..6000).map(a).collect()).unwrap();
+        db.bulk_insert("b", (0..5000).map(b).collect()).unwrap();
+        db.execute("DELETE FROM a WHERE id BETWEEN 700 AND 900; INSERT INTO a VALUES (6000, 3, 1), (6001, 4, 1)").unwrap();
+        (db, file)
+    };
+    let (mut one, _one) = open(1, None);
+    let (mut many, _many) = open(4, None);
+    let (mut filled, mut failed) = (0, 0);
+    for join in ["a JOIN b ON a.k = b.k", "b JOIN a ON a.k = b.k AND a.id < 5995", "a LEFT JOIN b ON a.k = b.k", "b LEFT JOIN a ON a.k = b.k"] {
+        for more in [
+            "", " AND a.id + b.id > 3000", " AND a.big * 2 + b.id > 0", " AND a.big * 2 + b.id > 0 AND a.id <> 5990",
+            " AND b.s < 's5' AND a.id * b.id > 90000",
+        ] {
+            for filter in ["", " WHERE a.id <> 5990", " WHERE b.id > 100"] {
+                let sql = format!("SELECT a.id, a.k, b.id, b.s FROM {join}{more}{filter}");
+                let (got, want) = (run(&mut many, &sql), run(&mut one, &sql));
+                assert_eq!(format!("{got:?}"), format!("{want:?}"), "{sql}");
+                match want {
+                    Ok((_, rows)) => filled += usize::from(rows.len() > 2000),
+                    Err(err) => {
+                        assert!(err.contains("integer overflow"), "{sql}: {err}");
+                        failed += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert!(filled > 20 && failed > 3, "{filled} filled, {failed} failed");
+    let (mut small, _small) = open(4, Some(2 << 20));
+    let err = run(&mut small, "SELECT COUNT(*) FROM a JOIN b ON a.k = b.k JOIN a AS c ON c.k = b.k").unwrap_err();
+    assert!(err.contains("memory_limit"), "{err}");
+}
+
 /// The join takes conditions for each side out of an `OR`. It does not look into a `CASE`.
 #[test]
 fn an_or_over_both_sides_keeps_its_rows() {

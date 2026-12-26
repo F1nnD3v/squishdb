@@ -5653,6 +5653,34 @@ fn keeps_or_fails(conditions: &[Expr], failed: &mut [bool], es: &EvalSchema, val
     })
 }
 
+/// Calls `probe` for each row on all workers. The joined rows keep the order of `rows`, and the
+/// first error is that of the first part.
+fn join_in_parts<T: Sync>(
+    db: &Database,
+    rows: &[T],
+    failed: &mut [bool],
+    probe: impl Fn(&T, &mut HeldRows, &mut [bool]) -> Result<()> + Sync,
+) -> Result<HeldRows> {
+    let workers = db.pool.worker_count().min(rows.len() / 1024 + 1);
+    let parts: Vec<&[T]> = rows.chunks(rows.len().div_ceil(workers).max(1)).collect();
+    let conditions = failed.len();
+    let parts = db.pool.execute_indexed(&parts, |_, part| -> Result<(HeldRows, Vec<bool>)> {
+        let (mut joined, mut failed) = (HeldRows::new(&db.memory), vec![false; conditions]);
+        for row in *part {
+            probe(row, &mut joined, &mut failed)?;
+        }
+        Ok((joined, failed))
+    });
+    let mut joined = HeldRows::new(&db.memory);
+    for part in parts {
+        let (part, part_failed) = part?;
+        joined.rows.extend(part.rows);
+        joined.held.absorb(part.held);
+        failed.iter_mut().zip(part_failed).for_each(|(failed, part)| *failed |= part);
+    }
+    Ok(joined)
+}
+
 /// Reads the rows of a joined table that `conditions` keep, with only the columns of `keep`, in
 /// that order. Conditions that fail for some row go to `later`, because the join or another
 /// condition may remove that row. The columns that are not in `read` may be NULL.
@@ -6484,23 +6512,52 @@ fn execute_select_with_ctes(
         eval_schema =
             EvalSchema::from_names(&all_metas[first_ri].alias, &all_metas[first_ri].col_names)
                 .with_now(db.stmt_now());
-        // Reads the rows of a relation. `partners` lets a `JoinScan` leave out rows.
-        let mut load = |db: &Database, ri: usize, partners: Option<Partners>| -> Result<Vec<Vec<Value>>> {
+        // Reads the rows of a relation. `partners` lets a `JoinScan` leave out rows, and so does the
+        // relation of the next join if its filter removed half of it. Also returns how many pairs
+        // are missing because of the next join.
+        let mut load = |db: &Database,
+                        ri: usize,
+                        partners: Option<Partners>,
+                        next: Option<usize>|
+         -> Result<(Vec<Vec<Value>>, usize)> {
             let Some(scan) = rel_scans[ri].take() else {
-                return Ok(std::mem::take(&mut rel_rows[ri]));
+                return Ok((std::mem::take(&mut rel_rows[ri]), 0));
             };
-            let rows = scan.rows(db, partners)?;
+            let mut hashes_held = db.memory.hold();
+            let next = next.and_then(|next| {
+                let len = filtered_cards[next];
+                let (own, other) = equi_edges.iter().find_map(|&(ra, ca, rb, cb)| match (ra, rb) {
+                    _ if (ra, rb) == (ri, next) => Some((ca, cb)),
+                    _ if (rb, ra) == (ri, next) => Some((cb, ca)),
+                    _ => None,
+                })?;
+                if len > all_metas[next].base_row_count / 2 {
+                    return None;
+                }
+                hashes_held.add("The keys of the next JOIN", || len * HASH_ENTRY_BYTES).ok()?;
+                let hash = |row: usize| match &rel_scans[next] {
+                    Some(scan) => scan.key_hash(row, other),
+                    None => hash_value(&rel_rows[next][row][other]),
+                };
+                Some((own, (0..len).filter_map(hash).collect()))
+            });
+            let (rows, skipped) = scan.rows(db, partners, next)?;
             rel_held.add(&format!("JOIN input '{}'", all_metas[ri].alias), || value_rows_bytes(&rows))?;
-            Ok(rows)
+            Ok((rows, skipped))
         };
-        rows = load(db, first_ri, None)?
+        rows = load(db, first_ri, None, None)?
+            .0
             .into_iter()
             .map(|v| (None, v))
             .collect();
         let mut active_mask: u64 = if first_ri < 64 { 1u64 << first_ri } else { 0 };
         let mut used_conjunct = vec![false; join_conjuncts.len()];
+        // Pairs of the last join that are missing because this one removes them.
+        let mut skipped = 0;
 
-        for &next_ri in &join_order[1..] {
+        for (step, &next_ri) in join_order.iter().enumerate().skip(1) {
+            // The side to hash decides the order of the result, so it depends on all pairs.
+            let left_len = rows.len() + std::mem::take(&mut skipped);
             let right_alias = all_metas[next_ri].alias.clone();
             let right_col_names = all_metas[next_ri].col_names.clone();
             let right_len = filtered_cards[next_ri];
@@ -6563,16 +6620,16 @@ fn execute_select_with_ctes(
             let mut hash_held = db.memory().hold();
             if !equi_pairs.is_empty() {
                 hash_held.add("The JOIN hash table", || {
-                    right_len.min(rows.len()) * HASH_ENTRY_BYTES
+                    right_len.min(left_len) * HASH_ENTRY_BYTES
                 })?;
                 let l_idxs: Vec<usize> = equi_pairs.iter().map(|&(l, _)| l).collect();
                 let r_idxs: Vec<usize> = equi_pairs.iter().map(|&(_, r)| r).collect();
-                let build_right = right_len <= rows.len();
+                let build_right = right_len <= left_len;
                 plan_notes.push(format!(
                     "HASH Inner JOIN '{}' (build={}, left={}, right={})",
                     right_alias,
                     if build_right { "right" } else { "left" },
-                    rows.len(),
+                    left_len,
                     right_len
                 ));
 
@@ -6606,15 +6663,15 @@ fn execute_select_with_ctes(
                 };
 
                 if build_right {
-                    let right_rows = keep_right(load(db, next_ri, None)?);
+                    let right_rows = keep_right(load(db, next_ri, None, None)?.0);
                     let mut ht: HashMap<u64, Vec<usize>> = HashMap::with_capacity(right_rows.len());
                     for (ri, rrow) in right_rows.iter().enumerate() {
                         if let Some(h) = hash_row_keys(rrow, &r_idxs) {
                             ht.entry(h).or_default().push(ri);
                         }
                     }
-                    for (_, lvals) in rows {
-                        if let Some(h) = hash_row_keys(&lvals, &l_idxs) {
+                    joined = join_in_parts(db, &rows, &mut failed, |(_, lvals), joined, failed| {
+                        if let Some(h) = hash_row_keys(lvals, &l_idxs) {
                             if let Some(bucket) = ht.get(&h) {
                                 for &ri in bucket {
                                     let rrow = &right_rows[ri];
@@ -6624,16 +6681,17 @@ fn execute_select_with_ctes(
                                     {
                                         let mut combined =
                                             Vec::with_capacity(left_width + right_width);
-                                        combined.extend_from_slice(&lvals);
+                                        combined.extend_from_slice(lvals);
                                         combined.extend_from_slice(rrow);
-                                        if keeps_or_fails(&residuals, &mut failed, &eval_schema, &combined) {
+                                        if keeps_or_fails(&residuals, failed, &eval_schema, &combined) {
                                             joined.push(combined)?;
                                         }
                                     }
                                 }
                             }
                         }
-                    }
+                        Ok(())
+                    })?;
                 } else {
                     let mut ht: HashMap<u64, Vec<usize>> = HashMap::with_capacity(rows.len());
                     for (li_pos, (_, lvals)) in rows.iter().enumerate() {
@@ -6641,8 +6699,12 @@ fn execute_select_with_ctes(
                             ht.entry(h).or_default().push(li_pos);
                         }
                     }
-                    let right_rows = keep_right(load(db, next_ri, Some((&ht, &r_idxs)))?);
-                    for rrow in &right_rows {
+                    // A condition over both sides may remove some of the missing pairs too.
+                    let next = join_order.get(step + 1).copied().filter(|_| residuals.is_empty());
+                    let right_rows;
+                    (right_rows, skipped) = load(db, next_ri, Some((&ht, &r_idxs)), next)?;
+                    let right_rows = keep_right(right_rows);
+                    joined = join_in_parts(db, &right_rows, &mut failed, |rrow, joined, failed| {
                         if let Some(h) = hash_row_keys(rrow, &r_idxs) {
                             if let Some(bucket) = ht.get(&h) {
                                 for &li_pos in bucket {
@@ -6655,14 +6717,15 @@ fn execute_select_with_ctes(
                                             Vec::with_capacity(left_width + right_width);
                                         combined.extend_from_slice(lvals);
                                         combined.extend_from_slice(rrow);
-                                        if keeps_or_fails(&residuals, &mut failed, &eval_schema, &combined) {
+                                        if keeps_or_fails(&residuals, failed, &eval_schema, &combined) {
                                             joined.push(combined)?;
                                         }
                                     }
                                 }
                             }
                         }
-                    }
+                        Ok(())
+                    })?;
                 }
             } else {
                 plan_notes.push(format!(
@@ -6671,7 +6734,7 @@ fn execute_select_with_ctes(
                     rows.len(),
                     right_len
                 ));
-                let right_rows = load(db, next_ri, None)?;
+                let right_rows = load(db, next_ri, None, None)?.0;
                 for (_, lvals) in rows {
                     for rrow in &right_rows {
                         let mut combined = Vec::with_capacity(left_width + right_width);
@@ -7005,9 +7068,9 @@ fn execute_select_with_ctes(
                     ht.entry(h).or_default().push(ri);
                 }
             }
-            for (_, lvals) in rows {
+            joined = join_in_parts(db, &rows, &mut [], |(_, lvals), joined, _| {
                 let mut matched_any = false;
-                if let Some(h) = hash_row_keys(&lvals, &l_idxs) {
+                if let Some(h) = hash_row_keys(lvals, &l_idxs) {
                     if let Some(bucket) = ht.get(&h) {
                         for &ri in bucket {
                             let rrow = &right_rows[ri];
@@ -7016,7 +7079,7 @@ fn execute_select_with_ctes(
                                 .all(|&(li, r_i)| lvals[li].sql_cmp(&rrow[r_i]) == Ordering::Equal)
                             {
                                 let mut combined = Vec::with_capacity(left_width + right_width);
-                                combined.extend_from_slice(&lvals);
+                                combined.extend_from_slice(lvals);
                                 combined.extend_from_slice(rrow);
                                 let ok = match &residual_on {
                                     Some(on) => keeps_row(on, &eval_schema, &combined, None)?,
@@ -7032,11 +7095,12 @@ fn execute_select_with_ctes(
                 }
                 if !matched_any && join.kind == JoinKind::Left {
                     let mut combined = Vec::with_capacity(left_width + right_width);
-                    combined.extend_from_slice(&lvals);
+                    combined.extend_from_slice(lvals);
                     combined.resize(left_width + right_width, Value::Null);
                     joined.push(combined)?;
                 }
-            }
+                Ok(())
+            })?;
         } else {
             plan_notes.push(format!(
                 "NESTED-LOOP {:?} JOIN '{}' ({} right rows)",
