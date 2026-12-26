@@ -438,6 +438,14 @@ const HAVING: &[&str] = &[
     "NOT MAX(i) > 3",
     "a0 <> 4",
     "SUM(big / -1) > 0 OR COUNT(*) > 1",
+    "3 < COUNT(*)",
+    "SUM(i) > 3",
+    "SUM(i) <= 2.5",
+    "MAX(r) >= 0",
+    "MIN(r) <> 0",
+    "SUM(n) <> 1",
+    "MIN(d) > 1",
+    "COUNT(*) = NULL",
     "1 = 0",
 ];
 

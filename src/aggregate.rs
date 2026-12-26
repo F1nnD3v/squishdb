@@ -1090,6 +1090,9 @@ impl Plan<'_> {
 struct PairMap {
     pairs: Vec<Pair>,
     slots: Vec<u32>,
+    /// The code of the first slot, if the codes are close enough to have a slot each. Every `prev`
+    /// is 0 then, and the last slot is the one of NULL.
+    first_code: Option<i64>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1125,9 +1128,65 @@ impl PairMap {
         vec![EMPTY; (pairs.next_power_of_two() * 2).max(64)]
     }
 
+    /// The slot of a pair if each code has one, and `None` if this pair has none.
+    #[inline]
+    fn direct_slot(&self, first_code: i64, pair: Pair) -> Option<usize> {
+        let null = self.slots.len() - 1;
+        let at = pair.code.wrapping_sub(first_code) as u64;
+        match pair.null {
+            _ if pair.prev != 0 => None,
+            true => Some(null),
+            false => (pair.code >= first_code && at < null as u64).then_some(at as usize),
+        }
+    }
+
+    /// Gives each code a slot of its own before `more` pairs with these codes come, if that takes at
+    /// most 8 slots per pair. All `prev` numbers must be 0. Returns whether each code has a slot.
+    fn index_codes(&mut self, more: usize, low: i64, high: i64) -> bool {
+        let covers = |first: i64, slots: usize| low >= first && high.abs_diff(first) < slots as u64 - 1;
+        if self.first_code.is_some_and(|first| covers(first, self.slots.len())) {
+            return true;
+        }
+        // Another visit of the old pairs must pay off.
+        if self.first_code.is_none() && self.pairs.len() > 4 * more {
+            return false;
+        }
+        let codes = self.pairs.iter().filter(|pair| !pair.null).map(|pair| pair.code);
+        let (low, high) = codes.fold((low, high), |(low, high), code| (low.min(code), high.max(code)));
+        let most = 8 * (self.pairs.len() + more) as u64;
+        let span = high.abs_diff(low);
+        if span >= most {
+            return false;
+        }
+        // Sorted keys keep growing, so the free slots are above.
+        let slots = (2 * (span + 1)).min(most) as usize + 1;
+        self.slots = vec![EMPTY; slots];
+        self.pairs.reserve(more);
+        self.first_code = Some(low);
+        for (id, &pair) in self.pairs.iter().enumerate() {
+            if let Some(slot) = self.direct_slot(low, pair) {
+                self.slots[slot] = id as u32;
+            }
+        }
+        true
+    }
+
     /// Returns the number of the pair and whether it is new.
     #[inline]
     fn insert(&mut self, pair: Pair) -> (u32, bool) {
+        if let Some(first_code) = self.first_code {
+            if let Some(i) = self.direct_slot(first_code, pair) {
+                if self.slots[i] != EMPTY {
+                    return (self.slots[i], false);
+                }
+                self.slots[i] = self.pairs.len() as u32;
+                self.pairs.push(pair);
+                return (self.slots[i], true);
+            }
+            // Back to hashing.
+            self.first_code = None;
+            self.slots.clear();
+        }
         if (self.pairs.len() + 1) * 3 > self.slots.len() * 2 {
             // `merge_all` leaves pairs without slots.
             self.slots = PairMap::slots_for(self.pairs.len() + 1);
@@ -1273,7 +1332,7 @@ impl ValueMap {
         let all_shares: Vec<usize> = (0..shares).collect();
         let numbered = pool.execute_each(&all_shares, |&share| {
             let most = split.iter().map(|(_, by_share)| by_share[share].len()).sum();
-            let mut map = PairMap { pairs: Vec::with_capacity(most), slots: PairMap::slots_for(most) };
+            let mut map = PairMap { pairs: Vec::with_capacity(most), slots: PairMap::slots_for(most), first_code: None };
             let mut first = Vec::with_capacity(most);
             let locals = split.iter().enumerate().map(|(part, (pairs, by_share))| {
                 let ids = by_share[share].iter().map(|&id| {
@@ -1320,6 +1379,22 @@ impl ValueMap {
             }
             out
         })
+    }
+
+    /// `PairMap::index_codes` for the pairs of `others`, whose `prev` numbers must all be 0.
+    fn index_codes<'m>(&mut self, others: impl Iterator<Item = &'m ValueMap>) -> bool {
+        let (mut more, mut texts, mut low, mut high) = (0, self.texts.len(), i64::MAX, i64::MIN);
+        for other in others {
+            more += other.map.pairs.len();
+            texts += other.texts.len();
+            for pair in other.map.pairs.iter().filter(|pair| !pair.null && !other.is_text) {
+                (low, high) = (low.min(pair.code), high.max(pair.code));
+            }
+        }
+        if texts > 0 {
+            (low, high) = (0, texts as i64);
+        }
+        low <= high && self.map.index_codes(more, low, high)
     }
 
     /// Adds the pairs of `other`, with `prev` translated by `prevs`. Returns the new number of each
@@ -1383,6 +1458,9 @@ impl AggState {
         match (self, other) {
             (AggState::Plain(_, col), AggState::Plain(_, other_col)) => col.merge_from_mapped(other_col, gids),
             (AggState::Distinct(values, counts), AggState::Distinct(other_values, _)) => {
+                if counts.len() == 1 {
+                    values.index_codes(std::iter::once(other_values));
+                }
                 let owners = other_values.map.pairs.iter().map(|p| gids[p.prev as usize]);
                 for (gid, (_, new)) in owners.zip(values.merge(other_values, gids)) {
                     counts[gid as usize] += new as i64;
@@ -1519,7 +1597,10 @@ impl Groups {
     /// Adds the groups of later rows. Returns the new number of each of them.
     fn merge_keys(&mut self, keys: &[ValueMap]) -> Vec<u32> {
         let mut gids = vec![0u32];
-        for (key, other_key) in self.keys.iter_mut().zip(keys) {
+        for (k, (key, other_key)) in self.keys.iter_mut().zip(keys).enumerate() {
+            if k == 0 {
+                key.index_codes(std::iter::once(other_key));
+            }
             gids = key.merge(other_key, &gids).map(|(id, _)| id).collect();
         }
         gids
@@ -1542,6 +1623,14 @@ impl Groups {
     fn merge_all_keys(&mut self, pool: &ParallelPool, parts: &[&[ValueMap]]) -> Vec<Vec<u32>> {
         let mut gids = vec![vec![0u32]; parts.len() + 1];
         for (k, key) in self.keys.iter_mut().enumerate() {
+            // The numbers before the first key are all 0. One worker is faster with a slot per code.
+            if k == 0 && key.index_codes(parts.iter().map(|part| &part[0])) {
+                gids[0] = (0..key.map.pairs.len() as u32).collect();
+                for (gids, part) in gids[1..].iter_mut().zip(parts) {
+                    *gids = key.merge(&part[0], gids).map(|(id, _)| id).collect();
+                }
+                continue;
+            }
             // The old groups come first, so they keep their numbers.
             let old = std::mem::replace(key, ValueMap::new(key.slot));
             let others: Vec<&ValueMap> = std::iter::once(&old).chain(parts.iter().map(|part| &part[k])).collect();
@@ -1942,7 +2031,18 @@ fn output(
     };
 
     let mut gids: Vec<usize> = (0..groups.len()).collect();
-    if let Some(having) = &having {
+    let number = |expr| match column_and_literal(expr) {
+        Some((name, op, literal @ (Value::Integer(_) | Value::Real(_)))) if is_comparison(op) => {
+            Some((names.iter().position(|n| n == name)?, op, literal))
+        }
+        _ => None,
+    };
+    if let Some((slot, op, literal)) = having.as_ref().and_then(number) {
+        gids.retain(|&gid| {
+            let v = groups.value(slot, gid);
+            !v.is_null() && cmp_matches(op, &v, literal)
+        });
+    } else if let Some(having) = &having {
         let having = output(having)?;
         let mut kept = Vec::new();
         for gid in gids {
@@ -2150,6 +2250,52 @@ mod tests {
                 for (id, &pair) in serial[level].map.pairs.iter().enumerate() {
                     assert_eq!(together[level].map.insert(pair), (id as u32, false));
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn a_slot_per_code_numbers_pairs_like_hashing() {
+        // The start of the codes, the step between them, and whether each gets a slot.
+        let cases = [
+            (0, 1, true),
+            (-300, 3, true),
+            (i64::MIN, 1, true),
+            (i64::MAX - 250, 1, true),
+            (5, 1 << 40, false),
+        ];
+        for (start, step, direct) in cases {
+            let (mut map, mut want) = (PairMap::default(), PairMap::default());
+            for round in 0..40u64 {
+                // The codes move up, and every fourth round goes back to the first ones.
+                let from = if round % 4 == 3 { 0 } else { round % 10 * 20 };
+                let code = |i: u64| start + (from + splitmix64(i + round * 100) % 60) as i64 * step;
+                let codes: Vec<i64> = (0..100).map(code).collect();
+                let (low, high) = (*codes.iter().min().unwrap(), *codes.iter().max().unwrap());
+                assert_eq!(map.index_codes(codes.len(), low, high), direct, "{start} {step} {round}");
+                for (i, code) in codes.into_iter().enumerate() {
+                    let null = i % 9 == 0;
+                    let pair = Pair { prev: 0, null, code: if null { 0 } else { code } };
+                    assert_eq!(map.insert(pair), want.insert(pair));
+                }
+                assert_eq!(map.first_code.is_some(), direct);
+                if round % 10 != 9 {
+                    continue;
+                }
+                // A code without a slot, or another `prev`, turns the slots into a hash table.
+                let end = map.first_code.map_or(0, |first| first.wrapping_add(map.slots.len() as i64 - 1));
+                let pair = match round / 10 {
+                    0 => Pair { prev: 0, null: false, code: end },
+                    1 => Pair { prev: 0, null: false, code: start.wrapping_sub(1) },
+                    2 => Pair { prev: 0, null: false, code: if start < 0 { i64::MAX } else { i64::MIN } },
+                    _ => Pair { prev: 3, null: false, code: start },
+                };
+                assert_eq!(map.insert(pair), want.insert(pair));
+                assert!(map.first_code.is_none());
+                for (id, &pair) in want.pairs.iter().enumerate() {
+                    assert_eq!(map.insert(pair), (id as u32, false));
+                }
+                (map, want) = (PairMap::default(), PairMap::default());
             }
         }
     }
