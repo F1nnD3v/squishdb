@@ -547,18 +547,25 @@ pub fn encode_pax_page(
     })
 }
 
-/// Decodes a single compressed `rowids` chunk after CRC32 verification.
-pub fn decode_rowids_chunk(chunk_bytes: &[u8], meta: &ColumnChunkMeta, row_count: usize) -> Result<Vec<i64>> {
+/// Checks the CRC32 of a chunk and decompresses it.
+pub(crate) fn unpack_chunk<'a>(chunk_bytes: &'a [u8], meta: &ColumnChunkMeta, rowids: bool) -> Result<Cow<'a, [u8]>> {
     #[cfg(test)]
-    count_decoded(1, 0);
+    count_decoded(rowids as usize, !rowids as usize);
     let actual_crc = crc32fast::hash(chunk_bytes);
     if actual_crc != meta.crc32 {
         return Err(Error::Corruption(format!(
-            "PAX rowids chunk CRC32 mismatch: expected {:08x}, got {:08x}",
-            meta.crc32, actual_crc
+            "PAX {} chunk CRC32 mismatch: expected {:08x}, got {:08x}",
+            if rowids { "rowids" } else { "column" },
+            meta.crc32,
+            actual_crc
         )));
     }
-    let raw = decompress_bytes_cow(chunk_bytes, meta.algo, meta.raw_len as usize)?;
+    decompress_bytes_cow(chunk_bytes, meta.algo, meta.raw_len as usize)
+}
+
+/// Decodes a single compressed `rowids` chunk after CRC32 verification.
+pub fn decode_rowids_chunk(chunk_bytes: &[u8], meta: &ColumnChunkMeta, row_count: usize) -> Result<Vec<i64>> {
+    let raw = unpack_chunk(chunk_bytes, meta, true)?;
     let mut pos = 0usize;
     decode_i64_stream(&raw, &mut pos, row_count)
 }
@@ -570,16 +577,7 @@ pub fn decode_column_chunk_vector(
     meta: &ColumnChunkMeta,
     row_count: usize,
 ) -> Result<ColumnVector> {
-    #[cfg(test)]
-    count_decoded(0, 1);
-    let actual_crc = crc32fast::hash(chunk_bytes);
-    if actual_crc != meta.crc32 {
-        return Err(Error::Corruption(format!(
-            "PAX column chunk CRC32 mismatch: expected {:08x}, got {:08x}",
-            meta.crc32, actual_crc
-        )));
-    }
-    let raw = decompress_bytes_cow(chunk_bytes, meta.algo, meta.raw_len as usize)?;
+    let raw = unpack_chunk(chunk_bytes, meta, false)?;
     let mut pos = 0usize;
     decode_column_vector(col_type, &raw, &mut pos, row_count)
 }

@@ -4,7 +4,6 @@
 //! planner. The other columns are then read for the rows whose key has a partner on the other side.
 
 use std::collections::HashMap;
-use std::fs::File;
 
 use crate::aggregate::Plan;
 use crate::index::hash_value;
@@ -12,7 +11,7 @@ use crate::memory::{value_rows_bytes, Held};
 use crate::scan::{decoded_bytes, pages_to_scan};
 use crate::shared::Shared;
 use crate::sql::{collect_expr_columns, extract_column_predicates, hash_row_keys, keeps_row, EvalSchema, Expr};
-use crate::storage::{read_pax_batch_from_file, PageMeta};
+use crate::storage::{PageMeta, PageReader};
 use crate::types::{Error, Result, TableSchema, Value};
 use crate::vector::ColumnVector;
 use crate::{Database, ScanMetrics};
@@ -58,7 +57,7 @@ impl JoinScan {
         keys: Vec<usize>,
     ) -> Result<Option<Self>> {
         let what = format!("JOIN input '{alias}'");
-        let (memory, path) = (&db.memory, &db.path);
+        let memory = &db.memory;
         let mut plan = Plan::new(db, schema);
         if let Some(filter) = filter {
             let indexed = db.match_index_plan(&schema.name, &extract_column_predicates(filter));
@@ -86,11 +85,11 @@ impl JoinScan {
         let shards: Vec<_> = pages.chunks(pages.len().div_ceil(workers)).collect();
         let parts = db.pool.execute_indexed(&shards, |_, shard| -> Result<(Vec<KeptPage>, Held)> {
             let (mut page_held, mut held) = (memory.hold(), memory.hold());
-            let mut file = File::open(path)?;
+            let mut reader = PageReader::new(&db.path, &db.cache);
             let mut kept_pages = Vec::new();
             for &page in *shard {
                 page_held.set(&what, || page_bytes(page))?;
-                let mut batch = read_pax_batch_from_file(&mut file, schema, page, &plan.needed, false)?;
+                let mut batch = reader.batch(schema, page, &plan.needed, false)?;
                 let slots = plan.prepare(&mut batch, &page.deleted_slots)?;
                 if slots.is_empty() {
                     continue;
@@ -145,7 +144,7 @@ impl JoinScan {
     /// The kept rows in scan order. With `partners`, rows without a partner may be missing.
     pub(crate) fn rows(self, db: &Database, partners: Option<Partners>) -> Result<Vec<Vec<Value>>> {
         let what = format!("The rows of '{}'", self.schema.name);
-        let (memory, path) = (&db.memory, &db.path);
+        let memory = &db.memory;
         // Position in `self.keys` of each part of the key.
         let partners = partners.and_then(|(table, key)| {
             let parts = key.iter().map(|k| self.keys.iter().position(|own| own == k));
@@ -162,7 +161,7 @@ impl JoinScan {
             self.pages.chunks(self.pages.len().div_ceil(workers).max(1)).collect();
         let parts = db.pool.execute_indexed(&shards, |_, shard| -> Result<(Vec<Vec<Value>>, Held)> {
             let (mut page_held, mut held) = (memory.hold(), memory.hold());
-            let mut file = File::open(path)?;
+            let mut reader = PageReader::new(&db.path, &db.cache);
             let mut rows: Vec<Vec<Value>> = Vec::new();
             for KeptPage { page, slots, keys, .. } in *shard {
                 let value = |column: &Option<ColumnVector>, slot| {
@@ -188,7 +187,7 @@ impl JoinScan {
                 }
                 page_held.set(&what, || page_bytes(page))?;
                 let batch = match rest.contains(&true) {
-                    true => Some(read_pax_batch_from_file(&mut file, &self.schema, page, &rest, false)?),
+                    true => Some(reader.batch(&self.schema, page, &rest, false)?),
                     false => None,
                 };
                 let columns: Vec<&Option<ColumnVector>> = (self.kept.iter().enumerate())

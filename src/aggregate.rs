@@ -7,7 +7,6 @@
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
-use std::fs::File;
 
 use crate::index::splitmix64;
 use crate::memory::{values_bytes, Held, ALLOC_BYTES};
@@ -18,7 +17,7 @@ use crate::sql::{
     extract_column_predicates, sql_like, substitute_select_aliases,
     value_to_bool, AggFunc, BinOp, EvalSchema, Expr, SelectItem, SelectStmt,
 };
-use crate::storage::{read_pax_batch_from_file, PageMeta};
+use crate::storage::{PageMeta, PageReader};
 use crate::types::{ColumnType, Error, Result, TableSchema, Value};
 use crate::vector::{integer_overflow, ColumnBatch, ColumnVector, StrGroupMap, VecAggCol, VecAggKind};
 use crate::{Database, ScanMetrics};
@@ -1161,13 +1160,13 @@ impl Database {
 
         let what = format!("GROUP BY on '{}'", schema.name);
         let page_bytes = |page: &PageMeta| decoded_bytes(page, schema, Some(&plan.needed));
-        let load = |file: &mut File, page: &PageMeta| -> Result<(ColumnBatch, Vec<usize>)> {
-            let mut batch = read_pax_batch_from_file(file, schema, page, &plan.needed, false)?;
+        let load = |reader: &mut PageReader, page: &PageMeta| -> Result<(ColumnBatch, Vec<usize>)> {
+            let mut batch = reader.batch(schema, page, &plan.needed, false)?;
             let sel = plan.prepare(&mut batch, &page.deleted_slots)?;
             Ok((batch, sel))
         };
         let rounds = plan.rounds(self, &pages);
-        let (path, memory) = (&self.path, &self.memory);
+        let (path, cache, memory) = (&self.path, &self.cache, &self.memory);
         let largest = || pages.iter().map(|p| page_bytes(p)).max().unwrap_or(0);
         let rows: usize = pages.iter().map(|p| p.row_count as usize).sum();
         let workers = if pages.len() >= 4 || rows >= 16_384 {
@@ -1206,7 +1205,7 @@ impl Database {
                 pages_held.set(&what, || window.iter().map(|p| page_bytes(p)).sum())?;
                 let loaded = self
                     .pool
-                    .execute_indexed(window, |_, page| load(&mut File::open(path)?, page));
+                    .execute_indexed(window, |_, page| load(&mut PageReader::new(path, cache), page));
                 for batch in loaded {
                     let (batch, sel) = batch?;
                     groups.ingest(&batch, &sel);
@@ -1221,10 +1220,10 @@ impl Database {
                 .execute_indexed(&shards, |_, shard| -> Result<(Groups, Held)> {
                     let mut part = Groups::new(plan);
                     let (mut page_held, mut held) = (memory.hold(), memory.hold());
-                    let mut file = File::open(path)?;
+                    let mut reader = PageReader::new(path, cache);
                     for page in *shard {
                         page_held.set(&what, || page_bytes(page))?;
-                        let (batch, sel) = load(&mut file, page)?;
+                        let (batch, sel) = load(&mut reader, page)?;
                         part.ingest(&batch, &sel);
                         held.set(&what, || part.mem_bytes())?;
                     }

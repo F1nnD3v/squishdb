@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::hash::Hash;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::types::Row;
 use crate::vector::ColumnVector;
@@ -170,6 +171,49 @@ impl<K: Eq + Hash + Copy, V> LruMap<K, V> {
     }
 }
 
+/// Page id and CRC32 of a page, and one of its columns or `None` for its rowids.
+pub(crate) type ChunkKey = (u64, u32, Option<usize>);
+
+/// Decompressed chunks that the workers of all scans share, with the bytes that they take.
+///
+/// shortcut: a scan of more than `max_bytes` finds nothing from the scan before it, because the
+/// oldest chunk leaves first. Keep the chunks that are used most if such tables matter.
+pub(crate) struct ChunkCache {
+    chunks: Mutex<(LruMap<ChunkKey, Arc<Vec<u8>>>, usize)>,
+    max_bytes: usize,
+}
+
+impl ChunkCache {
+    fn new(max_bytes: usize) -> Self {
+        ChunkCache { chunks: Mutex::new((LruMap::new(usize::MAX), 0)), max_bytes }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, (LruMap<ChunkKey, Arc<Vec<u8>>>, usize)> {
+        self.chunks.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn get(&self, key: &ChunkKey) -> Option<Arc<Vec<u8>>> {
+        self.lock().0.get(key).cloned()
+    }
+
+    pub(crate) fn insert(&self, key: ChunkKey, chunk: Arc<Vec<u8>>) {
+        // The entry itself takes memory too, about as much as this.
+        let size = |chunk: &Vec<u8>| chunk.capacity() + 128;
+        let added = size(&chunk);
+        if added > self.max_bytes {
+            return;
+        }
+        let (chunks, bytes) = &mut *self.lock();
+        *bytes -= chunks.remove(&key).map_or(0, |old| size(&old));
+        while *bytes + added > self.max_bytes {
+            let Some(old) = chunks.oldest().and_then(|key| chunks.remove(&key)) else { break };
+            *bytes -= size(&old);
+        }
+        chunks.insert(key, chunk);
+        *bytes += added;
+    }
+}
+
 /// Bounded in-memory O(1) LRU cache for decoded PAX pages (row form) and individual decoded
 /// typed `ColumnVector`s keyed by `(page_id, col_key)` (`col_key = u32::MAX` for rowids).
 pub struct PageCache {
@@ -181,6 +225,7 @@ pub struct PageCache {
     col_bytes: usize,
     page_col_keys: HashMap<u64, Vec<u32>>,
     max_bytes: Option<usize>,
+    pub(crate) chunks: ChunkCache,
     pub hits: u64,
     pub misses: u64,
 }
@@ -196,6 +241,7 @@ impl PageCache {
             col_bytes: 0,
             page_col_keys: HashMap::new(),
             max_bytes: None,
+            chunks: ChunkCache::new(max_pages.saturating_mul(1 << 20)),
             hits: 0,
             misses: 0,
         }
@@ -211,13 +257,14 @@ impl PageCache {
         }
     }
 
-    /// Limits the decoded pages and the decoded columns to about `max_bytes` each.
+    /// Limits the decoded pages, the decoded columns and the chunks to about `max_bytes` each.
     ///
     /// shortcut: assumes that the values in the cache have the size of the new one, so a mix of
     /// sizes can take twice as much. Store a size per entry if that matters.
     pub(crate) fn set_max_bytes(&mut self, max_bytes: Option<usize>) {
-        self.clear();
         self.max_bytes = max_bytes;
+        self.chunks = ChunkCache::new(max_bytes.unwrap_or(self.min_col_bytes).min(self.min_col_bytes));
+        self.clear();
     }
 
     pub fn insert(&mut self, page_id: u64, rows: Vec<Row>) {
@@ -306,6 +353,7 @@ impl PageCache {
     pub fn clear(&mut self) {
         self.pages.clear();
         self.cols.clear();
+        self.chunks = ChunkCache::new(self.chunks.max_bytes);
         self.page_col_keys.clear();
         self.col_bytes = 0;
     }
@@ -384,5 +432,89 @@ mod tests {
             cache.insert_col(0, c, column(1));
         }
         check(&cache, 32);
+    }
+
+    #[test]
+    fn chunks_stay_within_their_bytes() {
+        let chunk = |len: usize| Arc::new(vec![7u8; len]);
+        let check = |cache: &ChunkCache, cols: &[usize]| {
+            let (chunks, bytes) = &*cache.lock();
+            let mut kept: Vec<usize> = chunks.nodes.iter().flatten().map(|n| n.key.2.unwrap()).collect();
+            kept.sort_unstable();
+            assert_eq!(kept, cols);
+            assert_eq!(*bytes, chunks.nodes.iter().flatten().map(|n| n.value.capacity() + 128).sum::<usize>());
+        };
+        let cache = ChunkCache::new(3 * (1000 + 128));
+        for col in 0..3 {
+            cache.insert((1, 1, Some(col)), chunk(1000));
+        }
+        check(&cache, &[0, 1, 2]);
+        // Two workers may read the same chunk.
+        cache.insert((1, 1, Some(2)), chunk(1000));
+        check(&cache, &[0, 1, 2]);
+        // Column 0 was just read, so column 1 is the oldest.
+        assert!(cache.get(&(1, 1, Some(0))).is_some());
+        cache.insert((1, 1, Some(3)), chunk(1000));
+        check(&cache, &[0, 2, 3]);
+        cache.insert((1, 1, Some(4)), chunk(2000));
+        check(&cache, &[3, 4]);
+        cache.insert((1, 1, Some(5)), chunk(9000));
+        check(&cache, &[3, 4]);
+        for other in [(2, 1, Some(3)), (1, 2, Some(3)), (1, 1, Some(1)), (1, 1, None)] {
+            assert!(cache.get(&other).is_none(), "{other:?}");
+        }
+    }
+
+    #[test]
+    fn the_limits_reach_the_chunks() {
+        let mut cache = PageCache::new(3);
+        assert_eq!(cache.chunks.max_bytes, 3 << 20);
+        cache.set_max_bytes(Some(5000));
+        assert_eq!(cache.chunks.max_bytes, 5000);
+        cache.chunks.insert((1, 1, None), Arc::new(vec![7; 10]));
+        cache.clear();
+        assert!(cache.chunks.get(&(1, 1, None)).is_none());
+        assert_eq!(cache.chunks.max_bytes, 5000);
+        // A large limit does not raise what `cache_pages` allows.
+        cache.set_max_bytes(Some(1 << 30));
+        assert_eq!(cache.chunks.max_bytes, 3 << 20);
+    }
+
+    #[test]
+    fn a_page_reader_unpacks_a_chunk_once() {
+        use crate::pax::CHUNKS_DECODED;
+        use crate::storage::PageReader;
+        use crate::{Database, DbOptions};
+
+        let path = std::env::temp_dir().join(format!("squishdb_chunk_cache_{}.sqdb", std::process::id()));
+        for (limit, again) in [(None, (0, 0)), (Some(1), (1, 2))] {
+            let options = DbOptions { page_rows: 100, ..Default::default() };
+            let mut db = Database::open_with_options(&path, options).unwrap();
+            db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, b TEXT)").unwrap();
+            for id in 0..100 {
+                db.execute(&format!("INSERT INTO t VALUES ({id}, {}, 'text {id}')", id * 37 % 11)).unwrap();
+            }
+            db.checkpoint().unwrap();
+            // The page does not store this column.
+            db.execute("ALTER TABLE t ADD COLUMN c INTEGER DEFAULT 5").unwrap();
+            db.set_memory_limit(limit);
+            let table = &db.catalog.tables[0];
+            let read = || {
+                CHUNKS_DECODED.with(|c| c.set((0, 0)));
+                let mut reader = PageReader::new(&path, &db.cache);
+                let batch = reader.batch(&table.schema, &table.pages[0], &[true; 4], true).unwrap();
+                let row = |r: usize| batch.columns.iter().map(|c| c.as_ref().unwrap().get_value(r)).collect::<Vec<_>>();
+                let rows: Vec<_> = (0..batch.row_count).map(|r| format!("{:?}", row(r))).collect();
+                (rows, batch.rowids, CHUNKS_DECODED.with(|c| c.get()))
+            };
+            let (first, second) = (read(), read());
+            assert_eq!(first.0[99], "[Integer(99), Integer(0), Text(\"text 99\"), Integer(5)]");
+            assert_eq!((&first.0, &first.1, (1, 2)), (&second.0, &second.1, first.2));
+            assert_eq!(second.2, again);
+            drop(db);
+            for suffix in ["", "-wal", ".lock"] {
+                let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+            }
+        }
     }
 }
