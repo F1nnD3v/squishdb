@@ -551,6 +551,7 @@ fn issue_shapes_leave_the_row_path_and_the_others_keep_it() {
         "SELECT 1, u, COUNT(*) FROM t GROUP BY 1, u",
         "SELECT i, id / 60 - id / 3600 * 60 AS m, COUNT(*) FROM t GROUP BY i, m",
         "SELECT r, COUNT(DISTINCT i) FROM t GROUP BY r",
+        "SELECT r, 0 - r, -r, COUNT(*) FROM t GROUP BY r, 0 - r, -r",
     ] {
         assert!(is_columnar(&mut db, sql), "{sql}\n{}", plan(&mut db, sql));
         assert!(check(&mut db, sql));
