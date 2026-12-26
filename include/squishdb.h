@@ -187,6 +187,16 @@ const uint8_t* squishdb_result_value_blob(
     size_t* out_len
 );
 
+/**
+ * Returns the next part of the results as a Python pickle, or NULL on error.
+ *
+ * A part is the tuple (rows, results, more). `rows` continues the last result of the part before,
+ * `results` is a list of new results, and `more` tells whether to call again. The bytes belong to
+ * `res` and stay valid until the next call or squishdb_results_free(). Other languages read the
+ * values with the functions above.
+ */
+const uint8_t* squishdb_results_next_pickle(SquishResults* res, size_t* out_len);
+
 /* ========================================================================= */
 /* High-Throughput Batch Insert Builder                                      */
 /* ========================================================================= */
