@@ -34,6 +34,9 @@ const PAGES_PER_WORKER: usize = 4;
 /// Keys or groups from which merging or ordering them on all workers beats one thread.
 const MERGE_TOGETHER: usize = if cfg!(debug_assertions) { 64 } else { 16_384 };
 
+/// Besides the maps, `ValueMap::merge_all` holds up to four copies of each pair and ten numbers for it.
+const MERGE_ENTRY_BYTES: usize = 4 * std::mem::size_of::<Pair>() + 10 * std::mem::size_of::<u32>();
+
 // ============================================================================
 // Plan
 // ============================================================================
@@ -1348,11 +1351,21 @@ impl Groups {
     }
 
     /// Like `ingest` for each page in turn. Every aggregate takes the rows in scan order, so each
-    /// of them can have its own worker.
-    fn ingest_pages(&mut self, pool: &ParallelPool, pages: &mut [NumberedPage]) {
-        for page in pages.iter_mut().filter(|p| !p.sel.is_empty()) {
-            let ids = self.merge_keys(&page.keys);
-            page.gids.iter_mut().for_each(|gid| *gid = ids[*gid as usize]);
+    /// of them can have its own worker. The keys of all pages merge `together` or one after another.
+    fn ingest_pages(&mut self, pool: &ParallelPool, pages: &mut [NumberedPage], together: bool) {
+        if together {
+            let keys: Vec<&[ValueMap]> = pages.iter().map(|page| &page.keys[..]).collect();
+            let ids = self.merge_all_keys(pool, &keys);
+            let pages: Vec<_> = pages.iter_mut().zip(&ids).map(Mutex::new).collect();
+            pool.execute_each(&pages, |page| {
+                let (page, ids) = &mut *page.lock().unwrap_or_else(|e| e.into_inner());
+                page.gids.iter_mut().for_each(|gid| *gid = ids[*gid as usize]);
+            });
+        } else {
+            for page in pages.iter_mut().filter(|p| !p.sel.is_empty()) {
+                let ids = self.merge_keys(&page.keys);
+                page.gids.iter_mut().for_each(|gid| *gid = ids[*gid as usize]);
+            }
         }
         self.resize();
         let aggs: Vec<_> = self.aggs.iter_mut().map(Mutex::new).collect();
@@ -1386,13 +1399,23 @@ impl Groups {
         }
     }
 
-    /// `merge` of all `parts` into empty groups, on all workers.
-    fn merge_all(&mut self, pool: &ParallelPool, parts: &[Groups]) {
-        let mut gids = vec![vec![0u32]; parts.len()];
+    /// `merge_keys` of all `parts`, on all workers.
+    fn merge_all_keys(&mut self, pool: &ParallelPool, parts: &[&[ValueMap]]) -> Vec<Vec<u32>> {
+        let mut gids = vec![vec![0u32]; parts.len() + 1];
         for (k, key) in self.keys.iter_mut().enumerate() {
-            let others: Vec<&ValueMap> = parts.iter().map(|part| &part.keys[k]).collect();
+            // The old groups come first, so they keep their numbers.
+            let old = std::mem::replace(key, ValueMap::new(key.slot));
+            let others: Vec<&ValueMap> = std::iter::once(&old).chain(parts.iter().map(|part| &part[k])).collect();
             gids = key.merge_all(pool, &others, &gids);
         }
+        gids.remove(0);
+        gids
+    }
+
+    /// `merge` of all `parts` into empty groups, on all workers.
+    fn merge_all(&mut self, pool: &ParallelPool, parts: &[Groups]) {
+        let keys: Vec<&[ValueMap]> = parts.iter().map(|part| &part.keys[..]).collect();
+        let gids = self.merge_all_keys(pool, &keys);
         self.resize();
         let aggs: Vec<_> = self.aggs.iter_mut().enumerate().map(|(a, agg)| (a, Mutex::new(agg))).collect();
         pool.execute_each(&aggs, |(a, agg)| {
@@ -1503,7 +1526,15 @@ impl Database {
             pages_held.set(what, || window.iter().map(page_bytes).sum())?;
             let numbered: Result<Vec<_>> = self.pool.execute_each(window, number).into_iter().collect();
             let mut numbered = numbered?;
-            groups.ingest_pages(&self.pool, &mut numbered);
+            let new = key_entries(numbered.iter().map(|page| &page.keys[..]));
+            let old = key_entries([&groups.keys[..]]);
+            // The merge of all visits the old groups again.
+            let mut merge_held = self.memory.hold();
+            let together = new >= MERGE_TOGETHER
+                && old <= 4 * new
+                && merge_held.add(what, || (old + new) * MERGE_ENTRY_BYTES).is_ok();
+            groups.ingest_pages(&self.pool, &mut numbered, together);
+            drop(merge_held);
             for page in numbered {
                 plan.give(page.batch, page.sel);
                 plan.buffers.give(page.gids);
@@ -1578,11 +1609,9 @@ impl Database {
                     Ok((part, held))
                 });
             let parts = parts.into_iter().collect::<Result<Vec<_>>>()?;
-            let entries: usize = parts.iter().flat_map(|(part, _)| &part.keys).map(|key| key.map.pairs.len()).sum();
-            // Besides the parts, `merge_all` holds up to four copies of each pair and ten numbers for it.
+            let entries = key_entries(parts.iter().map(|(part, _)| &part.keys[..]));
             let mut merge_held = memory.hold();
-            let copies = || entries * (4 * std::mem::size_of::<Pair>() + 10 * std::mem::size_of::<u32>());
-            let fits = merge_held.add(&what, copies).is_ok();
+            let fits = merge_held.add(&what, || entries * MERGE_ENTRY_BYTES).is_ok();
             if entries >= MERGE_TOGETHER && fits {
                 let (parts, held): (Vec<Groups>, Vec<Held>) = parts.into_iter().unzip();
                 groups.merge_all(&self.pool, &parts);
@@ -1614,6 +1643,10 @@ impl Database {
         groups_held.set(&what, || groups.mem_bytes())?;
         Ok((groups, metrics))
     }
+}
+
+fn key_entries<'k>(parts: impl IntoIterator<Item = &'k [ValueMap]>) -> usize {
+    parts.into_iter().flatten().map(|key| key.map.pairs.len()).sum()
 }
 
 /// An output or sort column: a value of the group, or an expression over them for every group.
@@ -1740,14 +1773,24 @@ fn output(
         }
         let mut used = vec![false; slots];
         mark_slots(expr, &names, &mut used);
-        let mut row = vec![Value::Null; slots];
-        let values = (0..groups.len()).map(|gid| {
-            for slot in (0..slots).filter(|&s| used[s]) {
-                row[slot] = groups.value(slot, gid);
-            }
-            eval_expr_ctx(expr, &group_schema, Some(&row), None, None)
-        });
-        Ok(Output::Values(values.collect::<Result<_>>()?))
+        let evaluate = |gids: std::ops::Range<usize>| -> Result<Vec<Value>> {
+            let mut row = vec![Value::Null; slots];
+            let values = gids.map(|gid| {
+                for slot in (0..slots).filter(|&s| used[s]) {
+                    row[slot] = groups.value(slot, gid);
+                }
+                eval_expr_ctx(expr, &group_schema, Some(&row), None, None)
+            });
+            values.collect()
+        };
+        let len = groups.len();
+        if len < MERGE_TOGETHER {
+            return Ok(Output::Values(evaluate(0..len)?));
+        }
+        let share = len.div_ceil(db.pool.worker_count());
+        let shares: Vec<_> = (0..len).step_by(share).map(|start| start..(start + share).min(len)).collect();
+        let parts = db.pool.execute_each(&shares, |share| evaluate(share.clone()));
+        Ok(Output::Values(parts.into_iter().collect::<Result<Vec<_>>>()?.concat()))
     };
     let mut held = db.memory.hold();
     let mut output = |expr: &Expr| -> Result<Output> {
