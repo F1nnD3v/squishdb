@@ -1,4 +1,4 @@
-//! Inner joins with aggregates, over columns.
+//! Joins with aggregates, over columns.
 //!
 //! A joined row is one row number for each table. The join reads the key columns only, and the
 //! other columns follow for the rows that are left. `src/aggregate.rs` gets them in batches.
@@ -298,7 +298,22 @@ pub(crate) fn concat(col_type: ColumnType, parts: Vec<ColumnVector>) -> ColumnVe
     }
 }
 
-/// Runs the aggregates of `sel` over the inner join of `sides`, where `steps[i]` joins side `i + 1`.
+/// The columns of all sides in one schema, with names of their own.
+pub(crate) fn joined_schema<'c>(columns: impl Iterator<Item = &'c ColumnDef>) -> TableSchema {
+    let rename = |(at, column): (usize, &ColumnDef)| ColumnDef { name: format!("{at}.{}", column.name), ..column.clone() };
+    TableSchema {
+        id: 0,
+        name: String::new(),
+        columns: columns.enumerate().map(rename).collect(),
+        next_rowid: 0,
+        cluster_by: Vec::new(),
+        check_constraints: Vec::new(),
+        foreign_keys: Vec::new(),
+    }
+}
+
+/// Runs the aggregates of `sel` over the join of `sides`, where `steps[i]` joins side `i + 1`. With
+/// `outer`, a row without a partner stays, with a NULL in each column of the other side.
 /// `names` has the columns of all sides, and `filter` the conditions that need the last side.
 /// Returns the labels, the rows and a note for each join. `None` if the row path has to run it.
 #[allow(clippy::type_complexity)]
@@ -309,6 +324,7 @@ pub(crate) fn try_join_aggregate(
     steps: &[Step],
     names: &EvalSchema,
     filter: Option<&Expr>,
+    outer: bool,
 ) -> Result<Option<(Vec<String>, Vec<Vec<Value>>, Vec<String>)>> {
     // The side and the column in it of each column of `names`.
     let places: Vec<(usize, usize)> =
@@ -329,20 +345,11 @@ pub(crate) fn try_join_aggregate(
         return Ok(None);
     }
 
-    let columns = sides.iter().flat_map(|side| &side.columns).enumerate();
-    let schema = TableSchema {
-        id: 0,
-        name: String::new(),
-        columns: columns.map(|(at, column)| ColumnDef { name: format!("{at}.{}", column.name), ..column.clone() }).collect(),
-        next_rowid: 0,
-        cluster_by: Vec::new(),
-        check_constraints: Vec::new(),
-        foreign_keys: Vec::new(),
-    };
+    let schema = joined_schema(sides.iter().flat_map(|side| &side.columns));
     let Some(plan) = Plan::for_join(db, &schema, names, filter)? else { return Ok(None) };
     let mut notes = Vec::new();
     let result = aggregate_join(db, sel, plan, |plan| {
-        let Some(rows) = join(db, sides, steps, &places, &key_columns, &mut held, &mut notes)? else {
+        let Some(rows) = join(db, sides, steps, &places, &key_columns, outer, &mut held, &mut notes)? else {
             return Ok(None);
         };
         // The columns that the plan reads, for the rows that have a partner.
@@ -354,14 +361,25 @@ pub(crate) fn try_join_aggregate(
             let (own, rest) = needed.split_at(side.columns.len());
             needed = rest;
             let mut number = vec![NONE; side.len()];
-            rows.iter().for_each(|&row| number[row as usize] = 0);
+            let mut missing = false;
+            for &row in &rows {
+                match number.get_mut(row as usize) {
+                    Some(number) => *number = 0,
+                    None => missing = true,
+                }
+            }
             let mut used = 0;
             for number in number.iter_mut().filter(|number| **number == 0) {
                 *number = used;
                 used += 1;
             }
-            columns.extend(side_columns(db, side, own, keys, &number, &mut held)?);
-            numbers.push(collect_in_parts(db, rows.len(), |at| number[rows[at] as usize]));
+            let mut own = side_columns(db, side, own, keys, &number, &mut held)?;
+            if missing {
+                // The rows without a partner share one more row.
+                own.iter_mut().flatten().for_each(ColumnVector::push_null);
+            }
+            columns.extend(own);
+            numbers.push(collect_in_parts(db, rows.len(), |at| number.get(rows[at] as usize).copied().unwrap_or(used)));
         }
         let row_bytes: usize =
             columns.iter().flatten().map(|column| column.mem_bytes() / column.len().max(1) + 1).sum();
@@ -392,6 +410,7 @@ fn join(
     steps: &[Step],
     places: &[(usize, usize)],
     key_columns: &[Vec<Option<ColumnVector>>],
+    outer: bool,
     held: &mut Held,
     notes: &mut Vec<String>,
 ) -> Result<Option<Vec<Vec<u32>>>> {
@@ -403,9 +422,9 @@ fn join(
             return Ok(None);
         }
         let mut step_held = db.memory.hold();
-        let build_right = right_len <= left_len;
+        let build_right = outer || right_len <= left_len;
         step_held.add("The JOIN hash table", || {
-            HashTable::bytes(left_len.min(right_len)) + left_len * 9 * pairs.len()
+            HashTable::bytes(if build_right { right_len } else { left_len }) + left_len * 9 * pairs.len()
         })?;
         let left: Option<Vec<Keys>> = (pairs.iter())
             .map(|&(column, _)| {
@@ -421,7 +440,8 @@ fn join(
             pairs.iter().map(|&(_, c)| keys(key_columns[step + 1][c].as_ref()?)).collect();
         let (Some(left), Some(right)) = (left, right) else { return Ok(None) };
         notes.push(format!(
-            "HASH Inner JOIN '{}' (build={}, left={left_len}, right={right_len})",
+            "HASH {} JOIN '{}' (build={}, left={left_len}, right={right_len})",
+            if outer { "Left" } else { "Inner" },
             side.alias,
             if build_right { "right" } else { "left" },
         ));
@@ -433,10 +453,15 @@ fn join(
             let (mut probed, mut found, mut held) = (Vec::new(), Vec::new(), db.memory.hold());
             let mut counted = 0;
             for row in rows {
+                let before = probed.len();
                 table.each_match(probe, row, |partner| {
                     probed.push(row as u32);
                     found.push(partner);
                 });
+                if outer && probed.len() == before {
+                    probed.push(row as u32);
+                    found.push(NONE);
+                }
                 if probed.len() - counted >= HELD_ROWS {
                     held.add("The JOIN result", || (probed.len() - counted) * row_bytes)?;
                     counted = probed.len();

@@ -2,8 +2,8 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
 use crate::index::{hash_value, splitmix64, BloomFilter, IndexKind, RangeBound};
-use crate::aggregate::{canonical, may_fail, try_aggregate};
-use crate::join_columns::{try_join_aggregate, Input, Side, Step};
+use crate::aggregate::{canonical, columns_after_join, may_fail, try_aggregate};
+use crate::join_columns::{joined_schema, try_join_aggregate, Input, Side, Step};
 use crate::join_scan::{JoinScan, Partners};
 use crate::join_stats::distinct_keys;
 use crate::pax::ColumnZoneMap;
@@ -5722,11 +5722,122 @@ fn join_over_columns(
             input: scans[ri].as_ref().map_or(Input::Rows(&rows[ri]), Input::Scan),
         });
     }
-    match try_join_aggregate(db, sel, &sides, &steps, &names, combine_and_exprs(rest).as_ref()) {
+    match try_join_aggregate(db, sel, &sides, &steps, &names, combine_and_exprs(rest).as_ref(), false) {
         // The row path decides which statements fail, and with which message.
         Err(Error::Sql(_)) => Ok(None),
         other => other,
     }
+}
+
+fn columnar_note(sel: &SelectStmt, groups: usize) -> String {
+    format!("COLUMNAR HASH AGGREGATE (group_by={}) -> {} groups", sel.group_by.len(), groups)
+}
+
+fn scan_note(schema: &TableSchema, alias: &str, m: &ScanMetrics, rows: usize) -> String {
+    format!(
+        "SCAN '{}' (as '{}') | total_pages={} | pruned: index={} zonemap={} bloom={} | scanned={} -> {} rows",
+        schema.name,
+        alias,
+        m.total_pages,
+        m.pruned_by_index,
+        m.pruned_by_zonemap,
+        m.pruned_by_bloom,
+        m.pages_scanned,
+        rows
+    )
+}
+
+/// Runs a LEFT JOIN of two tables with aggregates over columns, or returns `None` if the row path
+/// has to run it.
+fn left_join_over_columns(
+    db: &mut Database,
+    sel: &SelectStmt,
+    ctes: &VirtualTables,
+) -> Result<Option<(Vec<String>, Vec<Vec<Value>>, Vec<String>)>> {
+    let [join] = &sel.joins[..] else { return Ok(None) };
+    let mut names = EvalSchema { cols: Vec::new(), now: db.stmt_now() };
+    let (mut tables, mut left_width) = (Vec::new(), 0);
+    for table in [&sel.from, &join.table] {
+        let TableFactor::Table(name) = &table.factor else { return Ok(None) };
+        let schema = db.table_schema(name).filter(|_| !ctes.contains_key(&name.to_ascii_lowercase()));
+        let Some(schema) = schema.cloned() else { return Ok(None) };
+        let alias = table.alias.clone().unwrap_or_else(|| schema.name.clone());
+        if names.has_alias(&alias) {
+            return Ok(None);
+        }
+        let kept = join_columns(sel, &alias, &schema)?;
+        let columns: Vec<ColumnDef> = kept.iter().map(|&c| schema.columns[c].clone()).collect();
+        left_width = names.cols.len();
+        names.extend(&alias, &columns.iter().map(|c| c.name.clone()).collect::<Vec<_>>());
+        tables.push((schema, alias, kept, columns));
+    }
+
+    // Conditions that read one table remove its rows before the join. WHERE tests the others after
+    // it.
+    let on_side = |e: &Expr, side: std::ops::Range<usize>| {
+        let mut refs = Vec::new();
+        collect_col_refs(e, &mut refs);
+        !refs.is_empty()
+            && refs.iter().all(|(table, name)| names.resolve(*table, name).is_ok_and(|c| side.contains(&c)))
+    };
+    let mut on = Vec::new();
+    split_and_conjuncts(&join.on, &mut on);
+    let on: Vec<(u64, Expr)> = on.into_iter().map(|part| (0, part.clone())).collect();
+    let (pairs, on_right) = take_join_conjuncts(&on, &mut vec![false; on.len()], 0, &names, left_width);
+    let mut parts = Vec::new();
+    sel.where_clause.iter().for_each(|w| split_and_conjuncts(w, &mut parts));
+    let (on_left, rest): (Vec<Expr>, Vec<Expr>) =
+        parts.into_iter().cloned().partition(|part| on_side(part, 0..left_width));
+    let rest = combine_and_exprs(rest);
+    let is_integer = |side: usize, c: usize| tables[side].3[c].col_type == ColumnType::Integer;
+    if pairs.is_empty()
+        || !pairs.iter().all(|&(l, r)| is_integer(0, l) && is_integer(1, r))
+        || !on_right.iter().all(|part| on_side(part, left_width..names.cols.len()))
+    {
+        return Ok(None);
+    }
+    let schema = joined_schema(tables.iter().flat_map(|table| &table.3));
+    let Some(needed) = columns_after_join(db, sel, &schema, &names, rest.as_ref())? else { return Ok(None) };
+
+    let mut held = db.memory().hold();
+    let (mut notes, mut inputs) = (Vec::new(), Vec::new());
+    for (side, conditions) in [on_left, on_right].into_iter().enumerate() {
+        let (schema, alias, kept, _) = &tables[side];
+        let mut keys: Vec<usize> = pairs.iter().map(|&(l, r)| [l, r][side]).collect();
+        keys.sort_unstable();
+        keys.dedup();
+        let filter = combine_and_exprs(conditions.clone());
+        // A column that only the conditions name stays unread.
+        let is_read = |c: &usize| needed[side * left_width + c] || keys.contains(c);
+        let read: Vec<usize> = match conditions.iter().any(|c| may_fail(c, schema)) {
+            true => kept.clone(),
+            false => (0..kept.len()).filter(is_read).map(|c| kept[c]).collect(),
+        };
+        let scan = JoinScan::new(db, schema, alias, filter.as_ref(), kept, keys)?;
+        let (rows, metrics) = match &scan {
+            Some(scan) => (Vec::new(), scan.metrics.clone()),
+            None => {
+                let mut later = Vec::new();
+                let (rows, metrics) = scan_join_input(db, schema, alias, conditions, &mut later, kept, &read)?;
+                if !later.is_empty() {
+                    return Ok(None);
+                }
+                (rows.into_iter().map(|row| row.values).collect(), metrics)
+            }
+        };
+        held.add(&format!("JOIN input '{alias}'"), || value_rows_bytes(&rows))?;
+        notes.push(scan_note(schema, alias, &metrics, scan.as_ref().map_or(rows.len(), |scan| scan.len)));
+        inputs.push((scan, rows));
+    }
+    let sides: Vec<Side> = (tables.iter().zip(&inputs))
+        .map(|((_, alias, _, columns), (scan, rows))| Side {
+            alias,
+            columns: columns.clone(),
+            input: scan.as_ref().map_or(Input::Rows(rows), Input::Scan),
+        })
+        .collect();
+    let found = try_join_aggregate(db, sel, &sides, &[pairs], &names, rest.as_ref(), true)?;
+    Ok(found.map(|(labels, rows, joins)| (labels, rows, [notes, joins].concat())))
 }
 
 /// Calls `probe` for each row on all workers. The joined rows keep the order of `rows`, and the
@@ -6321,6 +6432,22 @@ fn execute_select_with_ctes(
     let (mut eval_schema, mut rows): (EvalSchema, Vec<(Option<i64>, Vec<Value>)>);
     let mut rows_held = db.memory().hold();
 
+    let has_aggregate = |item: &SelectItem| matches!(item, SelectItem::Expr { expr, .. } if expr_contains_aggregate(expr));
+    let has_groups =
+        !sel_eff.group_by.is_empty() || sel_eff.having.is_some() || sel_eff.items.iter().any(has_aggregate);
+    if has_groups && inner_prefix_len == 0 && !sel_eff.joins.is_empty() {
+        let found = match left_join_over_columns(db, &sel_eff, &ctes) {
+            // The row path decides which statements fail, and with which message.
+            Err(Error::Sql(_)) => None,
+            found => found?,
+        };
+        if let Some((labels, rows, notes)) = found {
+            plan_notes.extend(notes);
+            plan_notes.push(columnar_note(&sel_eff, rows.len()));
+            return Ok((labels, rows, plan_notes.join("\n  -> ")));
+        }
+    }
+
     let mut cached_trailing_virtual: HashMap<usize, (Vec<String>, Vec<Vec<Value>>)> = HashMap::new();
     if inner_prefix_len >= 1 {
         // Gather metadata for all relations (leading INNER JOIN block + trailing joins) so
@@ -6512,17 +6639,7 @@ fn execute_select_with_ctes(
                     Some(scan) => (Vec::new(), scan.metrics.clone()),
                     None => scan_join_input(db, &schema, alias, pushed, &mut post_where, kept, kept)?,
                 };
-                plan_notes.push(format!(
-                    "SCAN '{}' (as '{}') | total_pages={} | pruned: index={} zonemap={} bloom={} | scanned={} -> {} rows",
-                    tbl_name,
-                    all_metas[ri].alias,
-                    m.total_pages,
-                    m.pruned_by_index,
-                    m.pruned_by_zonemap,
-                    m.pruned_by_bloom,
-                    m.pages_scanned,
-                    scan.as_ref().map_or(sc.len(), |scan| scan.len)
-                ));
+                plan_notes.push(scan_note(&schema, alias, &m, scan.as_ref().map_or(sc.len(), |scan| scan.len)));
                 let loaded: Vec<Vec<Value>> = sc.into_iter().map(|r| r.values).collect();
                 rel_held.add(&format!("JOIN input '{}'", all_metas[ri].alias), || {
                     value_rows_bytes(&loaded)
@@ -6579,15 +6696,12 @@ fn execute_select_with_ctes(
             order_desc.join(" -> ")
         ));
 
-        let has_aggregate = |item: &SelectItem| matches!(item, SelectItem::Expr { expr, .. } if expr_contains_aggregate(expr));
-        let has_groups =
-            !sel_eff.group_by.is_empty() || sel_eff.having.is_some() || sel_eff.items.iter().any(has_aggregate);
         if has_groups && inner_count == all_metas.len() && post_where.is_empty() {
             let found =
                 join_over_columns(db, &sel_eff, &all_metas, &join_order, &join_conjuncts, &rel_rows, &rel_scans)?;
             if let Some((labels, rows, notes)) = found {
                 plan_notes.extend(notes);
-                plan_notes.push(format!("COLUMNAR HASH AGGREGATE (group_by={}) -> {} groups", sel_eff.group_by.len(), rows.len()));
+                plan_notes.push(columnar_note(&sel_eff, rows.len()));
                 return Ok((labels, rows, plan_notes.join("\n  -> ")));
             }
         }
