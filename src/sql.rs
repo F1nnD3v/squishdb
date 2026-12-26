@@ -1,7 +1,7 @@
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
-use crate::index::{hash_value, BloomFilter, IndexKind, RangeBound};
+use crate::index::{hash_value, splitmix64, BloomFilter, IndexKind, RangeBound};
 use crate::aggregate::{canonical, may_fail, try_aggregate};
 use crate::join_scan::{JoinScan, Partners};
 use crate::join_stats::distinct_keys;
@@ -7155,32 +7155,64 @@ fn execute_select_with_ctes(
 
     if has_agg {
         plan_notes.push(format!("HASH AGGREGATE (group_by={})", sel_eff.group_by.len()));
-        let mut group_order: Vec<GroupKey> = Vec::new();
-        let mut groups: HashMap<GroupKey, Vec<Vec<Value>>> = HashMap::new();
+        // The rows of each group, in the order of their first rows.
+        let mut groups: Vec<Vec<Vec<Value>>> = Vec::new();
         // Row handles, which grow by doubling.
         rows_held.add("GROUP BY", || rows.len() * 2 * std::mem::size_of::<Vec<Value>>())?;
 
         if sel_eff.group_by.is_empty() {
-            let k = GroupKey(Vec::new());
-            group_order.push(k.clone());
-            groups.insert(k, rows.into_iter().map(|(_, v)| v).collect());
+            groups.push(rows.into_iter().map(|(_, v)| v).collect());
         } else {
-            for (rid, vals) in rows {
-                let mut gvals = Vec::with_capacity(sel_eff.group_by.len());
-                for gexpr in &sel_eff.group_by {
-                    gvals.push(eval_expr_ctx(gexpr, &eval_schema, Some(&vals), rid, None)?);
+            let columns: Option<Vec<usize>> = sel_eff
+                .group_by
+                .iter()
+                .map(|g| match g {
+                    Expr::Column { table, name } => eval_schema.resolve(table.as_deref(), name).ok(),
+                    _ => None,
+                })
+                .collect();
+            if let Some(columns) = columns {
+                // The first row of a group holds its key.
+                let mut numbers: HashMap<u64, Vec<usize>> = HashMap::new();
+                for (_, vals) in rows {
+                    let hash = columns.iter().fold(0, |acc, &c| {
+                        splitmix64(acc ^ hash_value(&vals[c]).unwrap_or(1))
+                    });
+                    let same = numbers.entry(hash).or_default();
+                    let found = same.iter().copied().find(|&n| {
+                        columns.iter().all(|&c| groups[n][0][c].sql_cmp(&vals[c]).is_eq())
+                    });
+                    match found {
+                        Some(n) => groups[n].push(vals),
+                        None => {
+                            rows_held.add("GROUP BY", || HASH_ENTRY_BYTES)?;
+                            same.push(groups.len());
+                            groups.push(vec![vals]);
+                        }
+                    }
                 }
-                let k = GroupKey(gvals);
-                if !groups.contains_key(&k) {
-                    rows_held.add("GROUP BY", || 2 * values_bytes(&k.0) + HASH_ENTRY_BYTES)?;
-                    group_order.push(k.clone());
+            } else {
+                let mut numbers: HashMap<GroupKey, usize> = HashMap::new();
+                for (rid, vals) in rows {
+                    let mut gvals = Vec::with_capacity(sel_eff.group_by.len());
+                    for gexpr in &sel_eff.group_by {
+                        gvals.push(eval_expr_ctx(gexpr, &eval_schema, Some(&vals), rid, None)?);
+                    }
+                    let k = GroupKey(gvals);
+                    match numbers.get(&k) {
+                        Some(&n) => groups[n].push(vals),
+                        None => {
+                            rows_held.add("GROUP BY", || values_bytes(&k.0) + HASH_ENTRY_BYTES)?;
+                            numbers.insert(k, groups.len());
+                            groups.push(vec![vals]);
+                        }
+                    }
                 }
-                groups.entry(k).or_default().push(vals);
             }
         }
         // A DISTINCT aggregate collects the values of one group at a time.
         rows_held.add("GROUP BY", || {
-            groups.values().map(Vec::len).max().unwrap_or(0) * HASH_ENTRY_BYTES
+            groups.iter().map(Vec::len).max().unwrap_or(0) * HASH_ENTRY_BYTES
         })?;
 
         let having_resolved = sel_eff
@@ -7209,8 +7241,7 @@ fn execute_select_with_ctes(
             validate_where_columns(oexpr, &eval_schema)?;
         }
 
-        for gk in group_order {
-            let g_rows = &groups[&gk];
+        for g_rows in &groups {
             let rep_row = g_rows.first().map(|v| v.as_slice());
             if let Some(ref h) = having_resolved {
                 if value_to_bool(eval_expr_ctx(h, &eval_schema, rep_row, None, Some(g_rows))?)?
