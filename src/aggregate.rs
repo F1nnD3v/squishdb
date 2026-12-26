@@ -311,6 +311,43 @@ impl<'a> Plan<'a> {
         )
     }
 
+    /// Replaces `SUM(column + n)` by `SUM(column) + n * COUNT(column)`, so that many sums of one
+    /// column need one pass. Keeps a sum if one of its rows or the total may be out of range.
+    fn share_sums(&self, db: &Database, expr: &Expr, alias: &str) -> Option<Expr> {
+        let Expr::Aggregate(agg) = expr else {
+            return map_children(expr, &mut |e| self.share_sums(db, e, alias));
+        };
+        let shared = || {
+            let AggFunc::Sum(arg) = agg else { return None };
+            let Expr::Binary { left, op: op @ (BinOp::Add | BinOp::Sub), right } = &**arg else {
+                return None;
+            };
+            let (col, n) = match (&**left, &**right) {
+                (col @ Expr::Column { .. }, Expr::Literal(Value::Integer(n))) => (col, *n),
+                (Expr::Literal(Value::Integer(n)), col @ Expr::Column { .. }) if *op == BinOp::Add => (col, *n),
+                _ => return None,
+            };
+            let name = canonical(col, self.schema, alias)?;
+            let Expr::Column { name, .. } = &name else { return None };
+            let slot = self.schema.col_index(name)?;
+            if self.schema.columns[slot].col_type != ColumnType::Integer {
+                return None;
+            }
+            let pages = &db.catalog.tables[db.find_table_idx(&self.schema.name)?].pages;
+            let hot = db.hot_buffers.get(&self.schema.name.to_ascii_lowercase()).map_or(0, |hot| hot.len());
+            let rows = pages.iter().map(|p| p.row_count as u128).sum::<u128>() + hot as u128;
+            let largest = self.largest_sum(db, &pages.iter().collect::<Vec<_>>(), slot)?;
+            if largest + n.unsigned_abs() as u128 * rows > i64::MAX as u128 {
+                return None;
+            }
+            let binary = |left, op, right| Expr::Binary { left: Box::new(left), op, right: Box::new(right) };
+            let count = Expr::Aggregate(AggFunc::Count(Box::new(col.clone()), false));
+            let sum = Expr::Aggregate(AggFunc::Sum(Box::new(col.clone())));
+            Some(binary(sum, *op, binary(Expr::Literal(Value::Integer(n)), BinOp::Mul, count)))
+        };
+        Some(shared().unwrap_or_else(|| expr.clone()))
+    }
+
     /// Rewrites an expression of the SELECT list, HAVING or ORDER BY to read `k<n>` for group key
     /// n and `a<n>` for aggregate n. `None` if it reads a column that is not a group key.
     fn over_groups(&mut self, expr: &Expr, alias: &str) -> Option<Expr> {
@@ -1563,7 +1600,9 @@ fn compile(
         let SelectItem::Expr { expr, .. } = item else {
             return Ok(None);
         };
-        let Some(expr) = plan.over_groups(expr, alias) else {
+        // With many groups the extra expression per group costs more than a computed column.
+        let shared = if plan.keys.is_empty() { plan.share_sums(db, expr, alias) } else { None };
+        let Some(expr) = plan.over_groups(shared.as_ref().unwrap_or(expr), alias) else {
             return Ok(None);
         };
         items.push(expr);
@@ -1608,4 +1647,50 @@ fn compile(
         order.push((resolved, *asc));
     }
     Ok(Some((items, having, order)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::DbOptions;
+
+    #[test]
+    fn sums_are_shared_only_if_nothing_can_overflow() {
+        let path = std::env::temp_dir().join(format!("squishdb_share_sums_{}.sqdb", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let opts = DbOptions { page_rows: 10, ..DbOptions::default() };
+        let mut db = Database::open_with_options(&path, opts).unwrap();
+        db.execute("CREATE TABLE t (i INTEGER, r REAL)").unwrap();
+        let row = |i: i64| vec![Value::Integer(i % 10 - 9), Value::Real(1.0)];
+        db.bulk_insert("t", (0..20).map(row).collect()).unwrap();
+        // 20 rows in pages and one in the buffer, with absolute values of at most 9 and 5.
+        db.execute("INSERT INTO t VALUES (5, 1.0)").unwrap();
+        assert_eq!(db.catalog.tables[0].pages.len(), 2);
+        let schema = db.catalog.tables[0].schema.clone();
+        db.execute("CREATE TABLE buffered (r REAL); INSERT INTO buffered VALUES (0.1)").unwrap();
+        let buffered = db.catalog.tables[1].schema.clone();
+        let shared_in = |schema: &TableSchema, sum: Expr| {
+            let expr = Expr::Aggregate(AggFunc::Sum(Box::new(sum)));
+            let found = Plan::new(&db, schema).share_sums(&db, &expr, &schema.name).unwrap();
+            !matches!(found, Expr::Aggregate(_))
+        };
+        let shared = |sum| shared_in(&schema, sum);
+        let int = |n| Expr::Literal(Value::Integer(n));
+        let binary = |a, op, b| Expr::Binary { left: Box::new(a), op, right: Box::new(b) };
+        let i = || column("i".into());
+        let most = (i64::MAX - 20 * 9 - 5) / 21;
+        assert!(shared(binary(i(), BinOp::Add, int(most))));
+        assert!(!shared(binary(i(), BinOp::Add, int(most + 1))));
+        assert!(shared(binary(i(), BinOp::Sub, int(-most))));
+        assert!(!shared(binary(i(), BinOp::Sub, int(i64::MIN))));
+        assert!(shared(binary(int(3), BinOp::Add, i())));
+        assert!(!shared(binary(int(3), BinOp::Sub, i())));
+        assert!(!shared(binary(i(), BinOp::Mul, int(3))));
+        let real = binary(column("r".into()), BinOp::Add, int(3));
+        assert!(!shared(real.clone()) && !shared_in(&buffered, real));
+        drop(db);
+        for suffix in ["", "-wal", ".lock"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
 }

@@ -944,3 +944,57 @@ fn like_matches_its_definition() {
     }
     assert!(matches > 1000, "only {matches} patterns matched");
 }
+
+/// `SUM(big + n)` reads one sum and one count per column. Overflows must stay errors, and rows that
+/// the WHERE clause removes must not cause any.
+#[test]
+fn sums_of_a_column_and_a_constant_match_the_row_path() {
+    let queries = |limit: i64| {
+        [
+            "SELECT SUM(big + 1), SUM(big - 1), SUM(2 + big), SUM(1 - big), SUM(big) FROM t".to_string(),
+            "SELECT SUM(big + 1) + COUNT(DISTINCT g), 2 * SUM(big - 3) AS twice, SUM(big + g), SUM(g + 0.5) FROM t".to_string(),
+            "SELECT SUM(big + 5), SUM(g - 5), SUM(big * 2) FROM t WHERE g = 1".to_string(),
+            "SELECT SUM(big + 5), SUM(g - 5) FROM t WHERE g > 90".to_string(),
+            "SELECT SUM(big + 1), COUNT(*) FROM t HAVING SUM(big + 1) > 5 ORDER BY SUM(big - 1)".to_string(),
+            "SELECT g, SUM(big + 1), SUM(big - 1) FROM t GROUP BY g ORDER BY g".to_string(),
+            "SELECT AVG(big + 1), MIN(big + 1), SUM(none + 1), SUM(r + 1), SUM(r - 1) FROM t".to_string(),
+            format!("SELECT SUM(g + {limit}) FROM t"),
+            format!("SELECT SUM(g - {limit}) FROM t"),
+            format!("SELECT SUM(g + {}) FROM t", limit / 150),
+            format!("SELECT SUM(g + {limit}) FROM t WHERE id = 3"),
+        ]
+    };
+    for workers in [1, 4] {
+        let file = TempDb::new(&format!("sums{workers}"));
+        let mut db = file.open(16, workers);
+        db.execute("CREATE TABLE t (id INTEGER, g INTEGER, big INTEGER, none INTEGER, r REAL)").unwrap();
+        let mut failed = 0;
+        let mut step = |db: &mut Database, sql: &str| {
+            db.execute(sql).unwrap();
+            for query in queries(i64::MAX - 1) {
+                failed += !check(db, &query) as usize;
+            }
+        };
+        step(&mut db, "CHECKPOINT");
+        let values: Vec<String> = (0..100)
+            .map(|k| format!("({k}, {}, {}, NULL, {k}.25)", k % 3, if k % 7 == 0 { "NULL".into() } else { (k * 31).to_string() }))
+            .collect();
+        step(&mut db, &format!("INSERT INTO t VALUES {}", values.join(", ")));
+        step(&mut db, "CHECKPOINT");
+        step(&mut db, "DELETE FROM t WHERE id BETWEEN 20 AND 40");
+        step(&mut db, "INSERT INTO t VALUES (200, 1, 7, NULL, NULL)");
+        // The sum of `big` fits, and with a constant for each row it does not.
+        step(&mut db, &format!("BEGIN; UPDATE t SET big = {} WHERE id = 3", i64::MAX - 200_000));
+        step(&mut db, "ROLLBACK");
+        step(&mut db, &format!("UPDATE t SET big = {} WHERE id = 3", i64::MAX));
+        step(&mut db, "CHECKPOINT");
+        step(&mut db, &format!("UPDATE t SET big = {} WHERE id = 4", i64::MIN));
+        step(&mut db, "UPDATE t SET big = NULL");
+        step(&mut db, "ALTER TABLE t ADD COLUMN later INTEGER DEFAULT 7");
+        assert!(check(&mut db, "SELECT SUM(later + 1), SUM(later - 1) FROM t"));
+        step(&mut db, "DELETE FROM t");
+        // All rows are in the buffer.
+        step(&mut db, "INSERT INTO t (id, g, big, r) VALUES (1, 1, 1, 0.1), (2, 2, NULL, 0.2), (3, 3, 3, 0.3)");
+        assert!(failed > 20, "{failed}");
+    }
+}
