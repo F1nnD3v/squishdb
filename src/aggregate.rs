@@ -386,10 +386,51 @@ impl<'a> Plan<'a> {
         Some(shared().unwrap_or_else(|| expr.clone()))
     }
 
+    /// Rewrites `SUM(CASE ... THEN real ELSE 0 END)`, whose rows have two types, to sums of one type
+    /// each. The integer 0 adds what `0.0` adds, and the sum is an integer if no row has a real.
+    /// shortcut: other integers keep the row path, sum them on their own if a query needs it.
+    fn split_zeros(&self, agg: &AggFunc, alias: &str) -> Option<Expr> {
+        let (AggFunc::Sum(arg) | AggFunc::Avg(arg)) = agg else { return None };
+        let Expr::Case { whens, else_expr } = &**arg else { return None };
+        let is_zero = |e: &Expr| matches!(e, Expr::Literal(Value::Integer(0)));
+        let values = || whens.iter().map(|(_, v)| v).chain(else_expr.as_deref());
+        let is_real = |e: &Expr| self.canonical(e, alias).and_then(|e| static_type(&e, self.schema)) == Some(ColumnType::Real);
+        let is_null = |e: &Expr| matches!(e, Expr::Literal(Value::Null));
+        if !values().any(is_zero) || !values().any(is_real) || !values().all(|e| is_zero(e) || is_real(e) || is_null(e)) {
+            return None;
+        }
+        let with_zeros = |zero: Value| {
+            let value = |e: &Expr| if is_zero(e) { Expr::Literal(zero.clone()) } else { e.clone() };
+            Box::new(Expr::Case {
+                whens: whens.iter().map(|(c, v)| (c.clone(), value(v))).collect(),
+                else_expr: else_expr.as_deref().map(|e| Box::new(value(e))),
+            })
+        };
+        if let AggFunc::Avg(_) = agg {
+            return Some(Expr::Aggregate(AggFunc::Avg(with_zeros(Value::Real(0.0)))));
+        }
+        let has_rows = |arg| Expr::Binary {
+            left: Box::new(Expr::Aggregate(AggFunc::Count(arg, false))),
+            op: BinOp::Gt,
+            right: Box::new(Expr::Literal(Value::Integer(0))),
+        };
+        let sum = Expr::Aggregate(AggFunc::Sum(with_zeros(Value::Real(0.0))));
+        Some(Expr::Case {
+            whens: vec![
+                (has_rows(with_zeros(Value::Null)), sum),
+                (has_rows(with_zeros(Value::Real(0.0))), Expr::Literal(Value::Integer(0))),
+            ],
+            else_expr: None,
+        })
+    }
+
     /// Rewrites an expression of the SELECT list, HAVING or ORDER BY to read `k<n>` for group key
     /// n and `a<n>` for aggregate n. `None` if it reads a column that is not a group key.
     fn over_groups(&mut self, expr: &Expr, alias: &str) -> Option<Expr> {
         if let Expr::Aggregate(agg) = expr {
+            if let Some(split) = self.split_zeros(agg, alias) {
+                return self.over_groups(&split, alias);
+            }
             return Some(column(format!("a{}", self.add_aggregate(agg, alias)?)));
         }
         if let Some(e) = self.canonical(expr, alias) {
@@ -915,11 +956,51 @@ impl Plan<'_> {
                 },
             });
         }
+        if let Some(cases) = self.cases(expr, t, batch, sel)? {
+            return Ok(cases);
+        }
         let mut values = vec![Value::Null; n];
         for (&row, v) in sel.iter().zip(self.each_row(expr, batch, sel, Ok)?) {
             values[row] = v;
         }
         Ok(ColumnVector::from_values(t, values))
+    }
+
+    /// `compute` for a CASE with numbers. `None` for other expressions, and if one may fail, because
+    /// the first row that fails has to give the error.
+    fn cases(&self, expr: &Expr, t: ColumnType, batch: &ColumnBatch, sel: &[usize]) -> Result<Option<ColumnVector>> {
+        let Expr::Case { whens, else_expr } = expr else { return Ok(None) };
+        if !matches!(t, ColumnType::Integer | ColumnType::Real) || may_fail(expr, self.schema) {
+            return Ok(None);
+        }
+        let mut out = ColumnVector::filled(t, None, batch.row_count);
+        let mut fill = |value: &Expr, rows: &[usize]| -> Result<()> {
+            if rows.is_empty() || matches!(value, Expr::Literal(Value::Null)) {
+                return Ok(());
+            }
+            let values = self.compute(value, t, batch, rows)?;
+            match (&mut out, &values) {
+                (ColumnVector::Int64 { data, valid: Some(valid) }, ColumnVector::Int64 { data: from, .. }) => {
+                    rows.iter().for_each(|&row| (data[row], valid[row]) = (from[row], values.is_valid(row)));
+                }
+                (ColumnVector::Float64 { data, valid: Some(valid) }, ColumnVector::Float64 { data: from, .. }) => {
+                    rows.iter().for_each(|&row| (data[row], valid[row]) = (from[row], values.is_valid(row)));
+                }
+                _ => return Err(Error::Sql("CASE has values of another type".into())),
+            }
+            Ok(())
+        };
+        let mut rest = sel.to_vec();
+        for (condition, value) in whens {
+            let taken = self.filter(condition, batch, rest.clone())?;
+            let mut next = taken.iter().peekable();
+            rest.retain(|row| next.next_if_eq(&row).is_none());
+            fill(value, &taken)?;
+        }
+        if let Some(value) = else_expr {
+            fill(value, &rest)?;
+        }
+        Ok(Some(out))
     }
 
     /// Filters a batch and adds the computed columns to it. Returns the rows to aggregate.
