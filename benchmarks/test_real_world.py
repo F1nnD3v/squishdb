@@ -8,6 +8,7 @@ They need target/release/squishdb, pyarrow and duckdb. The TPC-H test downloads 
 
 import contextlib
 import copy
+import hashlib
 import importlib.util
 import io
 import json
@@ -292,6 +293,28 @@ class RealWorldTests(unittest.TestCase):
                 contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(ValueError, "incomplete"):
             real_world.fetch({"url": "https://example.com/y.csv"}, self.dir)
         self.assertFalse((self.dir / "y.csv").exists())
+
+    def test_a_busy_server_is_asked_again(self):
+        def error(code):
+            return real_world.urllib.error.HTTPError("https://example.com/z.csv", code, "error", {}, None)
+
+        response = mock.MagicMock()
+        response.__enter__.return_value = response
+        response.read.side_effect = [b"rows", b""]
+        response.headers = {}
+        source = {"url": "https://example.com/z.csv", "sha256": hashlib.sha256(b"rows").hexdigest()}
+        busy = [error(503)] * (len(real_world.RETRY_PAUSES) + 1)
+        with mock.patch.object(real_world.time, "sleep") as sleep, contextlib.redirect_stdout(io.StringIO()):
+            for answers, pauses in [(busy, len(real_world.RETRY_PAUSES)), ([error(404)], 0)]:
+                sleep.reset_mock()
+                with mock.patch.object(real_world.urllib.request, "urlopen", side_effect=answers), \
+                        self.assertRaises(real_world.urllib.error.HTTPError):
+                    real_world.fetch(source, self.dir)
+                self.assertEqual(sleep.call_count, pauses)
+            answers = [error(503), real_world.urllib.error.URLError("reset"), response]
+            with mock.patch.object(real_world.urllib.request, "urlopen", side_effect=answers):
+                path, _ = real_world.fetch(source, self.dir)
+        self.assertEqual(path.read_bytes(), b"rows")
 
     def test_timestamps_must_convert_exactly(self):
         table = real_world.pa.table({"t": real_world.pa.array([1_500], real_world.pa.timestamp("ms"))})
