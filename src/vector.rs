@@ -1,8 +1,9 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher};
 
 use crate::index::{hash_blob, hash_f64, hash_i64, hash_str, hash_value, splitmix64};
-use crate::memory::{value_heap_bytes, ALLOC_BYTES};
+use crate::memory::{value_heap_bytes, values_bytes, ALLOC_BYTES};
 use crate::types::{ColumnType, Error, Result, Value};
 
 // ============================================================================
@@ -4481,5 +4482,91 @@ impl VectorGroupTable {
             }
         }
         out
+    }
+}
+
+/// The groups of a `VectorGroupTable`. Those with one key stay in columns, so that only the groups
+/// of the result become values.
+pub(crate) enum TypedGroups {
+    Columns(VectorGroupTable),
+    Rows(Vec<(Vec<Value>, Vec<Value>)>),
+}
+
+impl TypedGroups {
+    pub(crate) fn new(table: VectorGroupTable) -> Self {
+        if table.global_group.is_none() && table.multi_groups.is_empty() && table.int_groups.is_empty() {
+            TypedGroups::Columns(table)
+        } else {
+            TypedGroups::Rows(table.into_groups())
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            TypedGroups::Columns(t) => t.str_keys.len() + t.int_keys.len() + usize::from(t.null_group.is_some()),
+            TypedGroups::Rows(rows) => rows.len(),
+        }
+    }
+
+    /// Key `k` of a group. The groups have the order of `into_groups`.
+    pub(crate) fn key(&self, group: usize, k: usize) -> Cow<'_, Value> {
+        match self {
+            TypedGroups::Rows(rows) => Cow::Borrowed(&rows[group].0[k]),
+            TypedGroups::Columns(t) if group < t.str_keys.len() => {
+                Cow::Owned(Value::Text(t.str_keys.key(group).to_owned()))
+            }
+            TypedGroups::Columns(t) => {
+                Cow::Owned(t.int_keys.keys.get(group - t.str_keys.len()).map_or(Value::Null, |&key| Value::Integer(key)))
+            }
+        }
+    }
+
+    /// Aggregate `a` of a group.
+    pub(crate) fn agg(&self, group: usize, a: usize) -> Cow<'_, Value> {
+        let t = match self {
+            TypedGroups::Rows(rows) => return Cow::Borrowed(&rows[group].1[a]),
+            TypedGroups::Columns(t) => t,
+        };
+        let texts = t.str_keys.len();
+        Cow::Owned(match &t.null_group {
+            _ if group < texts => t.str_aggs[a].finalize_at(group),
+            Some(null) if group == texts + t.int_keys.len() => null[a].finalize(),
+            _ => t.int_aggs[a].finalize_at(group - texts),
+        })
+    }
+
+    /// Whether the integer SUM `a` of some group does not fit in an `i64`.
+    pub(crate) fn overflowed(&self, a: usize) -> bool {
+        let is_real = |v: &Value| matches!(v, Value::Real(_));
+        match self {
+            TypedGroups::Rows(rows) => rows.iter().any(|(_, aggs)| is_real(&aggs[a])),
+            TypedGroups::Columns(t) => {
+                t.str_aggs[a].overflowed()
+                    || t.int_aggs[a].overflowed()
+                    || t.null_group.as_ref().is_some_and(|null| is_real(&null[a].finalize()))
+            }
+        }
+    }
+
+    pub(crate) fn mem_bytes(&self) -> usize {
+        match self {
+            TypedGroups::Columns(t) => t.mem_bytes(),
+            TypedGroups::Rows(rows) => rows.iter().map(|(k, a)| 2 * (values_bytes(k) + values_bytes(a))).sum(),
+        }
+    }
+
+    /// Moves the values of a group out.
+    pub(crate) fn take(&mut self, group: usize) -> (Vec<Value>, Vec<Value>) {
+        match self {
+            TypedGroups::Rows(rows) => std::mem::take(&mut rows[group]),
+            TypedGroups::Columns(t) => {
+                let aggs = 0..t.agg_kinds.len();
+                (vec![self.key(group, 0).into_owned()], aggs.map(|a| self.agg(group, a).into_owned()).collect())
+            }
+        }
+    }
+
+    pub(crate) fn into_rows(mut self) -> Vec<(Vec<Value>, Vec<Value>)> {
+        (0..self.len()).map(|group| self.take(group)).collect()
     }
 }

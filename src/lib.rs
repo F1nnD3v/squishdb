@@ -82,7 +82,7 @@ use crate::types::{
     CheckConstraint, ColumnDef, Error, FkAction, ForeignKeyDef, Result, Row, TableSchema, Value,
 };
 use crate::vector::{
-    ColumnBatch, ColumnVector, VecAggKind, VecFilter, VecGroupKey, VectorGroupTable,
+    ColumnBatch, ColumnVector, TypedGroups, VecAggKind, VecFilter, VecGroupKey, VectorGroupTable,
 };
 use crate::wal::{WalFile, WalFrame, WalOp};
 
@@ -4201,6 +4201,7 @@ impl Database {
         let limit = usize::MAX;
         self.group_by_up_to(limit, table, group_keys, agg_kinds, vec_filter, where_expr, needed_cols)
             .map(|found| found.expect("no limit on the groups"))
+            .map(|(groups, metrics)| (groups.into_rows(), metrics))
     }
 
     /// `vectorized_group_by` that stops with `None` if a worker holds more than `limit` groups with
@@ -4216,7 +4217,7 @@ impl Database {
         vec_filter: Option<&VecFilter>,
         where_expr: Option<&Expr>,
         needed_cols: &[bool],
-    ) -> Result<Option<(Vec<(Vec<Value>, Vec<Value>)>, ScanMetrics)>> {
+    ) -> Result<Option<(TypedGroups, ScanMetrics)>> {
         let idx = self
             .find_table_idx(table)
             .ok_or_else(|| Error::Schema(format!("No such table: '{}'", table)))?;
@@ -4372,14 +4373,13 @@ impl Database {
             }
         }
 
-        let groups = group_table.into_groups();
+        let groups = TypedGroups::new(group_table);
         let int_sum = |(agg, kind): (usize, &VecAggKind)| match kind {
             VecAggKind::Sum(c) if schema.columns[*c].col_type == types::ColumnType::Integer => Some(agg),
             _ => None,
         };
         let int_sums: Vec<usize> = agg_kinds.iter().enumerate().filter_map(int_sum).collect();
-        let overflowed = |aggs: &[Value]| int_sums.iter().any(|&agg| matches!(aggs[agg], Value::Real(_)));
-        if !int_sums.is_empty() && groups.iter().any(|(_, aggs)| overflowed(aggs)) {
+        if int_sums.iter().any(|&agg| groups.overflowed(agg)) {
             return Err(vector::integer_overflow());
         }
         Ok(Some((groups, metrics)))
