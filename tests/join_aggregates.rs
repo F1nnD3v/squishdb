@@ -268,9 +268,14 @@ fn left_joins_match_rows() {
             "SELECT SUM(id) FROM f LEFT JOIN one ON a = one.id",
             "SELECT COUNT(*) FROM f LEFT JOIN one ON a = one.id WHERE missing = 1",
             "SELECT COUNT(*) FROM f LEFT JOIN f ON a = id",
+            "SELECT COUNT(*) FROM f AS x LEFT JOIN one AS x ON a = g",
+            "SELECT COUNT(*) FROM few LEFT JOIN one ON few.k = one.id WHERE few.k + 9223372036854775807 > 0",
         ] {
             assert_eq!(check(&mut db, sql), None, "{sql}");
         }
+        // A name of WITH hides the table.
+        let with = |distinct| format!("WITH few AS (SELECT id AS k FROM one) SELECT {distinct} COUNT(few.k) FROM f LEFT JOIN few ON few.k = f.a");
+        assert_eq!(format!("{:?}", run(&mut db, &with(""))), format!("{:?}", run(&mut db, &with("DISTINCT"))));
         // Each side without rows.
         db.execute("DELETE FROM one").unwrap();
         assert_eq!(check(&mut db, "SELECT u, COUNT(*), COUNT(g), MAX(name) FROM f LEFT JOIN one ON a = one.id GROUP BY u"), Some(1155));
