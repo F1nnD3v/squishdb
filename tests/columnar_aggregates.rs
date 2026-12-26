@@ -871,13 +871,17 @@ fn groups_of_all_workers_merge_in_the_order_of_the_rows() {
     db.bulk_insert("t", (0..12_000).map(row).collect()).unwrap();
     db.execute("DELETE FROM t WHERE id BETWEEN 100 AND 900; UPDATE t SET u = 'mine' WHERE few = 2 AND k > 900").unwrap();
     db.execute("INSERT INTO t VALUES (90000, 1, 1, 1, 0.5, 'late'), (90001, NULL, NULL, 1, NULL, NULL)").unwrap();
-    for keys in ["k", "k, few", "u", "u, k", "few, u, k", "id"] {
-        for rest in ["", "HAVING COUNT(*) > 1", "ORDER BY c DESC LIMIT 7", "ORDER BY most, few DESC LIMIT 30 OFFSET 40", "ORDER BY least DESC LIMIT 5000"] {
-            let sql = format!(
-                "SELECT {keys}, COUNT(*) AS c, COUNT(DISTINCT few), SUM(few), MIN(r), MAX(u) AS most, MIN(k) AS least, COUNT(DISTINCT u) \
-                 FROM t GROUP BY {keys} {rest}"
-            );
-            assert!(check(&mut db, &sql), "{sql}");
+    // With buffered rows and without.
+    for step in ["", "CHECKPOINT"] {
+        db.execute(step).unwrap();
+        for keys in ["k", "k, few", "u", "u, k", "few, u, k", "id"] {
+            for rest in ["", "HAVING COUNT(*) > 1", "ORDER BY c DESC LIMIT 7", "ORDER BY most, few DESC LIMIT 30 OFFSET 40", "ORDER BY least DESC LIMIT 5000"] {
+                let sql = format!(
+                    "SELECT {keys}, COUNT(*) AS c, COUNT(DISTINCT few), SUM(few), MIN(r), MAX(u) AS most, MIN(k) AS least, COUNT(DISTINCT u) \
+                     FROM t GROUP BY {keys} {rest}"
+                );
+                assert!(check(&mut db, &sql), "{sql}");
+            }
         }
     }
     // The total of one group fits, and the total of the other does not.
