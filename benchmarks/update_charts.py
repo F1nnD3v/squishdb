@@ -8,13 +8,15 @@ README.md text between `<!-- NAME:start -->` and `<!-- NAME:end -->` from measur
 Copies the three reports to docs/benchmarks, so commit them with the charts.
 
 Reports of real_world.py are optional. The script copies those in benchmarks/ too, keeps the published
-ones of the other presets, and writes docs/benchmarks/REAL_WORKLOADS.md and the README block real-table.
+ones of the other presets, and writes docs/benchmarks/REAL_WORKLOADS.md, docs/charts/real-workloads.svg and
+the README block real-table.
 
     python3 benchmarks/update_charts.py --measure-throughput
     python3 benchmarks/update_charts.py --reports docs/benchmarks   render the published reports again
 """
 
 import argparse
+import html
 import json
 import math
 import os
@@ -91,6 +93,18 @@ def load_throughput(path):
     return tp
 
 
+def measured_note(*runs) -> str:
+    """Names the measured commits and the last release before them, because a release may not have their speed."""
+    notes = []
+    for commit in sorted({run["commit"] for run in runs}):
+        # A checkout without tags has no release to name.
+        found = subprocess.run(["git", "describe", "--tags", "--long", "--match", "v*", commit], cwd=ROOT,
+                               capture_output=True, text=True).stdout.strip()
+        tag, distance, _ = found.rsplit("-", 2) if found else ("", "", "")
+        notes.append(f"commit {commit[:7]}" + (f", {'which is' if distance == '0' else 'after'} {tag}" if tag else ""))
+    return f"Measured at {' and '.join(notes)}."
+
+
 def speed_ratio(sqlite_ms: float, squish_ms: float) -> str:
     if squish_ms > sqlite_ms:
         return f"{squish_ms/sqlite_ms:.2f}x slower"
@@ -150,7 +164,7 @@ def generate_storage_svg(v2, industry):
             y += 14
         y += 16
     grid_end = y - 8
-    height = grid_end + 28
+    height = grid_end + 48
 
     grid = ""
     for tick in (0, 5, 10, 15):
@@ -189,13 +203,14 @@ def generate_storage_svg(v2, industry):
   <rect class="bar-parquet-orig" x="184" y="48" width="10" height="10" rx="2" />
   <text class="legend" x="200" y="57">Parquet (Zstd L9), original order</text>
   <rect class="bar-squish-orig" x="424" y="48" width="10" height="10" rx="2" />
-  <text class="legend" x="440" y="57">SquishDB v0.6 (balanced), original order</text>
+  <text class="legend" x="440" y="57">SquishDB (balanced), original order</text>
   <rect class="bar-parquet" x="184" y="66" width="10" height="10" rx="2" />
   <text class="legend" x="200" y="75">Parquet (Zstd L9), clustered</text>
   <rect class="bar-squish" x="424" y="66" width="10" height="10" rx="2" />
-  <text class="legend" x="440" y="75">SquishDB v0.6 (balanced), clustered</text>
+  <text class="legend" x="440" y="75">SquishDB (balanced), clustered</text>
 {grid}
 {rows_svg}
+  <text class="sub" x="24" y="{height - 12}">{measured_note(v2["run"])}</text>
 </svg>
 """
     os.makedirs(CHARTS_DIR, exist_ok=True)
@@ -240,7 +255,7 @@ def headline_table(v2, industry) -> str:
     orders = next(c for c in v2["clustering"] if "E-Commerce" in c["label"])
     blobs, blob_overhead = random_blobs(industry)
     lines = [
-        "| Benchmark | SQLite C | Parquet (Zstd L9) | SquishDB v0.6 | Comparison |",
+        "| Benchmark | SQLite C | Parquet (Zstd L9) | SquishDB | Comparison |",
         "|---|---:|---:|---:|---:|",
     ]
     for name, section, engines, sq, sh in (
@@ -335,7 +350,7 @@ def generate_speed_svg(v2, tp):
     gb_ratio = speed_ratio(gb_sq, gb_sh)
     pt_ratio = speed_ratio(pt_sq, pt_sh)
 
-    svg = f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 355" width="760" height="355" role="img" aria-label="Query latency and insert throughput comparison for SquishDB and SQLite">
+    svg = f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 375" width="760" height="375" role="img" aria-label="Query latency and insert throughput comparison for SquishDB and SQLite">
   <defs>
     <style>
       .bg {{ fill: #0d1117; stroke: #30363d; stroke-width: 1; }}
@@ -355,14 +370,14 @@ def generate_speed_svg(v2, tp):
     </style>
   </defs>
 
-  <rect class="bg" x="0.5" y="0.5" width="759" height="354" rx="10" />
+  <rect class="bg" x="0.5" y="0.5" width="759" height="374" rx="10" />
 
   <!-- Top section: Median query latency -->
   <text class="title" x="24" y="34">Median query latency</text>
   <rect class="bar-sqlite" x="310" y="24" width="10" height="10" rx="2" />
   <text class="legend" x="326" y="33">SQLite C</text>
   <rect class="bar-squish" x="402" y="24" width="10" height="10" rx="2" />
-  <text class="legend" x="418" y="33">SquishDB v0.6</text>
+  <text class="legend" x="418" y="33">SquishDB</text>
 
   <line class="grid" x1="205" y1="50" x2="205" y2="148" />
   <text class="axis" x="205" y="162">Warm connection, lower is better. Each pair of bars has its own scale.</text>
@@ -417,6 +432,7 @@ def generate_speed_svg(v2, tp):
   <text class="label" x="24" y="316">Bulk PAX-v4 + parallel cp</text>
   <rect class="bar-squish" x="205" y="304" width="{wt(r4)}" height="14" rx="2" />
   <text class="val-sq" x="{xt(r4)}" y="315">{r4:,} rows/s</text>
+  <text class="sub" x="24" y="363">{measured_note(v2["run"], tp["run"])}</text>
 </svg>
 """
     os.makedirs(CHARTS_DIR, exist_ok=True)
@@ -469,6 +485,121 @@ def count_faster(queries, engine):
         compared += 1
         faster += theirs is None or (ours is not None and ours < theirs)
     return f"{faster} of {compared}"
+
+
+def generate_real_svg(reports):
+    """One row per query of every preset, with the time of SQLite and DuckDB divided by the time of SquishDB."""
+    ran = [q for _, r in reports.values() for q in r["queries"] if q["status"]["squishdb"] != "unsupported"]
+    ratios = {}
+    for q in ran:
+        ours = query_median(q, "squishdb")
+        times = {e: query_median(q, e) for e in ("sqlite", "duckdb")}
+        ratios[id(q)] = {e: t / ours for e, t in times.items() if ours and t}
+    values = [v for marks in ratios.values() for v in marks.values()] + [0.1, 10.0]
+    low, high = math.log10(min(values) / 1.4), math.log10(max(values) * 1.4)
+    plot_width, pitch, top = 222, 14, 150
+
+    def x(plot, ratio):
+        return round(plot + (math.log10(ratio) - low) / (high - low) * plot_width, 1)
+
+    ticks = [10.0 ** power for power in range(math.ceil(low), math.floor(high) + 1)]
+    # ClickBench has more queries than the other presets together, and short names.
+    columns = [(24, 60, [p for p in reports if p == "clickbench"]), (304, 516, [p for p in reports if p != "clickbench"])]
+    body, bottoms = [], []
+    for left, plot, presets in columns:
+        y = top
+        rows = []
+        for preset in presets:
+            r = reports[preset][1]
+            row_count = sum(t["rows"] for t in r["dataset"]["tables"])
+            rows.append(f'  <text class="head" x="{left}" y="{y + 10}">{preset}, {row_count:,} {r["dataset"]["data_kind"]} rows</text>')
+            y += 18
+            run = [q for q in r["queries"] if q["status"]["squishdb"] != "unsupported"]
+            rows += [f'  <line class="{"own" if ratio == 1 else "grid"}" x1="{x(plot, ratio)}" y1="{y}" '
+                     f'x2="{x(plot, ratio)}" y2="{y + pitch * len(run)}" />' for ratio in ticks]
+            for q in run:
+                marks, mid = ratios[id(q)], y + pitch / 2
+                name = html.escape(q["name"])
+                times = ", ".join(
+                    f"{REAL_ENGINES[e]} {fmt_ms(query_median(q, e)) if query_median(q, e) is not None else q['status'][e]}"
+                    for e in ("squishdb", "sqlite", "duckdb"))
+                rows.append(f'  <g><title>{preset} {name}: {times}</title>\n'
+                            f'  <text class="label" x="{left}" y="{mid + 3.5}">{name}</text>')
+                notes = [f"{REAL_ENGINES[e]}: {q['status'][e]}" for e in ("squishdb", "sqlite", "duckdb")
+                         if query_median(q, e) is None]
+                notes += ["SQLite is faster"] if marks.get("sqlite", 1) < 1 else []
+                notes += ["beats DuckDB"] if marks.get("duckdb", 1) > 1 else []
+                at = sorted([x(plot, 1), *(x(plot, v) for v in marks.values())])
+                rows.append(f'  <line class="link" x1="{at[0]}" y1="{mid}" x2="{at[-1]}" y2="{mid}" />')
+                if "sqlite" in marks:
+                    rows.append(f'  <circle class="sqlite" cx="{x(plot, marks["sqlite"])}" cy="{mid}" r="4" />')
+                if "duckdb" in marks:
+                    cx = x(plot, marks["duckdb"])
+                    rows.append(f'  <path class="duckdb" d="M{cx} {mid - 5}l5 5l-5 5l-5 -5z" />')
+                if notes:
+                    # The note goes after the last mark, or further left if the plot ends too soon.
+                    # shortcut: a note has room for about 38 characters, use two lines if several engines fail.
+                    note = ", ".join(notes)
+                    room = plot + plot_width - 5.6 * len(note) - 8
+                    start = at[-1] if at[-1] < room else max(plot, min(at[-2:][0], room))
+                    rows.append(f'  <text class="note" x="{start + 8:.1f}" y="{mid + 3.5}">{note}</text>')
+                rows.append("  </g>")
+                y += pitch
+            missing = [q["name"] for q in r["queries"] if q not in run]
+            if missing:
+                rows.append(f'  <text class="note" x="{left}" y="{y + 12}">SquishDB cannot run '
+                            f'{len(missing)}: {html.escape(", ".join(missing))}</text>')
+                y += pitch
+            y += 12
+        bottoms.append(y)
+        body.append((plot, rows))
+    end = max(bottoms)
+
+    out = []
+    for plot, rows in body:
+        out += [f'  <text class="axis" x="{x(plot, ratio)}" y="{y}" text-anchor="middle">{ratio:,g}x</text>'
+                for ratio in ticks for y in (top - 10, end + 6)]
+        one = x(plot, 1)
+        out.append(f'  <text class="sub" x="{one - 6}" y="{top - 26}" text-anchor="end">faster</text>\n'
+                   f'  <text class="sub" x="{one + 6}" y="{top - 26}">slower than SquishDB</text>')
+        out += rows
+    wins = {e: [int(n) for n in count_faster(ran, e).split(" of ")] for e in ("sqlite", "duckdb")}
+    legend = [f"SquishDB is faster on {won} queries, {REAL_ENGINES[e]} on {compared - won}" for e, (won, compared) in wins.items()]
+    height = end + 40
+    svg = f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 {height}" width="760" height="{height}" role="img" aria-label="Times of {len(ran)} queries relative to SquishDB. SQLite: {legend[0]}. DuckDB: {legend[1]}.">
+  <defs>
+    <style>
+      text {{ font-family: system-ui, -apple-system, 'Segoe UI', sans-serif; }}
+      .bg {{ fill: #0d1117; stroke: #30363d; stroke-width: 1; }}
+      .title {{ font-size: 15px; font-weight: 600; fill: #e6edf3; }}
+      .legend {{ font-size: 12px; font-weight: 500; fill: #c9d1d9; }}
+      .head {{ font-size: 12px; font-weight: 600; fill: #e6edf3; }}
+      .label {{ font-size: 10.5px; fill: #c9d1d9; }}
+      .note {{ font-size: 10.5px; font-weight: 600; fill: #e6edf3; stroke: #0d1117; stroke-width: 4px; paint-order: stroke; }}
+      .sub {{ font-size: 11px; fill: #8b949e; }}
+      .axis {{ font: 400 10px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #8b949e; }}
+      .grid {{ stroke: #21262d; stroke-width: 1; }}
+      .link {{ stroke: #30363d; stroke-width: 1; }}
+      .own {{ stroke: #2ea043; stroke-width: 2; }}
+      .sqlite {{ fill: #6e7681; stroke: #0d1117; stroke-width: 1; }}
+      .duckdb {{ fill: #a371f7; stroke: #0d1117; stroke-width: 1; }}
+    </style>
+  </defs>
+
+  <rect class="bg" x="0.5" y="0.5" width="759" height="{height - 1}" rx="10" />
+  <text class="title" x="24" y="34">Time of {len(ran)} queries relative to SquishDB (log scale)</text>
+  <circle class="sqlite" cx="30" cy="53" r="5" />
+  <text class="legend" x="44" y="57">SQLite. {legend[0]}.</text>
+  <path class="duckdb" d="M30 65l6 6l-6 6l-6 -6z" />
+  <text class="legend" x="44" y="75">DuckDB. {legend[1]}.</text>
+  <line class="own" x1="30" y1="82" x2="30" y2="96" />
+  <text class="legend" x="44" y="93">SquishDB. A mark left of the line is a faster engine, a mark right of it a slower one.</text>
+{chr(10).join(out)}
+  <text class="sub" x="24" y="{height - 12}">Medians on a warm connection. {measured_note(*(r["run"] for _, r in reports.values()))}</text>
+</svg>
+"""
+    with open(os.path.join(CHARTS_DIR, "real-workloads.svg"), "w", encoding="utf-8", newline="\n") as f:
+        f.write(svg)
 
 
 def real_table(reports):
@@ -560,6 +691,8 @@ def main(argv=None):
 
     generate_storage_svg(v2, industry)
     generate_speed_svg(v2, tp)
+    if real:
+        generate_real_svg(real)
     update_readme({
         "headline-table": headline_table(v2, industry),
         "row-order-tables": row_order_tables(v2),
@@ -576,7 +709,7 @@ def main(argv=None):
             if os.path.dirname(os.path.abspath(path)) != PUBLISHED_DIR:
                 shutil.copyfile(path, os.path.join(PUBLISHED_DIR, os.path.basename(path)))
         print(f"Copied the raw reports to {PUBLISHED_DIR}")
-    print("Updated docs/charts/storage-comparison.svg, docs/charts/speed-comparison.svg, and README.md")
+    print("Updated docs/charts and README.md")
 
 
 if __name__ == "__main__":

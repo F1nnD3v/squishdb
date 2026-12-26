@@ -1,0 +1,534 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 808" width="760" height="808" role="img" aria-label="Times of 74 queries relative to SquishDB. SQLite: SquishDB is faster on 73 queries, SQLite on 1. DuckDB: SquishDB is faster on 3 queries, DuckDB on 71.">
+  <defs>
+    <style>
+      text { font-family: system-ui, -apple-system, 'Segoe UI', sans-serif; }
+      .bg { fill: #0d1117; stroke: #30363d; stroke-width: 1; }
+      .title { font-size: 15px; font-weight: 600; fill: #e6edf3; }
+      .legend { font-size: 12px; font-weight: 500; fill: #c9d1d9; }
+      .head { font-size: 12px; font-weight: 600; fill: #e6edf3; }
+      .label { font-size: 10.5px; fill: #c9d1d9; }
+      .note { font-size: 10.5px; font-weight: 600; fill: #e6edf3; stroke: #0d1117; stroke-width: 4px; paint-order: stroke; }
+      .sub { font-size: 11px; fill: #8b949e; }
+      .axis { font: 400 10px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #8b949e; }
+      .grid { stroke: #21262d; stroke-width: 1; }
+      .link { stroke: #30363d; stroke-width: 1; }
+      .own { stroke: #2ea043; stroke-width: 2; }
+      .sqlite { fill: #6e7681; stroke: #0d1117; stroke-width: 1; }
+      .duckdb { fill: #a371f7; stroke: #0d1117; stroke-width: 1; }
+    </style>
+  </defs>
+
+  <rect class="bg" x="0.5" y="0.5" width="759" height="807" rx="10" />
+  <text class="title" x="24" y="34">Time of 74 queries relative to SquishDB (log scale)</text>
+  <circle class="sqlite" cx="30" cy="53" r="5" />
+  <text class="legend" x="44" y="57">SQLite. SquishDB is faster on 73 queries, SQLite on 1.</text>
+  <path class="duckdb" d="M30 65l6 6l-6 6l-6 -6z" />
+  <text class="legend" x="44" y="75">DuckDB. SquishDB is faster on 3 queries, DuckDB on 71.</text>
+  <line class="own" x1="30" y1="82" x2="30" y2="96" />
+  <text class="legend" x="44" y="93">SquishDB. A mark left of the line is a faster engine, a mark right of it a slower one.</text>
+  <text class="axis" x="77.8" y="140" text-anchor="middle">0.1x</text>
+  <text class="axis" x="77.8" y="774" text-anchor="middle">0.1x</text>
+  <text class="axis" x="119.7" y="140" text-anchor="middle">1x</text>
+  <text class="axis" x="119.7" y="774" text-anchor="middle">1x</text>
+  <text class="axis" x="161.5" y="140" text-anchor="middle">10x</text>
+  <text class="axis" x="161.5" y="774" text-anchor="middle">10x</text>
+  <text class="axis" x="203.3" y="140" text-anchor="middle">100x</text>
+  <text class="axis" x="203.3" y="774" text-anchor="middle">100x</text>
+  <text class="axis" x="245.1" y="140" text-anchor="middle">1,000x</text>
+  <text class="axis" x="245.1" y="774" text-anchor="middle">1,000x</text>
+  <text class="sub" x="113.7" y="124" text-anchor="end">faster</text>
+  <text class="sub" x="125.7" y="124">slower than SquishDB</text>
+  <text class="head" x="24" y="160">clickbench, 1,000,000 real rows</text>
+  <line class="grid" x1="77.8" y1="168" x2="77.8" y2="742" />
+  <line class="own" x1="119.7" y1="168" x2="119.7" y2="742" />
+  <line class="grid" x1="161.5" y1="168" x2="161.5" y2="742" />
+  <line class="grid" x1="203.3" y1="168" x2="203.3" y2="742" />
+  <line class="grid" x1="245.1" y1="168" x2="245.1" y2="742" />
+  <g><title>clickbench Q1: SquishDB 0.023 ms, SQLite 127.13 ms, DuckDB 0.376 ms</title>
+  <text class="label" x="24" y="178.5">Q1</text>
+  <line class="link" x1="119.7" y1="175.0" x2="275.9" y2="175.0" />
+  <circle class="sqlite" cx="275.9" cy="175.0" r="4" />
+  <path class="duckdb" d="M170.1 170.0l5 5l-5 5l-5 -5z" />
+  <text class="note" x="178.1" y="178.5">beats DuckDB</text>
+  </g>
+  <g><title>clickbench Q2: SquishDB 0.828 ms, SQLite 217.70 ms, DuckDB 0.685 ms</title>
+  <text class="label" x="24" y="192.5">Q2</text>
+  <line class="link" x1="116.2" y1="189.0" x2="220.9" y2="189.0" />
+  <circle class="sqlite" cx="220.9" cy="189.0" r="4" />
+  <path class="duckdb" d="M116.2 184.0l5 5l-5 5l-5 -5z" />
+  </g>
+  <g><title>clickbench Q3: SquishDB 1.81 ms, SQLite 242.81 ms, DuckDB 1.28 ms</title>
+  <text class="label" x="24" y="206.5">Q3</text>
+  <line class="link" x1="113.3" y1="203.0" x2="208.6" y2="203.0" />
+  <circle class="sqlite" cx="208.6" cy="203.0" r="4" />
+  <path class="duckdb" d="M113.3 198.0l5 5l-5 5l-5 -5z" />
+  </g>
+  <g><title>clickbench Q4: SquishDB 3.58 ms, SQLite 176.93 ms, DuckDB 1.45 ms</title>
+  <text class="label" x="24" y="220.5">Q4</text>
+  <line class="link" x1="103.2" y1="217.0" x2="190.5" y2="217.0" />
+  <circle class="sqlite" cx="190.5" cy="217.0" r="4" />
+  <path class="duckdb" d="M103.2 212.0l5 5l-5 5l-5 -5z" />
+  </g>
+  <g><title>clickbench Q5: SquishDB 11.00 ms, SQLite 236.02 ms, DuckDB 4.01 ms</title>
+  <text class="label" x="24" y="234.5">Q5</text>
+  <line class="link" x1="101.3" y1="231.0" x2="175.4" y2="231.0" />
+  <circle class="sqlite" cx="175.4" cy="231.0" r="4" />
+  <path class="duckdb" d="M101.3 226.0l5 5l-5 5l-5 -5z" />
+  </g>
+  <g><title>clickbench Q6: SquishDB 10.18 ms, SQLite 390.89 ms, DuckDB 2.49 ms</title>
+  <text class="label" x="24" y="248.5">Q6</text>
+  <line class="link" x1="94.1" y1="245.0" x2="185.9" y2="245.0" />
+  <circle class="sqlite" cx="185.9" cy="245.0" r="4" />
+  <path class="duckdb" d="M94.1 240.0l5 5l-5 5l-5 -5z" />
+  </g>
+  <g><title>clickbench Q7: SquishDB 0.510 ms, SQLite 185.23 ms, DuckDB 0.415 ms</title>
+  <text class="label" x="24" y="262.5">Q7</text>
+  <line class="link" x1="115.9" y1="259.0" x2="226.8" y2="259.0" />
+  <circle class="sqlite" cx="226.8" cy="259.0" r="4" />
+  <path class="duckdb" d="M115.9 254.0l5 5l-5 5l-5 -5z" />
+  </g>
+  <g><title>clickbench Q8: SquishDB 0.883 ms, SQLite 219.52 ms, DuckDB 1.01 ms</title>
+  <text class="label" x="24" y="276.5">Q8</text>
+  <line class="link" x1="119.7" y1="273.0" x2="219.9" y2="273.0" />
+  <circle class="sqlite" cx="219.9" cy="273.0" r="4" />
+  <path class="duckdb" d="M122.0 268.0l5 5l-5 5l-5 -5z" />
+  <text class="note" x="130.0" y="276.5">beats DuckDB</text>
+  </g>
+  <g><title>clickbench Q9: SquishDB 14.43 ms, SQLite 377.07 ms, DuckDB 5.75 ms</title>
+  <text class="label" x="24" y="290.5">Q9</text>
+  <line class="link" x1="102.9" y1="287.0" x2="178.9" y2="287.0" />
+  <circle class="sqlite" cx="178.9" cy="287.0" r="4" />
+  <path class="duckdb" d="M102.9 282.0l5 5l-5 5l-5 -5z" />
+  </g>
+  <g><title>clickbench Q10: SquishDB 18.25 ms, SQLite 512.85 ms, DuckDB 10.20 ms</title>
+  <text class="label" x="24" y="304.5">Q10</text>
+  <line class="link" x1="109.1" y1="301.0" x2="180.3" y2="301.0" />
+  <circle class="sqlite" cx="180.3" cy="301.0" r="4" />
+  <path class="duckdb" d="M109.1 296.0l5 5l-5 5l-5 -5z" />
+  </g>
+  <g><title>clickbench Q11: SquishDB 5.38 ms, SQLite 226.76 ms, DuckDB 2.56 ms</title>
+  <text class="label" x="24" y="318.5">Q11</text>
+  <line class="link" x1="106.2" y1="315.0" x2="187.6" y2="315.0" />
+  <circle class="sqlite" cx="187.6" cy="315.0" r="4" />
+  <path class="duckdb" d="M106.2 310.0l5 5l-5 5l-5 -5z" />
+  </g>
+  <g><title>clickbench Q12: SquishDB 5.78 ms, SQLite 224.60 ms, DuckDB 2.80 ms</title>
+  <text class="label" x="24" y="332.5">Q12</text>
+  <line class="link" x1="106.5" y1="329.0" x2="186.2" y2="329.0" />
+  <circle class="sqlite" cx="186.2" cy="329.0" r="4" />
+  <path class="duckdb" d="M106.5 324.0l5 5l-5 5l-5 -5z" />
+  </g>
+  <g><title>clickbench Q13: SquishDB 9.06 ms, SQLite 250.03 ms, DuckDB 3.32 ms</title>
+  <text class="label" x="24" y="346.5">Q13</text>
+  <line class="link" x1="101.5" y1="343.0" x2="179.9" y2="343.0" />
+  <circle class="sqlite" cx="179.9" cy="343.0" r="4" />
+  <path class="duckdb" d="M101.5 338.0l5 5l-5 5l-5 -5z" />
+  </g>
+  <g><title>clickbench Q14: SquishDB 14.02 ms, SQLite 258.41 ms, DuckDB 4.99 ms</title>
+  <text class="label" x="24" y="360.5">Q14</text>
+  <line class="link" x1="100.9" y1="357.0" x2="172.6" y2="357.0" />
+  <circle class="sqlite" cx="172.6" cy="357.0" r="4" />
+  <path class="duckdb" d="M100.9 352.0l5 5l-5 5l-5 -5z" />
+  </g>
+  <g><title>clickbench Q15: SquishDB 10.96 ms, SQLite 264.42 ms, DuckDB 4.32 ms</title>
+  <text class="label" x="24" y="374.5">Q15</text>
+  <line class="link" x1="102.7" y1="371.0" x2="177.5" y2="371.0" />
+  <circle class="sqlite" cx="177.5" cy="371.0" r="4" />
+  <path class="duckdb" d="M102.7 366.0l5 5l-5 5l-5 -5z" />
+  </g>
+  <g><title>clickbench Q16: SquishDB 13.22 ms, SQLite 305.72 ms, DuckDB 5.13 ms</title>
+  <text class="label" x="24" y="388.5">Q16</text>
+  <line class="link" x1="102.4" y1="385.0" x2="176.7" y2="385.0" />
+  <circle class="sqlite" cx="176.7" cy="385.0" r="4" />
+  <path class="duckdb" d="M102.4 380.0l5 5l-5 5l-5 -5z" />
+  </g>
+  <g><title>clickbench Q17: SquishDB 28.95 ms, SQLite 453.28 ms, DuckDB 9.24 ms</title>
+  <text class="label" x="24" y="402.5">Q17</text>
+  <line class="link" x1="98.9" y1="399.0" x2="169.6" y2="399.0" />
+  <circle class="sqlite" cx="169.6" cy="399.0" r="4" />
+  <path class="duckdb" d="M98.9 394.0l5 5l-5 5l-5 -5z" />
+  </g>
+  <g><title>clickbench Q18: SquishDB 36.98 ms, SQLite 344.45 ms, DuckDB 9.15 ms</title>
+  <text class="label" x="24" y="416.5">Q18</text>
+  <line class="link" x1="94.3" y1="413.0" x2="160.2" y2="413.0" />
+  <circle class="sqlite" cx="160.2" cy="413.0" r="4" />
+  <path class="duckdb" d="M94.3 408.0l5 5l-5 5l-5 -5z" />
+  </g>
+  <g><title>clickbench Q19: SquishDB 111.74 ms, SQLite 571.62 ms, DuckDB 22.21 ms</title>
+  <text class="label" x="24" y="430.5">Q19</text>
+  <line class="link" x1="90.3" y1="427.0" x2="149.3" y2="427.0" />
+  <circle class="sqlite" cx="149.3" cy="427.0" r="4" />
+  <path class="duckdb" d="M90.3 422.0l5 5l-5 5l-5 -5z" />
+  </g>
+  <g><title>clickbench Q20: SquishDB 8.84 ms, SQLite 169.85 ms, DuckDB 0.561 ms</title>
+  <text class="label" x="24" y="444.5">Q20</text>
+  <line class="link" x1="69.6" y1="441.0" x2="173.4" y2="441.0" />
+  <circle class="sqlite" cx="173.4" cy="441.0" r="4" />
+  <path class="duckdb" d="M69.6 436.0l5 5l-5 5l-5 -5z" />
+  </g>
+  <g><title>clickbench Q21: SquishDB 66.13 ms, SQLite 229.80 ms, DuckDB 49.78 ms</title>
+  <text class="label" x="24" y="458.5">Q21</text>
+  <line class="link" x1="114.5" y1="455.0" x2="142.3" y2="455.0" />
+  <circle class="sqlite" cx="142.3" cy="455.0" r="4" />
+  <path class="duckdb" d="M114.5 450.0l5 5l-5 5l-5 -5z" />
+  </g>
+  <g><title>clickbench Q22: SquishDB 66.66 ms, SQLite 229.12 ms, DuckDB 41.35 ms</title>
+  <text class="label" x="24" y="472.5">Q22</text>
+  <line class="link" x1="111.0" y1="469.0" x2="142.1" y2="469.0" />
+  <circle class="sqlite" cx="142.1" cy="469.0" r="4" />
+  <path class="duckdb" d="M111.0 464.0l5 5l-5 5l-5 -5z" />
+  </g>
+  <g><title>clickbench Q23: SquishDB 98.92 ms, SQLite 203.12 ms, DuckDB 110.63 ms</title>
+  <text class="label" x="24" y="486.5">Q23</text>
+  <line class="link" x1="119.7" y1="483.0" x2="132.7" y2="483.0" />
+  <circle class="sqlite" cx="132.7" cy="483.0" r="4" />
+  <path class="duckdb" d="M121.7 478.0l5 5l-5 5l-5 -5z" />
+  <text class="note" x="140.7" y="486.5">beats DuckDB</text>
+  </g>
+  <g><title>clickbench Q24: SquishDB 107.96 ms, SQLite 231.21 ms, DuckDB 60.38 ms</title>
+  <text class="label" x="24" y="500.5">Q24</text>
+  <line class="link" x1="109.1" y1="497.0" x2="133.5" y2="497.0" />
+  <circle class="sqlite" cx="133.5" cy="497.0" r="4" />
+  <path class="duckdb" d="M109.1 492.0l5 5l-5 5l-5 -5z" />
+  </g>
+  <g><title>clickbench Q25: SquishDB 11.08 ms, SQLite 230.04 ms, DuckDB 2.48 ms</title>
+  <text class="label" x="24" y="514.5">Q25</text>
+  <line class="link" x1="92.5" y1="511.0" x2="174.8" y2="511.0" />
+  <circle class="sqlite" cx="174.8" cy="511.0" r="4" />
+  <path class="duckdb" d="M92.5 506.0l5 5l-5 5l-5 -5z" />
+  </g>
+  <g><title>clickbench Q26: SquishDB 6.59 ms, SQLite 229.41 ms, DuckDB 2.03 ms</title>
+  <text class="label" x="24" y="528.5">Q26</text>
+  <line class="link" x1="98.3" y1="525.0" x2="184.1" y2="525.0" />
+  <circle class="sqlite" cx="184.1" cy="525.0" r="4" />
+  <path class="duckdb" d="M98.3 520.0l5 5l-5 5l-5 -5z" />
+  </g>
+  <g><title>clickbench Q27: SquishDB 10.97 ms, SQLite 224.48 ms, DuckDB 2.41 ms</title>
+  <text class="label" x="24" y="542.5">Q27</text>
+  <line class="link" x1="92.1" y1="539.0" x2="174.5" y2="539.0" />
+  <circle class="sqlite" cx="174.5" cy="539.0" r="4" />
+  <path class="duckdb" d="M92.1 534.0l5 5l-5 5l-5 -5z" />
+  </g>
+  <g><title>clickbench Q30: SquishDB 102.79 ms, SQLite 1,545.42 ms, DuckDB 6.90 ms</title>
+  <text class="label" x="24" y="556.5">Q30</text>
+  <line class="link" x1="70.6" y1="553.0" x2="168.9" y2="553.0" />
+  <circle class="sqlite" cx="168.9" cy="553.0" r="4" />
+  <path class="duckdb" d="M70.6 548.0l5 5l-5 5l-5 -5z" />
+  </g>
+  <g><title>clickbench Q31: SquishDB 13.17 ms, SQLite 251.38 ms, DuckDB 4.49 ms</title>
+  <text class="label" x="24" y="570.5">Q31</text>
+  <line class="link" x1="100.1" y1="567.0" x2="173.2" y2="567.0" />
+  <circle class="sqlite" cx="173.2" cy="567.0" r="4" />
+  <path class="duckdb" d="M100.1 562.0l5 5l-5 5l-5 -5z" />
+  </g>
+  <g><title>clickbench Q32: SquishDB 20.71 ms, SQLite 254.33 ms, DuckDB 5.81 ms</title>
+  <text class="label" x="24" y="584.5">Q32</text>
+  <line class="link" x1="96.6" y1="581.0" x2="165.2" y2="581.0" />
+  <circle class="sqlite" cx="165.2" cy="581.0" r="4" />
+  <path class="duckdb" d="M96.6 576.0l5 5l-5 5l-5 -5z" />
+  </g>
+  <g><title>clickbench Q33: SquishDB 240.15 ms, SQLite 714.24 ms, DuckDB 36.62 ms</title>
+  <text class="label" x="24" y="598.5">Q33</text>
+  <line class="link" x1="85.5" y1="595.0" x2="139.5" y2="595.0" />
+  <circle class="sqlite" cx="139.5" cy="595.0" r="4" />
+  <path class="duckdb" d="M85.5 590.0l5 5l-5 5l-5 -5z" />
+  </g>
+  <g><title>clickbench Q34: SquishDB 161.08 ms, SQLite 661.87 ms, DuckDB 28.56 ms</title>
+  <text class="label" x="24" y="612.5">Q34</text>
+  <line class="link" x1="88.2" y1="609.0" x2="145.3" y2="609.0" />
+  <circle class="sqlite" cx="145.3" cy="609.0" r="4" />
+  <path class="duckdb" d="M88.2 604.0l5 5l-5 5l-5 -5z" />
+  </g>
+  <g><title>clickbench Q35: SquishDB 153.68 ms, SQLite 883.11 ms, DuckDB 33.99 ms</title>
+  <text class="label" x="24" y="626.5">Q35</text>
+  <line class="link" x1="92.2" y1="623.0" x2="151.4" y2="623.0" />
+  <circle class="sqlite" cx="151.4" cy="623.0" r="4" />
+  <path class="duckdb" d="M92.2 618.0l5 5l-5 5l-5 -5z" />
+  </g>
+  <g><title>clickbench Q36: SquishDB 42.29 ms, SQLite 483.65 ms, DuckDB 5.28 ms</title>
+  <text class="label" x="24" y="640.5">Q36</text>
+  <line class="link" x1="81.9" y1="637.0" x2="163.9" y2="637.0" />
+  <circle class="sqlite" cx="163.9" cy="637.0" r="4" />
+  <path class="duckdb" d="M81.9 632.0l5 5l-5 5l-5 -5z" />
+  </g>
+  <g><title>clickbench Q37: SquishDB 81.71 ms, SQLite 417.66 ms, DuckDB 17.02 ms</title>
+  <text class="label" x="24" y="654.5">Q37</text>
+  <line class="link" x1="91.2" y1="651.0" x2="149.3" y2="651.0" />
+  <circle class="sqlite" cx="149.3" cy="651.0" r="4" />
+  <path class="duckdb" d="M91.2 646.0l5 5l-5 5l-5 -5z" />
+  </g>
+  <g><title>clickbench Q38: SquishDB 15.02 ms, SQLite 338.64 ms, DuckDB 4.72 ms</title>
+  <text class="label" x="24" y="668.5">Q38</text>
+  <line class="link" x1="98.6" y1="665.0" x2="176.3" y2="665.0" />
+  <circle class="sqlite" cx="176.3" cy="665.0" r="4" />
+  <path class="duckdb" d="M98.6 660.0l5 5l-5 5l-5 -5z" />
+  </g>
+  <g><title>clickbench Q39: SquishDB 28.15 ms, SQLite 220.10 ms, DuckDB 9.07 ms</title>
+  <text class="label" x="24" y="682.5">Q39</text>
+  <line class="link" x1="99.1" y1="679.0" x2="157.0" y2="679.0" />
+  <circle class="sqlite" cx="157.0" cy="679.0" r="4" />
+  <path class="duckdb" d="M99.1 674.0l5 5l-5 5l-5 -5z" />
+  </g>
+  <g><title>clickbench Q40: SquishDB 214.03 ms, SQLite 787.83 ms, DuckDB 42.88 ms</title>
+  <text class="label" x="24" y="696.5">Q40</text>
+  <line class="link" x1="90.4" y1="693.0" x2="143.3" y2="693.0" />
+  <circle class="sqlite" cx="143.3" cy="693.0" r="4" />
+  <path class="duckdb" d="M90.4 688.0l5 5l-5 5l-5 -5z" />
+  </g>
+  <g><title>clickbench Q41: SquishDB 14.22 ms, SQLite 241.17 ms, DuckDB 3.16 ms</title>
+  <text class="label" x="24" y="710.5">Q41</text>
+  <line class="link" x1="92.3" y1="707.0" x2="171.1" y2="707.0" />
+  <circle class="sqlite" cx="171.1" cy="707.0" r="4" />
+  <path class="duckdb" d="M92.3 702.0l5 5l-5 5l-5 -5z" />
+  </g>
+  <g><title>clickbench Q42: SquishDB 14.95 ms, SQLite 251.17 ms, DuckDB 3.01 ms</title>
+  <text class="label" x="24" y="724.5">Q42</text>
+  <line class="link" x1="90.5" y1="721.0" x2="170.9" y2="721.0" />
+  <circle class="sqlite" cx="170.9" cy="721.0" r="4" />
+  <path class="duckdb" d="M90.5 716.0l5 5l-5 5l-5 -5z" />
+  </g>
+  <g><title>clickbench Q43: SquishDB 10.20 ms, SQLite 285.14 ms, DuckDB 3.20 ms</title>
+  <text class="label" x="24" y="738.5">Q43</text>
+  <line class="link" x1="98.6" y1="735.0" x2="180.2" y2="735.0" />
+  <circle class="sqlite" cx="180.2" cy="735.0" r="4" />
+  <path class="duckdb" d="M98.6 730.0l5 5l-5 5l-5 -5z" />
+  </g>
+  <text class="note" x="24" y="754">SquishDB cannot run 2: Q28, Q29</text>
+  <text class="axis" x="533.8" y="140" text-anchor="middle">0.1x</text>
+  <text class="axis" x="533.8" y="774" text-anchor="middle">0.1x</text>
+  <text class="axis" x="575.7" y="140" text-anchor="middle">1x</text>
+  <text class="axis" x="575.7" y="774" text-anchor="middle">1x</text>
+  <text class="axis" x="617.5" y="140" text-anchor="middle">10x</text>
+  <text class="axis" x="617.5" y="774" text-anchor="middle">10x</text>
+  <text class="axis" x="659.3" y="140" text-anchor="middle">100x</text>
+  <text class="axis" x="659.3" y="774" text-anchor="middle">100x</text>
+  <text class="axis" x="701.1" y="140" text-anchor="middle">1,000x</text>
+  <text class="axis" x="701.1" y="774" text-anchor="middle">1,000x</text>
+  <text class="sub" x="569.7" y="124" text-anchor="end">faster</text>
+  <text class="sub" x="581.7" y="124">slower than SquishDB</text>
+  <text class="head" x="304" y="160">flights, 336,776 real rows</text>
+  <line class="grid" x1="533.8" y1="168" x2="533.8" y2="266" />
+  <line class="own" x1="575.7" y1="168" x2="575.7" y2="266" />
+  <line class="grid" x1="617.5" y1="168" x2="617.5" y2="266" />
+  <line class="grid" x1="659.3" y1="168" x2="659.3" y2="266" />
+  <line class="grid" x1="701.1" y1="168" x2="701.1" y2="266" />
+  <g><title>flights full scan aggregate: SquishDB 5.04 ms, SQLite 33.98 ms, DuckDB 0.999 ms</title>
+  <text class="label" x="304" y="178.5">full scan aggregate</text>
+  <line class="link" x1="546.2" y1="175.0" x2="610.3" y2="175.0" />
+  <circle class="sqlite" cx="610.3" cy="175.0" r="4" />
+  <path class="duckdb" d="M546.2 170.0l5 5l-5 5l-5 -5z" />
+  </g>
+  <g><title>flights time range, 1/12 of the rows, &gt;= AND &lt;=: SquishDB 2.09 ms, SQLite 28.52 ms, DuckDB 1.10 ms</title>
+  <text class="label" x="304" y="192.5">time range, 1/12 of the rows, &gt;= AND &lt;=</text>
+  <line class="link" x1="563.9" y1="189.0" x2="623.1" y2="189.0" />
+  <circle class="sqlite" cx="623.1" cy="189.0" r="4" />
+  <path class="duckdb" d="M563.9 184.0l5 5l-5 5l-5 -5z" />
+  </g>
+  <g><title>flights the same time range, BETWEEN: SquishDB 2.09 ms, SQLite 26.96 ms, DuckDB 1.09 ms</title>
+  <text class="label" x="304" y="206.5">the same time range, BETWEEN</text>
+  <line class="link" x1="563.8" y1="203.0" x2="622.1" y2="203.0" />
+  <circle class="sqlite" cx="622.1" cy="203.0" r="4" />
+  <path class="duckdb" d="M563.8 198.0l5 5l-5 5l-5 -5z" />
+  </g>
+  <g><title>flights GROUP BY carrier: SquishDB 3.61 ms, SQLite 105.72 ms, DuckDB 1.56 ms</title>
+  <text class="label" x="304" y="220.5">GROUP BY carrier</text>
+  <line class="link" x1="560.5" y1="217.0" x2="637.0" y2="217.0" />
+  <circle class="sqlite" cx="637.0" cy="217.0" r="4" />
+  <path class="duckdb" d="M560.5 212.0l5 5l-5 5l-5 -5z" />
+  </g>
+  <g><title>flights GROUP BY tailnum: SquishDB 28.97 ms, SQLite 182.07 ms, DuckDB 2.87 ms</title>
+  <text class="label" x="304" y="234.5">GROUP BY tailnum</text>
+  <line class="link" x1="533.7" y1="231.0" x2="609.1" y2="231.0" />
+  <circle class="sqlite" cx="609.1" cy="231.0" r="4" />
+  <path class="duckdb" d="M533.7 226.0l5 5l-5 5l-5 -5z" />
+  </g>
+  <g><title>flights 86400 s time buckets: SquishDB 9.22 ms, SQLite 106.43 ms, DuckDB 3.68 ms</title>
+  <text class="label" x="304" y="248.5">86400 s time buckets</text>
+  <line class="link" x1="559.0" y1="245.0" x2="620.1" y2="245.0" />
+  <circle class="sqlite" cx="620.1" cy="245.0" r="4" />
+  <path class="duckdb" d="M559.0 240.0l5 5l-5 5l-5 -5z" />
+  </g>
+  <g><title>flights text equality on dest: SquishDB 4.31 ms, SQLite 24.18 ms, DuckDB 1.16 ms</title>
+  <text class="label" x="304" y="262.5">text equality on dest</text>
+  <line class="link" x1="551.8" y1="259.0" x2="607.0" y2="259.0" />
+  <circle class="sqlite" cx="607.0" cy="259.0" r="4" />
+  <path class="duckdb" d="M551.8 254.0l5 5l-5 5l-5 -5z" />
+  </g>
+  <text class="head" x="304" y="288">nyc-taxi, 2,964,624 real rows</text>
+  <line class="grid" x1="533.8" y1="296" x2="533.8" y2="394" />
+  <line class="own" x1="575.7" y1="296" x2="575.7" y2="394" />
+  <line class="grid" x1="617.5" y1="296" x2="617.5" y2="394" />
+  <line class="grid" x1="659.3" y1="296" x2="659.3" y2="394" />
+  <line class="grid" x1="701.1" y1="296" x2="701.1" y2="394" />
+  <g><title>nyc-taxi full scan aggregate: SquishDB 40.81 ms, SQLite 342.46 ms, DuckDB 5.28 ms</title>
+  <text class="label" x="304" y="306.5">full scan aggregate</text>
+  <line class="link" x1="538.5" y1="303.0" x2="614.3" y2="303.0" />
+  <circle class="sqlite" cx="614.3" cy="303.0" r="4" />
+  <path class="duckdb" d="M538.5 298.0l5 5l-5 5l-5 -5z" />
+  </g>
+  <g><title>nyc-taxi time range, 1/12 of the rows, &gt;= AND &lt;=: SquishDB 10.90 ms, SQLite 321.34 ms, DuckDB 2.05 ms</title>
+  <text class="label" x="304" y="320.5">time range, 1/12 of the rows, &gt;= AND &lt;=</text>
+  <line class="link" x1="545.3" y1="317.0" x2="637.1" y2="317.0" />
+  <circle class="sqlite" cx="637.1" cy="317.0" r="4" />
+  <path class="duckdb" d="M545.3 312.0l5 5l-5 5l-5 -5z" />
+  </g>
+  <g><title>nyc-taxi the same time range, BETWEEN: SquishDB 10.89 ms, SQLite 305.65 ms, DuckDB 2.07 ms</title>
+  <text class="label" x="304" y="334.5">the same time range, BETWEEN</text>
+  <line class="link" x1="545.5" y1="331.0" x2="636.2" y2="331.0" />
+  <circle class="sqlite" cx="636.2" cy="331.0" r="4" />
+  <path class="duckdb" d="M545.5 326.0l5 5l-5 5l-5 -5z" />
+  </g>
+  <g><title>nyc-taxi GROUP BY payment_type: SquishDB 31.42 ms, SQLite 1,091.10 ms, DuckDB 7.28 ms</title>
+  <text class="label" x="304" y="348.5">GROUP BY payment_type</text>
+  <line class="link" x1="549.1" y1="345.0" x2="640.1" y2="345.0" />
+  <circle class="sqlite" cx="640.1" cy="345.0" r="4" />
+  <path class="duckdb" d="M549.1 340.0l5 5l-5 5l-5 -5z" />
+  </g>
+  <g><title>nyc-taxi GROUP BY PULocationID: SquishDB 48.51 ms, SQLite 1,337.42 ms, DuckDB 11.59 ms</title>
+  <text class="label" x="304" y="362.5">GROUP BY PULocationID</text>
+  <line class="link" x1="549.7" y1="359.0" x2="635.9" y2="359.0" />
+  <circle class="sqlite" cx="635.9" cy="359.0" r="4" />
+  <path class="duckdb" d="M549.7 354.0l5 5l-5 5l-5 -5z" />
+  </g>
+  <g><title>nyc-taxi 3600 s time buckets: SquishDB 51.84 ms, SQLite 1,408.94 ms, DuckDB 19.47 ms</title>
+  <text class="label" x="304" y="376.5">3600 s time buckets</text>
+  <line class="link" x1="557.9" y1="373.0" x2="635.7" y2="373.0" />
+  <circle class="sqlite" cx="635.7" cy="373.0" r="4" />
+  <path class="duckdb" d="M557.9 368.0l5 5l-5 5l-5 -5z" />
+  </g>
+  <g><title>nyc-taxi text equality on store_and_fwd_flag: SquishDB 30.29 ms, SQLite 212.46 ms, DuckDB 4.98 ms</title>
+  <text class="label" x="304" y="390.5">text equality on store_and_fwd_flag</text>
+  <line class="link" x1="542.8" y1="387.0" x2="611.0" y2="387.0" />
+  <circle class="sqlite" cx="611.0" cy="387.0" r="4" />
+  <path class="duckdb" d="M542.8 382.0l5 5l-5 5l-5 -5z" />
+  </g>
+  <text class="head" x="304" y="416">gharchive, 286,864 real rows</text>
+  <line class="grid" x1="533.8" y1="424" x2="533.8" y2="536" />
+  <line class="own" x1="575.7" y1="424" x2="575.7" y2="536" />
+  <line class="grid" x1="617.5" y1="424" x2="617.5" y2="536" />
+  <line class="grid" x1="659.3" y1="424" x2="659.3" y2="536" />
+  <line class="grid" x1="701.1" y1="424" x2="701.1" y2="536" />
+  <g><title>gharchive count events and actors: SquishDB 10.79 ms, SQLite 87.06 ms, DuckDB 4.34 ms</title>
+  <text class="label" x="304" y="434.5">count events and actors</text>
+  <line class="link" x1="559.1" y1="431.0" x2="613.6" y2="431.0" />
+  <circle class="sqlite" cx="613.6" cy="431.0" r="4" />
+  <path class="duckdb" d="M559.1 426.0l5 5l-5 5l-5 -5z" />
+  </g>
+  <g><title>gharchive sum of pushed commits: SquishDB 4.00 ms, SQLite 23.95 ms, DuckDB 2.14 ms</title>
+  <text class="label" x="304" y="448.5">sum of pushed commits</text>
+  <line class="link" x1="564.3" y1="445.0" x2="608.2" y2="445.0" />
+  <circle class="sqlite" cx="608.2" cy="445.0" r="4" />
+  <path class="duckdb" d="M564.3 440.0l5 5l-5 5l-5 -5z" />
+  </g>
+  <g><title>gharchive repository name search: SquishDB 26.39 ms, SQLite 31.78 ms, DuckDB 11.31 ms</title>
+  <text class="label" x="304" y="462.5">repository name search</text>
+  <line class="link" x1="560.3" y1="459.0" x2="579.0" y2="459.0" />
+  <circle class="sqlite" cx="579.0" cy="459.0" r="4" />
+  <path class="duckdb" d="M560.3 454.0l5 5l-5 5l-5 -5z" />
+  </g>
+  <g><title>gharchive events by type: SquishDB 19.25 ms, SQLite 180.72 ms, DuckDB 11.84 ms</title>
+  <text class="label" x="304" y="476.5">events by type</text>
+  <line class="link" x1="566.8" y1="473.0" x2="616.3" y2="473.0" />
+  <circle class="sqlite" cx="616.3" cy="473.0" r="4" />
+  <path class="duckdb" d="M566.8 468.0l5 5l-5 5l-5 -5z" />
+  </g>
+  <g><title>gharchive pull request and issue actions: SquishDB 3.40 ms, SQLite 28.93 ms, DuckDB 2.74 ms</title>
+  <text class="label" x="304" y="490.5">pull request and issue actions</text>
+  <line class="link" x1="571.8" y1="487.0" x2="614.5" y2="487.0" />
+  <circle class="sqlite" cx="614.5" cy="487.0" r="4" />
+  <path class="duckdb" d="M571.8 482.0l5 5l-5 5l-5 -5z" />
+  </g>
+  <g><title>gharchive top repositories by events: SquishDB 50.67 ms, SQLite 143.20 ms, DuckDB 15.29 ms</title>
+  <text class="label" x="304" y="504.5">top repositories by events</text>
+  <line class="link" x1="553.9" y1="501.0" x2="594.5" y2="501.0" />
+  <circle class="sqlite" cx="594.5" cy="501.0" r="4" />
+  <path class="duckdb" d="M553.9 496.0l5 5l-5 5l-5 -5z" />
+  </g>
+  <g><title>gharchive top repositories by stars: SquishDB 17.48 ms, SQLite 19.90 ms, DuckDB 6.83 ms</title>
+  <text class="label" x="304" y="518.5">top repositories by stars</text>
+  <line class="link" x1="558.6" y1="515.0" x2="578.0" y2="515.0" />
+  <circle class="sqlite" cx="578.0" cy="515.0" r="4" />
+  <path class="duckdb" d="M558.6 510.0l5 5l-5 5l-5 -5z" />
+  </g>
+  <g><title>gharchive events per minute: SquishDB 3.67 ms, SQLite 83.11 ms, DuckDB 2.37 ms</title>
+  <text class="label" x="304" y="532.5">events per minute</text>
+  <line class="link" x1="567.7" y1="529.0" x2="632.3" y2="529.0" />
+  <circle class="sqlite" cx="632.3" cy="529.0" r="4" />
+  <path class="duckdb" d="M567.7 524.0l5 5l-5 5l-5 -5z" />
+  </g>
+  <text class="head" x="304" y="558">tpch, 866,602 generated rows</text>
+  <line class="grid" x1="533.8" y1="566" x2="533.8" y2="720" />
+  <line class="own" x1="575.7" y1="566" x2="575.7" y2="720" />
+  <line class="grid" x1="617.5" y1="566" x2="617.5" y2="720" />
+  <line class="grid" x1="659.3" y1="566" x2="659.3" y2="720" />
+  <line class="grid" x1="701.1" y1="566" x2="701.1" y2="720" />
+  <g><title>tpch Q1: SquishDB 65.05 ms, SQLite 596.31 ms, DuckDB 8.57 ms</title>
+  <text class="label" x="304" y="576.5">Q1</text>
+  <line class="link" x1="538.8" y1="573.0" x2="615.9" y2="573.0" />
+  <circle class="sqlite" cx="615.9" cy="573.0" r="4" />
+  <path class="duckdb" d="M538.8 568.0l5 5l-5 5l-5 -5z" />
+  </g>
+  <g><title>tpch Q3: SquishDB 128.71 ms, SQLite 279.48 ms, DuckDB 12.17 ms</title>
+  <text class="label" x="304" y="590.5">Q3</text>
+  <line class="link" x1="532.8" y1="587.0" x2="589.7" y2="587.0" />
+  <circle class="sqlite" cx="589.7" cy="587.0" r="4" />
+  <path class="duckdb" d="M532.8 582.0l5 5l-5 5l-5 -5z" />
+  </g>
+  <g><title>tpch Q5: SquishDB 247.29 ms, SQLite 10,881.97 ms, DuckDB 12.98 ms</title>
+  <text class="label" x="304" y="604.5">Q5</text>
+  <line class="link" x1="522.1" y1="601.0" x2="644.4" y2="601.0" />
+  <circle class="sqlite" cx="644.4" cy="601.0" r="4" />
+  <path class="duckdb" d="M522.1 596.0l5 5l-5 5l-5 -5z" />
+  </g>
+  <g><title>tpch Q6: SquishDB 24.15 ms, SQLite 58.05 ms, DuckDB 2.63 ms</title>
+  <text class="label" x="304" y="618.5">Q6</text>
+  <line class="link" x1="535.4" y1="615.0" x2="591.6" y2="615.0" />
+  <circle class="sqlite" cx="591.6" cy="615.0" r="4" />
+  <path class="duckdb" d="M535.4 610.0l5 5l-5 5l-5 -5z" />
+  </g>
+  <g><title>tpch Q10: SquishDB 107.90 ms, SQLite 118.38 ms, DuckDB 11.95 ms</title>
+  <text class="label" x="304" y="632.5">Q10</text>
+  <line class="link" x1="535.7" y1="629.0" x2="577.3" y2="629.0" />
+  <circle class="sqlite" cx="577.3" cy="629.0" r="4" />
+  <path class="duckdb" d="M535.7 624.0l5 5l-5 5l-5 -5z" />
+  </g>
+  <g><title>tpch Q12: SquishDB 73.49 ms, SQLite 132.00 ms, DuckDB 6.01 ms</title>
+  <text class="label" x="304" y="646.5">Q12</text>
+  <line class="link" x1="530.2" y1="643.0" x2="586.3" y2="643.0" />
+  <circle class="sqlite" cx="586.3" cy="643.0" r="4" />
+  <path class="duckdb" d="M530.2 638.0l5 5l-5 5l-5 -5z" />
+  </g>
+  <g><title>tpch Q13: SquishDB 209.97 ms, SQLite 496.60 ms, DuckDB 22.94 ms</title>
+  <text class="label" x="304" y="660.5">Q13</text>
+  <line class="link" x1="535.4" y1="657.0" x2="591.3" y2="657.0" />
+  <circle class="sqlite" cx="591.3" cy="657.0" r="4" />
+  <path class="duckdb" d="M535.4 652.0l5 5l-5 5l-5 -5z" />
+  </g>
+  <g><title>tpch Q14: SquishDB 33.11 ms, SQLite 65.72 ms, DuckDB 4.72 ms</title>
+  <text class="label" x="304" y="674.5">Q14</text>
+  <line class="link" x1="540.3" y1="671.0" x2="588.1" y2="671.0" />
+  <circle class="sqlite" cx="588.1" cy="671.0" r="4" />
+  <path class="duckdb" d="M540.3 666.0l5 5l-5 5l-5 -5z" />
+  </g>
+  <g><title>tpch Q16: SquishDB 65.08 ms, SQLite 45.25 ms, DuckDB 8.14 ms</title>
+  <text class="label" x="304" y="688.5">Q16</text>
+  <line class="link" x1="537.9" y1="685.0" x2="575.7" y2="685.0" />
+  <circle class="sqlite" cx="569.1" cy="685.0" r="4" />
+  <path class="duckdb" d="M537.9 680.0l5 5l-5 5l-5 -5z" />
+  <text class="note" x="583.7" y="688.5">SQLite is faster</text>
+  </g>
+  <g><title>tpch Q18: SquishDB 214.08 ms, SQLite 447.46 ms, DuckDB 12.19 ms</title>
+  <text class="label" x="304" y="702.5">Q18</text>
+  <line class="link" x1="523.6" y1="699.0" x2="589.0" y2="699.0" />
+  <circle class="sqlite" cx="589.0" cy="699.0" r="4" />
+  <path class="duckdb" d="M523.6 694.0l5 5l-5 5l-5 -5z" />
+  </g>
+  <g><title>tpch Q19: SquishDB 51.85 ms, SQLite 90.09 ms, DuckDB 5.51 ms</title>
+  <text class="label" x="304" y="716.5">Q19</text>
+  <line class="link" x1="534.9" y1="713.0" x2="585.7" y2="713.0" />
+  <circle class="sqlite" cx="585.7" cy="713.0" r="4" />
+  <path class="duckdb" d="M534.9 708.0l5 5l-5 5l-5 -5z" />
+  </g>
+  <text class="note" x="304" y="732">SquishDB cannot run 11: Q2, Q4, Q7, Q8, Q9, Q11, Q15, Q17, Q20, Q21, Q22</text>
+  <text class="sub" x="24" y="796">Medians on a warm connection. Measured at commit ba7e928, after v0.6.0-alpha.1.</text>
+</svg>

@@ -1,6 +1,6 @@
 name: Real workloads
 
-# Measures the presets of benchmarks/real_world.py and keeps each report as an artifact.
+# Measures the main benchmark and the presets of benchmarks/real_world.py, and keeps each report as an artifact.
 # docs/BENCHMARKS.md describes how to publish them.
 on:
   workflow_dispatch:
@@ -12,6 +12,51 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  main-benchmark:
+    name: Measure the main benchmark
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install pyarrow
+        run: python3 -m pip install pyarrow==27.0.0
+
+      - name: Build release CLI and library
+        run: cargo build --release --locked
+
+      # Publish run 1, whatever the numbers are. Run 2 only shows how much they vary on this runner.
+      - name: Measure twice
+        run: |
+          mkdir reports
+          { lscpu; free -h; findmnt --target .; lsblk; } > reports/machine.txt
+          for run in 1 2; do
+            python3 benchmarks/compare_sqlite.py balanced
+            python3 benchmarks/compare_industry.py
+            python3 benchmarks/bench_v2.py
+            python3 benchmarks/update_charts.py --measure-throughput
+            mkdir "reports/run-$run"
+            mv benchmarks/*_results.json "reports/run-$run/"
+            # update_charts.py rewrites tracked files. Run 2 must start without uncommitted changes.
+            git checkout -- .
+          done
+
+      - name: Upload reports
+        uses: actions/upload-artifact@v4
+        with:
+          name: main-benchmark
+          path: reports
+          if-no-files-found: error
+
   measure:
     name: Measure ${{ matrix.preset }}
     runs-on: ubuntu-latest

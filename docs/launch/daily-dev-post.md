@@ -1,6 +1,6 @@
 # daily.dev launch kit for SquishDB v0.5.0-alpha.3
 
-Everything in this file is ready to copy and paste into daily.dev once `main` and the `v0.5.0-alpha.3` tag are pushed to GitHub.
+Everything in this file was written for `v0.5.0-alpha.3`, and its numbers were measured on that release. The PNG files in `docs/assets/` now show `main` after `v0.6.0-alpha.1`, at the commit named in each image. Update the text from the [README](../../README.md#benchmarks) before you post it with those images.
 
 ## Pre-post checklist
 
@@ -11,8 +11,8 @@ Everything in this file is ready to copy and paste into daily.dev once `main` an
 ## Visual assets (PNG, ready for daily.dev upload)
 
 - Cover image (1280x640 px, PNG, < 200 KB): `docs/assets/social-preview.png`
-- Storage benchmark chart (1520x800 px, 2x PNG): `docs/assets/storage-comparison.png`
-- Query speed and throughput chart (1520x710 px, 2x PNG): `docs/assets/speed-comparison.png`
+- Storage benchmark chart (1520x1000 px, 2x PNG): `docs/assets/storage-comparison.png`
+- Query speed and throughput chart (1520x750 px, 2x PNG): `docs/assets/speed-comparison.png`
 
 ## Recommended Squads and tags
 
