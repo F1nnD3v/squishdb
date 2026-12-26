@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 
+use crate::buffers::{Buffers, Reuse, NO_BUFFERS};
 use crate::types::{
     read_exact, read_slice, read_u8, read_uvarint, read_zigzag_varint, write_uvarint,
     write_zigzag_varint, zigzag_decode, zigzag_encode, ColumnType, Error, Result, Value,
@@ -151,27 +152,37 @@ fn load_tail(bytes: &[u8]) -> u64 {
 }
 
 pub fn bitpack_decode(buf: &[u8], pos: &mut usize, count: usize, bit_width: u8) -> Result<Vec<u64>> {
+    unpack(buf, pos, count, bit_width, || Vec::with_capacity(count), |v| v)
+}
+
+/// Unpacks `count` values and maps each of them, so that a column needs one pass and one buffer.
+/// Appends them to `out`, which is made after the length of the input is checked.
+fn unpack<T>(
+    buf: &[u8],
+    pos: &mut usize,
+    count: usize,
+    bit_width: u8,
+    out: impl FnOnce() -> Vec<T>,
+    mut map: impl FnMut(u64) -> T,
+) -> Result<Vec<T>> {
     if bit_width > 64 {
         return Err(Error::Corruption(format!(
             "Invalid bitpack width: {}",
             bit_width
         )));
     }
-    if count == 0 {
-        return Ok(Vec::new());
-    }
     if bit_width == 0 {
-        return Ok(vec![0u64; count]);
+        let mut out = out();
+        out.extend((0..count).map(|_| map(0)));
+        return Ok(out);
     }
     if bit_width == 64 {
         let total_bytes = count
             .checked_mul(8)
             .ok_or_else(|| Error::Corruption("Bitpack 64-bit byte count overflow".into()))?;
         let raw = read_slice(buf, pos, total_bytes)?;
-        let mut out = Vec::with_capacity(count);
-        for chunk in raw.chunks_exact(8) {
-            out.push(u64::from_le_bytes(chunk.try_into().unwrap()));
-        }
+        let mut out = out();
+        out.extend(raw.chunks_exact(8).map(|b| map(u64::from_le_bytes(b.try_into().unwrap()))));
         return Ok(out);
     }
     let bw = bit_width as usize;
@@ -181,7 +192,7 @@ pub fn bitpack_decode(buf: &[u8], pos: &mut usize, count: usize, bit_width: u8) 
     let raw = read_slice(buf, pos, total_bits.div_ceil(8))?;
 
     let mask = (1u64 << bw) - 1;
-    let mut out = Vec::with_capacity(count);
+    let mut out = out();
     out.extend((0..count).map(|i| {
         let bit = i * bw;
         let (at, shift) = (bit >> 3, bit & 7);
@@ -194,7 +205,7 @@ pub fn bitpack_decode(buf: &[u8], pos: &mut usize, count: usize, bit_width: u8) 
             // The value can end in a ninth byte. Two shifts, because `<< 64` overflows.
             v |= raw.get(at + 8).map_or(0, |&b| (b as u64) << 1 << (63 - shift));
         }
-        v & mask
+        map(v & mask)
     }));
     Ok(out)
 }
@@ -408,6 +419,19 @@ pub fn encode_i64_stream(vals: &[i64], out: &mut Vec<u8>) -> IntCodec {
 }
 
 pub fn decode_i64_stream(buf: &[u8], pos: &mut usize, count: usize) -> Result<Vec<i64>> {
+    decode_ints(buf, pos, count, &NO_BUFFERS, false, |v| v)
+}
+
+/// Decodes an integer stream and maps each value. A dictionary maps its entries instead, and a
+/// `costly` map also runs only once per value if the values are in a small range.
+fn decode_ints<T: Reuse>(
+    buf: &[u8],
+    pos: &mut usize,
+    count: usize,
+    buffers: &Buffers,
+    costly: bool,
+    map: impl Fn(i64) -> T,
+) -> Result<Vec<T>> {
     let tag = read_u8(buf, pos)?;
     if count == 0 {
         return Ok(Vec::new());
@@ -416,44 +440,45 @@ pub fn decode_i64_stream(buf: &[u8], pos: &mut usize, count: usize) -> Result<Ve
         0 => {
             // Constant
             let v = read_zigzag_varint(buf, pos)?;
-            Ok(vec![v; count])
+            Ok(buffers.collect((0..count).map(|_| map(v))))
         }
         1 => {
             // ForBitpack
             let min_v = read_zigzag_varint(buf, pos)?;
             let bw = read_u8(buf, pos)?;
-            let offsets = bitpack_decode(buf, pos, count, bw)?;
-            Ok(offsets
-                .into_iter()
-                .map(|o| (min_v as u64).wrapping_add(o) as i64)
-                .collect())
+            let value = |o: u64| map((min_v as u64).wrapping_add(o) as i64);
+            if costly && bw <= 8 && count >= 1024 {
+                let table: Vec<T> = (0..1 << bw).map(value).collect();
+                return unpack(buf, pos, count, bw, || buffers.take(count), |o| table[o as usize]);
+            }
+            unpack(buf, pos, count, bw, || buffers.take(count), value)
         }
         2 => {
             // DeltaBitpack
             let first = read_zigzag_varint(buf, pos)?;
             let bw = read_u8(buf, pos)?;
-            let zdeltas = bitpack_decode(buf, pos, count - 1, bw)?;
-            let mut out = Vec::with_capacity(count);
-            out.push(first);
+            let out = || {
+                let mut out = buffers.take(count);
+                out.push(map(first));
+                out
+            };
             let mut cur = first as u64;
-            for z in zdeltas {
-                let d = zigzag_decode(z);
-                cur = cur.wrapping_add(d as u64);
-                out.push(cur as i64);
-            }
-            Ok(out)
+            unpack(buf, pos, count - 1, bw, out, |z| {
+                cur = cur.wrapping_add(zigzag_decode(z) as u64);
+                map(cur as i64)
+            })
         }
         3 => {
             // DeltaVarint
             let first = read_zigzag_varint(buf, pos)?;
-            let mut out = Vec::with_capacity(count);
-            out.push(first);
+            let mut out = buffers.take(count);
+            out.push(map(first));
             let mut cur = first as u64;
             for _ in 1..count {
                 let z = read_uvarint(buf, pos)?;
                 let d = zigzag_decode(z);
                 cur = cur.wrapping_add(d as u64);
-                out.push(cur as i64);
+                out.push(map(cur as i64));
             }
             Ok(out)
         }
@@ -463,7 +488,7 @@ pub fn decode_i64_stream(buf: &[u8], pos: &mut usize, count: usize) -> Result<Ve
             if num_runs > buf.len().saturating_sub(*pos) {
                 return Err(Error::Corruption("RLE int run count exceeds remaining bytes".into()));
             }
-            let mut out = Vec::with_capacity(count);
+            let mut out = buffers.take(count);
             for _ in 0..num_runs {
                 let v = read_zigzag_varint(buf, pos)?;
                 let r_u64 = read_uvarint(buf, pos)?;
@@ -475,7 +500,7 @@ pub fn decode_i64_stream(buf: &[u8], pos: &mut usize, count: usize) -> Result<Ve
                     )));
                 }
                 let r = r_u64 as usize;
-                out.resize(out.len() + r, v);
+                out.resize(out.len() + r, map(v));
             }
             if out.len() != count {
                 return Err(Error::Corruption(format!(
@@ -495,25 +520,31 @@ pub fn decode_i64_stream(buf: &[u8], pos: &mut usize, count: usize) -> Result<Ve
             }
             let mut dict = Vec::with_capacity(dict_len);
             for _ in 0..dict_len {
-                dict.push(read_zigzag_varint(buf, pos)?);
+                dict.push(map(read_zigzag_varint(buf, pos)?));
             }
             let bw = read_u8(buf, pos)?;
-            let indices = bitpack_decode(buf, pos, count, bw)?;
-            let mut out = Vec::with_capacity(count);
-            for idx in indices {
-                let v = *dict.get(idx as usize).ok_or_else(|| {
-                    Error::Corruption(format!("Int dictionary index out of bounds: {}", idx))
-                })?;
-                out.push(v);
+            let Some(&first) = dict.first() else {
+                return Err(Error::Corruption("Int dictionary is empty".into()));
+            };
+            let mut bad = None;
+            let out = unpack(buf, pos, count, bw, || buffers.take(count), |idx| match dict.get(idx as usize) {
+                Some(&v) => v,
+                None => {
+                    bad.get_or_insert(idx);
+                    first
+                }
+            })?;
+            if let Some(idx) = bad {
+                return Err(Error::Corruption(format!("Int dictionary index out of bounds: {}", idx)));
             }
             Ok(out)
         }
         6 => {
             // Raw
-            let mut out = Vec::with_capacity(count);
+            let mut out = buffers.take(count);
             for _ in 0..count {
                 let b = read_exact::<8>(buf, pos)?;
-                out.push(i64::from_le_bytes(b));
+                out.push(map(i64::from_le_bytes(b)));
             }
             Ok(out)
         }
@@ -639,7 +670,7 @@ fn encode_f64_stream(vals: &[f64], out: &mut Vec<u8>) {
     }
 }
 
-fn decode_f64_stream(buf: &[u8], pos: &mut usize, count: usize) -> Result<Vec<f64>> {
+fn decode_f64_stream(buf: &[u8], pos: &mut usize, count: usize, buffers: &Buffers) -> Result<Vec<f64>> {
     let tag = read_u8(buf, pos)?;
     if count == 0 {
         return Ok(Vec::new());
@@ -647,7 +678,7 @@ fn decode_f64_stream(buf: &[u8], pos: &mut usize, count: usize) -> Result<Vec<f6
     match tag {
         0 => {
             let bits = u64::from_le_bytes(read_exact::<8>(buf, pos)?);
-            Ok(vec![f64::from_bits(bits); count])
+            Ok(buffers.collect((0..count).map(|_| f64::from_bits(bits))))
         }
         1 => {
             let pow = read_u8(buf, pos)?;
@@ -658,8 +689,7 @@ fn decode_f64_stream(buf: &[u8], pos: &mut usize, count: usize) -> Result<Vec<f6
                 )));
             }
             let scale = 10f64.powi(pow as i32);
-            let ints = decode_i64_stream(buf, pos, count)?;
-            Ok(ints.into_iter().map(|iv| (iv as f64) / scale).collect())
+            decode_ints(buf, pos, count, buffers, true, |iv| (iv as f64) / scale)
         }
         2 => {
             let total_bytes = count
@@ -668,12 +698,12 @@ fn decode_f64_stream(buf: &[u8], pos: &mut usize, count: usize) -> Result<Vec<f6
             let raw = read_slice(buf, pos, total_bytes)?;
             // Slices of a known length need no bounds check per byte.
             let lanes: [&[u8]; 8] = std::array::from_fn(|lane| &raw[lane * count..][..count]);
-            Ok((0..count)
-                .map(|i| f64::from_le_bytes(std::array::from_fn(|lane| lanes[lane][i])))
-                .collect())
+            let mut out = buffers.take(count);
+            out.extend((0..count).map(|i| f64::from_le_bytes(std::array::from_fn(|lane| lanes[lane][i]))));
+            Ok(out)
         }
         3 => {
-            let mut out = Vec::with_capacity(count);
+            let mut out = buffers.take(count);
             for _ in 0..count {
                 let bits = u64::from_le_bytes(read_exact::<8>(buf, pos)?);
                 out.push(f64::from_bits(bits));
@@ -1050,7 +1080,7 @@ pub fn decode_column(
             }
         }
         ColumnType::Real => {
-            let reals = decode_f64_stream(buf, pos, non_null)?;
+            let reals = decode_f64_stream(buf, pos, non_null, &NO_BUFFERS)?;
             let mut it = reals.into_iter();
             for is_valid in valid {
                 if is_valid {
@@ -1134,6 +1164,14 @@ pub(crate) fn column_codec(
     Ok((Some(tag), name))
 }
 
+/// Puts the values at the rows that have one, and zeros at the others.
+fn spread<T: Reuse + Default>(values: Vec<T>, valid: &[bool], buffers: &Buffers) -> Vec<T> {
+    let mut next = values.iter();
+    let out = buffers.collect(valid.iter().map(|&ok| if ok { *next.next().unwrap() } else { T::default() }));
+    buffers.give(values);
+    out
+}
+
 /// Fast zero-boxing typed columnar decoder directly into `ColumnVector`!
 /// - Preserves dictionary encoding (`ColumnVector::DictText`) with ZERO per-row String cloning!
 /// - Decodes `Int64` and `Float64` directly into tight contiguous Vecs without `Value` boxing!
@@ -1142,6 +1180,17 @@ pub fn decode_column_vector(
     buf: &[u8],
     pos: &mut usize,
     row_count: usize,
+) -> Result<ColumnVector> {
+    decode_column_with(col_type, buf, pos, row_count, &NO_BUFFERS)
+}
+
+/// `decode_column_vector` with buffers of earlier columns.
+pub(crate) fn decode_column_with(
+    col_type: ColumnType,
+    buf: &[u8],
+    pos: &mut usize,
+    row_count: usize,
+    buffers: &Buffers,
 ) -> Result<ColumnVector> {
     let mode = read_u8(buf, pos)?;
     let (valid_opt, non_null): (Option<Vec<bool>>, usize) = match mode {
@@ -1188,7 +1237,7 @@ pub fn decode_column_vector(
 
     match col_type {
         ColumnType::Integer => {
-            let ints = decode_i64_stream(buf, pos, non_null)?;
+            let ints = decode_ints(buf, pos, non_null, buffers, false, |v| v)?;
             if valid_opt.is_none() {
                 Ok(ColumnVector::Int64 {
                     data: ints,
@@ -1196,13 +1245,7 @@ pub fn decode_column_vector(
                 })
             } else {
                 let bm = valid_opt.unwrap();
-                let mut data = vec![0i64; row_count];
-                let mut it = ints.into_iter();
-                for i in 0..row_count {
-                    if bm[i] {
-                        data[i] = it.next().unwrap();
-                    }
-                }
+                let data = spread(ints, &bm, buffers);
                 Ok(ColumnVector::Int64 {
                     data,
                     valid: Some(bm),
@@ -1210,7 +1253,7 @@ pub fn decode_column_vector(
             }
         }
         ColumnType::Real => {
-            let reals = decode_f64_stream(buf, pos, non_null)?;
+            let reals = decode_f64_stream(buf, pos, non_null, buffers)?;
             if valid_opt.is_none() {
                 Ok(ColumnVector::Float64 {
                     data: reals,
@@ -1218,13 +1261,7 @@ pub fn decode_column_vector(
                 })
             } else {
                 let bm = valid_opt.unwrap();
-                let mut data = vec![0.0f64; row_count];
-                let mut it = reals.into_iter();
-                for i in 0..row_count {
-                    if bm[i] {
-                        data[i] = it.next().unwrap();
-                    }
-                }
+                let data = spread(reals, &bm, buffers);
                 Ok(ColumnVector::Float64 {
                     data,
                     valid: Some(bm),
@@ -1292,30 +1329,13 @@ pub fn decode_column_vector(
                         }
                     }
                     let dict = TextBuffer::from_raw_parts(dict_str, offsets);
-                    let indices = decode_i64_stream(buf, pos, non_null)?;
-                    let mut codes = vec![0u32; row_count];
-                    if let Some(ref bm) = valid_opt {
-                        let mut it = indices.into_iter();
-                        for (i, &is_valid) in bm.iter().enumerate() {
-                            if is_valid {
-                                let raw_idx = it.next().unwrap();
-                                let idx = usize::try_from(raw_idx)
-                                    .map_err(|_| Error::Corruption("Dict idx out of bounds".into()))?;
-                                if idx >= dict_len {
-                                    return Err(Error::Corruption("Dict idx out of bounds".into()));
-                                }
-                                codes[i] = idx as u32;
-                            }
-                        }
-                    } else {
-                        for (i, raw_idx) in indices.into_iter().enumerate() {
-                            let u = usize::try_from(raw_idx)
-                                .map_err(|_| Error::Corruption("Dict idx out of bounds".into()))?;
-                            if u >= dict_len {
-                                return Err(Error::Corruption("Dict idx out of bounds".into()));
-                            }
-                            codes[i] = u as u32;
-                        }
+                    let code = |v| u32::try_from(v).unwrap_or(u32::MAX);
+                    let mut codes = decode_ints(buf, pos, non_null, buffers, false, code)?;
+                    if codes.iter().any(|&code| code as usize >= dict_len) {
+                        return Err(Error::Corruption("Dict idx out of bounds".into()));
+                    }
+                    if let Some(bm) = &valid_opt {
+                        codes = spread(codes, bm, buffers);
                     }
                     Ok(ColumnVector::DictText {
                         dict,
@@ -1397,5 +1417,171 @@ pub fn decode_column_vector(
                 })
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A scaled stream maps its integers while it reads them. It must give the bits that a division
+    /// of the decoded integers gives, end at the same byte and fail in the same cases.
+    #[test]
+    fn scaled_decimals_match_divided_integers() {
+        let packed = |tag: u8, head: &[i64], width: u8, count: usize, limit: u64| {
+            let mut out = vec![tag];
+            if tag == IntCodec::Dictionary as u8 {
+                write_uvarint(head.len() as u64, &mut out);
+            }
+            head.iter().for_each(|&v| write_zigzag_varint(v, &mut out));
+            out.push(width);
+            let mask = if width == 64 { u64::MAX } else { (1 << width) - 1 };
+            let offsets: Vec<u64> =
+                (0..count as u64).map(|i| (i.wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(29) & mask) % limit).collect();
+            bitpack_encode(&offsets, width, &mut out);
+            out
+        };
+        let mut streams = Vec::new();
+        for count in [1, 7, 1023, 1024, 3000] {
+            for width in 0..=64 {
+                for min in [0, -7, i64::MIN, i64::MAX] {
+                    streams.push((packed(1, &[min], width, count, u64::MAX), count, true));
+                }
+            }
+            for width in 1..=12 {
+                let dict: Vec<i64> = (0..1i64 << (width - 1)).map(|v| v * 7919 - 1000).collect();
+                streams.push((packed(5, &dict, width, count, dict.len() as u64), count, true));
+                // The last entry is missing.
+                let short = &dict[..dict.len() - 1];
+                streams.push((packed(5, short, width, count, dict.len() as u64), count, false));
+            }
+            for vals in [vec![5; count], (0..count as i64).collect(), (0..count as i64).map(|v| v / 40).collect()] {
+                let mut out = Vec::new();
+                encode_i64_stream(&vals, &mut out);
+                streams.push((out, count, true));
+            }
+        }
+        let mut failed = 0;
+        for (ints, count, valid) in streams {
+            for pow in [0u8, 2, 18] {
+                let mut scaled = vec![RealCodec::ScaledDecimal as u8, pow];
+                scaled.extend_from_slice(&ints);
+                scaled.push(0xff);
+                for end in [scaled.len(), scaled.len() - 2] {
+                    let (mut at, mut int_at) = (0, 2);
+                    let found = decode_f64_stream(&scaled[..end], &mut at, count, &NO_BUFFERS);
+                    match decode_i64_stream(&scaled[..end], &mut int_at, count) {
+                        Ok(ints) => {
+                            let bits = |v: &f64| v.to_bits();
+                            let expected: Vec<u64> = ints.iter().map(|&v| (v as f64 / 10f64.powi(pow as i32)).to_bits()).collect();
+                            assert_eq!(found.unwrap().iter().map(bits).collect::<Vec<_>>(), expected);
+                            assert_eq!(at, int_at);
+                        }
+                        Err(e) => {
+                            assert!(!valid || end < scaled.len(), "{e}");
+                            assert_eq!(found.unwrap_err().to_string(), e.to_string());
+                            failed += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(failed > 1000, "{failed}");
+    }
+
+    #[test]
+    fn packed_integers_keep_their_values() {
+        for width in 0..=64u32 {
+            let mask = if width == 64 { u64::MAX } else { (1 << width) - 1 };
+            let offsets: Vec<u64> = (0..1500u64).map(|i| i.wrapping_mul(0x9e37_79b9_7f4a_7c15) & mask).collect();
+            let mut stream = vec![IntCodec::ForBitpack as u8];
+            write_zigzag_varint(-3, &mut stream);
+            stream.push(width as u8);
+            bitpack_encode(&offsets, width as u8, &mut stream);
+            let expected: Vec<i64> = offsets.iter().map(|&o| (o as i64).wrapping_sub(3)).collect();
+            assert_eq!(decode_i64_stream(&stream, &mut 0, 1500).unwrap(), expected, "width {width}");
+        }
+        let n = 0..1500i64;
+        let columns: [Vec<i64>; 7] = [
+            vec![-9; 1500],
+            n.clone().map(|i| i * 7919 % 1000).collect(),
+            n.clone().map(|i| i * 3 + i % 2).collect(),
+            n.clone().map(|i| if i % 97 == 0 { i << 40 } else { i }).collect(),
+            n.clone().map(|i| i / 300 * 1_000_003).collect(),
+            n.clone().map(|i| (i * 7919 % 5) << 50).collect(),
+            n.map(|i| (i * i).wrapping_mul(0x1e37_79b9_7f4a_7c15)).collect(),
+        ];
+        let codecs = columns.map(|vals| {
+            let mut stream = Vec::new();
+            let codec = encode_i64_stream(&vals, &mut stream);
+            assert_eq!(decode_i64_stream(&stream, &mut 0, vals.len()).unwrap(), vals, "{codec:?}");
+            codec as u8
+        });
+        assert_eq!(codecs, [0, 1, 2, 3, 4, 5, 6]);
+        // Index 2 of a dictionary with two entries.
+        let mut stream = vec![IntCodec::Dictionary as u8];
+        write_uvarint(2, &mut stream);
+        write_zigzag_varint(10, &mut stream);
+        write_zigzag_varint(-20, &mut stream);
+        stream.push(2);
+        let packed = stream.len();
+        bitpack_encode(&[0, 1, 1, 0], 2, &mut stream);
+        assert_eq!(decode_i64_stream(&stream, &mut 0, 4).unwrap(), [10, -20, -20, 10]);
+        stream.truncate(packed);
+        bitpack_encode(&[0, 2, 3, 1], 2, &mut stream);
+        let error = decode_i64_stream(&stream, &mut 0, 4).unwrap_err().to_string();
+        assert!(error.contains("out of bounds: 2"), "{error}");
+        assert!(decode_i64_stream(&[IntCodec::Dictionary as u8, 0, 1, 0], &mut 0, 4).is_err());
+    }
+
+    /// Columns that take over the buffers of others have the same values, and zeros in NULL slots.
+    #[test]
+    fn reused_buffers_do_not_change_a_column() {
+        let buffers = Buffers::new(1 << 20);
+        let n = 5000usize;
+        let value: [(ColumnType, fn(usize) -> Value); 8] = [
+            (ColumnType::Integer, |i| Value::Integer(i as i64 * 7919 % 1000 + 5)),
+            (ColumnType::Integer, |_| Value::Integer(9)),
+            (ColumnType::Integer, |i| Value::Integer(i as i64 * 3 + i as i64 % 2)),
+            (ColumnType::Integer, |i| Value::Integer((i as i64).wrapping_mul(0x1e37_79b9_7f4a_7c15))),
+            (ColumnType::Real, |i| Value::Real((i * 7919 % 1000) as f64 / 100.0)),
+            (ColumnType::Real, |i| Value::Real(if i % 9 == 0 { f64::NAN } else { -1.0 / i as f64 })),
+            (ColumnType::Real, |_| Value::Real(-0.0)),
+            (ColumnType::Text, |i| Value::Text(format!("t{}", i * i % 7))),
+        ];
+        let null: [fn(usize) -> bool; 5] =
+            [|_| false, |i| i % 3 == 1, |i| i < 4990, |i| i > 0, |_| true];
+        for round in 0..3 {
+            for (k, (col_type, value)) in value.into_iter().enumerate() {
+                for (m, null) in null.into_iter().enumerate() {
+                    let len = if (k + m + round) % 4 == 0 { n / 3 } else { n };
+                    let values: Vec<Value> = (0..len).map(|i| if null(i) { Value::Null } else { value(i) }).collect();
+                    let mut stream = Vec::new();
+                    encode_column(col_type, &values, &mut stream).unwrap();
+                    let column = decode_column_with(col_type, &stream, &mut 0, len, &buffers).unwrap();
+                    for (row, value) in values.iter().enumerate() {
+                        assert_eq!(format!("{:?}", column.get_value(row)), format!("{value:?}"), "column {k}, NULLs {m}, row {row}");
+                        if matches!(value, Value::Null) {
+                            match &column {
+                                ColumnVector::Int64 { data, .. } => assert_eq!(data[row], 0),
+                                ColumnVector::Float64 { data, .. } => assert_eq!(data[row].to_bits(), 0),
+                                ColumnVector::DictText { codes, .. } => assert_eq!(codes[row], 0),
+                                _ => {}
+                            }
+                        }
+                    }
+                    buffers.give_columns([Some(column)]);
+                }
+            }
+        }
+
+        // Three texts need two bits, so an index of 3 fits and has no text.
+        let values: Vec<Value> = (0..n).map(|i| Value::Text(format!("text {}", i * 7919 % 3))).collect();
+        let mut stream = Vec::new();
+        encode_column(ColumnType::Text, &values, &mut stream).unwrap();
+        assert!(matches!(decode_column_vector(ColumnType::Text, &stream, &mut 0, n), Ok(ColumnVector::DictText { .. })));
+        *stream.last_mut().unwrap() = 0xff;
+        let error = decode_column_with(ColumnType::Text, &stream, &mut 0, n, &buffers).err().expect("a wrong index");
+        assert!(error.to_string().contains("Dict idx out of bounds"), "{error}");
     }
 }

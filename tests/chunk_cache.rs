@@ -137,3 +137,29 @@ fn another_handle_may_replace_the_pages() {
         check(&mut |q| reader.execute(q).unwrap(), &format!("after {:.30}", sql));
     }
 }
+
+/// Tables with full, half and small pages take turns, so that a scan finds the column buffers of
+/// another table with other types.
+#[test]
+fn column_buffers_of_another_table_do_not_change_a_result() {
+    for (n, (workers, memory_limit)) in [(4, None), (1, Some(32 << 20))].into_iter().enumerate() {
+        let files = [16384, 6000, 2500].map(|page_rows| (TempDb::new(&format!("buffers{n}_{page_rows}")), page_rows));
+        for (file, page_rows) in &files {
+            let mut db = Database::open_with_options(&file.0, DbOptions { page_rows: *page_rows, ..options(workers, memory_limit) }).unwrap();
+            let mut run = |sql: &str| db.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+            run(CREATE);
+            (0..20).for_each(|k| drop(run(&insert(k * 1000, k * 1000 + 1000))));
+            run("CREATE TABLE other (id INTEGER PRIMARY KEY, a REAL, b REAL, c INTEGER)");
+            run("INSERT INTO other SELECT id, r * 1.5, i / 7.0, i FROM t WHERE id < 9000");
+            run("CHECKPOINT");
+            run("DELETE FROM t WHERE id > 7000 AND id < 7100");
+            run("INSERT INTO other VALUES (9000, NULL, 0.5, NULL)");
+            let other = "SELECT c, COUNT(*), SUM(a * (1 - b)), SUM(a + c), AVG(b) FROM other WHERE b < 13 GROUP BY c ORDER BY c";
+            let reference = format!("{:?}", rows(&mut run, &other.replace("FROM other", "FROM (SELECT * FROM other) AS other")));
+            for _ in 0..2 {
+                check(&mut run, "after another table");
+                assert_eq!(format!("{:?}", rows(&mut run, other)), reference);
+            }
+        }
+    }
+}

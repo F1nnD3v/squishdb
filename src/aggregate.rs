@@ -7,10 +7,13 @@
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
+use std::sync::{Arc, Mutex};
 
+use crate::buffers::{Buffers, Reuse};
 use crate::index::splitmix64;
 use crate::memory::{values_bytes, Held, ALLOC_BYTES};
-use crate::scan::{decoded_bytes, pages_to_scan, READ_AHEAD_BYTES};
+use crate::parallel::ParallelPool;
+use crate::scan::{column_bytes, pages_to_scan, READ_AHEAD_BYTES};
 use crate::shared::Shared;
 use crate::sql::{
     alias_matches, cmp_matches, collect_expr_columns, default_expr_label, eval_expr_ctx,
@@ -25,6 +28,9 @@ use crate::{Database, ScanMetrics};
 /// Integers up to this size convert to `f64` and add up without rounding.
 const EXACT_F64: u128 = 1 << 53;
 
+/// Pages that are decoded before their rows are added up, for each worker.
+const PAGES_PER_WORKER: usize = 4;
+
 // ============================================================================
 // Plan
 // ============================================================================
@@ -33,6 +39,25 @@ enum AggPlan {
     Plain(VecAggKind),
     /// `COUNT(DISTINCT column)`.
     Distinct(usize),
+}
+
+impl AggPlan {
+    fn reads(&self, slot: usize) -> bool {
+        match *self {
+            AggPlan::Distinct(col) => col == slot,
+            AggPlan::Plain(kind) => match kind {
+                VecAggKind::CountStar => false,
+                VecAggKind::Count(col)
+                | VecAggKind::Sum(col)
+                | VecAggKind::Avg(col)
+                | VecAggKind::Min(col)
+                | VecAggKind::Max(col) => col == slot,
+                VecAggKind::First { val_col, ts_col } | VecAggKind::Last { val_col, ts_col } => {
+                    val_col == slot || ts_col == slot
+                }
+            },
+        }
+    }
 }
 
 /// Columns are numbered as in the table. Computed columns follow them.
@@ -47,6 +72,7 @@ pub(crate) struct Plan<'a> {
     key_names: Vec<String>,
     agg_names: Vec<String>,
     pub(crate) needed: Vec<bool>,
+    buffers: Arc<Buffers>,
 }
 
 /// Rebuilds `expr` with `f` applied to each child. `None` for aggregates, windows and subqueries.
@@ -194,6 +220,7 @@ impl<'a> Plan<'a> {
             key_names: Vec::new(),
             agg_names: Vec::new(),
             needed: vec![false; schema.columns.len()],
+            buffers: Arc::clone(&db.cache.buffers),
         }
     }
 
@@ -284,6 +311,43 @@ impl<'a> Plan<'a> {
         )
     }
 
+    /// Replaces `SUM(column + n)` by `SUM(column) + n * COUNT(column)`, so that many sums of one
+    /// column need one pass. Keeps a sum if one of its rows or the total may be out of range.
+    fn share_sums(&self, db: &Database, expr: &Expr, alias: &str) -> Option<Expr> {
+        let Expr::Aggregate(agg) = expr else {
+            return map_children(expr, &mut |e| self.share_sums(db, e, alias));
+        };
+        let shared = || {
+            let AggFunc::Sum(arg) = agg else { return None };
+            let Expr::Binary { left, op: op @ (BinOp::Add | BinOp::Sub), right } = &**arg else {
+                return None;
+            };
+            let (col, n) = match (&**left, &**right) {
+                (col @ Expr::Column { .. }, Expr::Literal(Value::Integer(n))) => (col, *n),
+                (Expr::Literal(Value::Integer(n)), col @ Expr::Column { .. }) if *op == BinOp::Add => (col, *n),
+                _ => return None,
+            };
+            let name = canonical(col, self.schema, alias)?;
+            let Expr::Column { name, .. } = &name else { return None };
+            let slot = self.schema.col_index(name)?;
+            if self.schema.columns[slot].col_type != ColumnType::Integer {
+                return None;
+            }
+            let pages = &db.catalog.tables[db.find_table_idx(&self.schema.name)?].pages;
+            let hot = db.hot_buffers.get(&self.schema.name.to_ascii_lowercase()).map_or(0, |hot| hot.len());
+            let rows = pages.iter().map(|p| p.row_count as u128).sum::<u128>() + hot as u128;
+            let largest = self.largest_sum(db, &pages.iter().collect::<Vec<_>>(), slot)?;
+            if largest + n.unsigned_abs() as u128 * rows > i64::MAX as u128 {
+                return None;
+            }
+            let binary = |left, op, right| Expr::Binary { left: Box::new(left), op, right: Box::new(right) };
+            let count = Expr::Aggregate(AggFunc::Count(Box::new(col.clone()), false));
+            let sum = Expr::Aggregate(AggFunc::Sum(Box::new(col.clone())));
+            Some(binary(sum, *op, binary(Expr::Literal(Value::Integer(n)), BinOp::Mul, count)))
+        };
+        Some(shared().unwrap_or_else(|| expr.clone()))
+    }
+
     /// Rewrites an expression of the SELECT list, HAVING or ORDER BY to read `k<n>` for group key
     /// n and `a<n>` for aggregate n. `None` if it reads a column that is not a group key.
     fn over_groups(&mut self, expr: &Expr, alias: &str) -> Option<Expr> {
@@ -300,6 +364,16 @@ impl<'a> Plan<'a> {
             return None;
         }
         map_children(expr, &mut |e| self.over_groups(e, alias))
+    }
+
+    /// Keeps the buffers of a page for the next one.
+    pub(crate) fn give(&self, batch: ColumnBatch, sel: Vec<usize>) {
+        self.buffers.give_columns(batch.columns);
+        self.buffers.give(sel);
+    }
+
+    fn key_maps(&self) -> Vec<ValueMap> {
+        self.keys.iter().map(|&slot| ValueMap::new(slot)).collect()
     }
 
     /// Whether some sum may round, which makes its result depend on the order of the additions.
@@ -349,17 +423,40 @@ impl<'a> Plan<'a> {
 // Expressions over a batch
 // ============================================================================
 
-enum Operand<'a, T: Copy> {
+enum Operand<'a, T: Reuse> {
     Rows(Cow<'a, [T]>),
     Const(T),
 }
 
-impl<T: Copy> Operand<'_, T> {
-    fn map<U: Copy>(&self, f: impl Fn(T) -> U) -> Operand<'static, U> {
+impl<T: Reuse> Operand<'_, T> {
+    fn map<U: Reuse>(self, buffers: &Buffers, f: impl Fn(T) -> U) -> Operand<'static, U> {
         match self {
-            Operand::Rows(v) => Operand::Rows(v.iter().map(|&x| f(x)).collect()),
-            Operand::Const(x) => Operand::Const(f(*x)),
+            Operand::Rows(ref v) => {
+                let out = buffers.collect(v.iter().map(|&x| f(x)));
+                self.give(buffers);
+                Operand::Rows(Cow::Owned(out))
+            }
+            Operand::Const(x) => Operand::Const(f(x)),
         }
+    }
+
+    fn give(self, buffers: &Buffers) {
+        if let Operand::Rows(Cow::Owned(v)) = self {
+            buffers.give(v);
+        }
+    }
+
+    /// Gives both operands back.
+    fn combine<U: Reuse>(self, other: Self, n: usize, buffers: &Buffers, mut f: impl FnMut(T, T) -> U) -> Vec<U> {
+        let out = match (&self, &other) {
+            (Operand::Rows(a), Operand::Rows(b)) => buffers.collect(a.iter().zip(b.iter()).map(|(&x, &y)| f(x, y))),
+            (Operand::Rows(a), &Operand::Const(y)) => buffers.collect(a.iter().map(|&x| f(x, y))),
+            (&Operand::Const(x), Operand::Rows(b)) => buffers.collect(b.iter().map(|&y| f(x, y))),
+            (&Operand::Const(x), &Operand::Const(y)) => vec![f(x, y); n],
+        };
+        self.give(buffers);
+        other.give(buffers);
+        out
     }
 
     fn zip<U: Copy>(&self, other: &Self, n: usize, mut f: impl FnMut(T, T) -> U) -> Vec<U> {
@@ -667,7 +764,7 @@ impl Plan<'_> {
         expr: &Expr,
         batch: &'b ColumnBatch,
     ) -> Result<Option<(Numbers<'b>, Valid<'b>)>> {
-        let n = batch.row_count;
+        let (n, buffers) = (batch.row_count, &*self.buffers);
         Ok(match expr {
             Expr::Literal(Value::Integer(v)) => Some((Numbers::Int(Operand::Const(*v)), None)),
             Expr::Literal(Value::Real(v)) => Some((Numbers::Real(Operand::Const(*v)), None)),
@@ -707,12 +804,12 @@ impl Plan<'_> {
                             v
                         };
                         let out = match op {
-                            BinOp::Add => a.zip(&b, n, |x, y| check(x.overflowing_add(y))),
-                            BinOp::Sub => a.zip(&b, n, |x, y| check(x.overflowing_sub(y))),
-                            BinOp::Mul => a.zip(&b, n, |x, y| check(x.overflowing_mul(y))),
+                            BinOp::Add => a.combine(b, n, buffers, |x, y| check(x.overflowing_add(y))),
+                            BinOp::Sub => a.combine(b, n, buffers, |x, y| check(x.overflowing_sub(y))),
+                            BinOp::Mul => a.combine(b, n, buffers, |x, y| check(x.overflowing_mul(y))),
                             _ => {
                                 valid = both(valid, Some(Cow::Owned(a.zip(&b, n, |_, y| y != 0))));
-                                a.zip(&b, n, |x, y| match y {
+                                a.combine(b, n, buffers, |x, y| match y {
                                     0 => 0,
                                     _ => check(x.overflowing_div(y)),
                                 })
@@ -725,18 +822,18 @@ impl Plan<'_> {
                     }
                     (a, b) => {
                         let real = |x: Numbers<'b>| match x {
-                            Numbers::Int(x) => x.map(|v| v as f64),
+                            Numbers::Int(x) => x.map(buffers, |v| v as f64),
                             Numbers::Real(x) => x,
                         };
                         let (a, b) = (real(a), real(b));
                         Numbers::Real(Operand::Rows(Cow::Owned(match op {
-                            BinOp::Add => a.zip(&b, n, |x, y| x + y),
-                            BinOp::Sub => a.zip(&b, n, |x, y| x - y),
-                            BinOp::Mul => a.zip(&b, n, |x, y| x * y),
+                            BinOp::Add => a.combine(b, n, buffers, |x, y| x + y),
+                            BinOp::Sub => a.combine(b, n, buffers, |x, y| x - y),
+                            BinOp::Mul => a.combine(b, n, buffers, |x, y| x * y),
                             _ => {
                                 valid =
                                     both(valid, Some(Cow::Owned(a.zip(&b, n, |_, y| y != 0.0))));
-                                a.zip(&b, n, |x, y| x / y)
+                                a.combine(b, n, buffers, |x, y| x / y)
                             }
                         })))
                     }
@@ -789,7 +886,7 @@ impl Plan<'_> {
 
     /// Filters a batch and adds the computed columns to it. Returns the rows to aggregate.
     pub(crate) fn prepare(&self, batch: &mut ColumnBatch, deleted: &[u32]) -> Result<Vec<usize>> {
-        let mut sel: Vec<usize> = (0..batch.row_count).collect();
+        let mut sel = self.buffers.collect(0..batch.row_count);
         if !deleted.is_empty() {
             sel.retain(|&row| deleted.binary_search(&(row as u32)).is_err());
         }
@@ -982,6 +1079,48 @@ enum AggState {
     Distinct(ValueMap, Vec<i64>),
 }
 
+impl AggState {
+    /// Adds the rows of `sel` to the groups `gids`.
+    fn ingest(&mut self, batch: &ColumnBatch, sel: &[usize], gids: &[u32]) {
+        match self {
+            AggState::Plain(kind, col) => {
+                let rows = (sel.len() < batch.row_count).then_some(sel);
+                col.update_rows(*kind, batch, rows, gids, false, None)
+            }
+            AggState::Distinct(values, counts) => values.each_code(batch, sel, |map, i, code| {
+                if let Some(code) = code {
+                    let pair = Pair { prev: gids[i], null: false, code };
+                    counts[gids[i] as usize] += map.insert(pair).1 as i64;
+                }
+            }),
+        }
+    }
+}
+
+/// Adds the keys of the rows in `sel` to `keys` and sets `gids` to the group of each row.
+fn number_groups(keys: &mut [ValueMap], batch: &ColumnBatch, sel: &[usize], gids: &mut Vec<u32>) {
+    gids.clear();
+    gids.resize(sel.len(), 0);
+    if sel.is_empty() {
+        // Such a batch has no computed columns.
+        return;
+    }
+    for key in keys {
+        key.each_code(batch, sel, |map, i, code| {
+            let pair = Pair { prev: gids[i], null: code.is_none(), code: code.unwrap_or(0) };
+            gids[i] = map.insert(pair).0;
+        });
+    }
+}
+
+/// A decoded page whose groups have numbers of their own.
+struct NumberedPage {
+    batch: ColumnBatch,
+    sel: Vec<usize>,
+    keys: Vec<ValueMap>,
+    gids: Vec<u32>,
+}
+
 /// The groups of a query. Without GROUP BY there is always one group.
 struct Groups {
     keys: Vec<ValueMap>,
@@ -992,7 +1131,7 @@ struct Groups {
 impl Groups {
     fn new(plan: &Plan) -> Self {
         let mut groups = Groups {
-            keys: plan.keys.iter().map(|&slot| ValueMap::new(slot)).collect(),
+            keys: plan.key_maps(),
             aggs: plan
                 .aggs
                 .iter()
@@ -1026,42 +1165,38 @@ impl Groups {
             return;
         }
         let mut gids = std::mem::take(&mut self.gids);
-        gids.clear();
-        gids.resize(sel.len(), 0);
-        for key in &mut self.keys {
-            key.each_code(batch, sel, |map, i, code| {
-                let pair = Pair {
-                    prev: gids[i],
-                    null: code.is_none(),
-                    code: code.unwrap_or(0),
-                };
-                gids[i] = map.insert(pair).0;
-            });
-        }
+        number_groups(&mut self.keys, batch, sel, &mut gids);
         self.resize();
-        let rows = (sel.len() < batch.row_count).then_some(sel);
         for agg in &mut self.aggs {
-            match agg {
-                AggState::Plain(kind, col) => {
-                    col.update_rows(*kind, batch, rows, &gids, false, None)
-                }
-                AggState::Distinct(values, counts) => {
-                    values.each_code(batch, sel, |map, i, code| {
-                        if let Some(code) = code {
-                            let new = map
-                                .insert(Pair {
-                                    prev: gids[i],
-                                    null: false,
-                                    code,
-                                })
-                                .1;
-                            counts[gids[i] as usize] += new as i64;
-                        }
-                    })
-                }
-            }
+            agg.ingest(batch, sel, &gids);
         }
         self.gids = gids;
+    }
+
+    /// Like `ingest` for each page in turn. Every aggregate takes the rows in scan order, so each
+    /// of them can have its own worker.
+    fn ingest_pages(&mut self, pool: &ParallelPool, pages: &mut [NumberedPage]) {
+        for page in pages.iter_mut().filter(|p| !p.sel.is_empty()) {
+            let ids = self.merge_keys(&page.keys);
+            page.gids.iter_mut().for_each(|gid| *gid = ids[*gid as usize]);
+        }
+        self.resize();
+        let aggs: Vec<_> = self.aggs.iter_mut().map(Mutex::new).collect();
+        pool.execute_each(&aggs, |agg| {
+            let mut agg = agg.lock().unwrap_or_else(|e| e.into_inner());
+            for page in pages.iter().filter(|p| !p.sel.is_empty()) {
+                agg.ingest(&page.batch, &page.sel, &page.gids);
+            }
+        });
+    }
+
+    /// Adds the groups of later rows. Returns the new number of each of them.
+    fn merge_keys(&mut self, keys: &[ValueMap]) -> Vec<u32> {
+        let mut gids = vec![0u32];
+        for (key, other_key) in self.keys.iter_mut().zip(keys) {
+            gids = key.merge(other_key, &gids).map(|(id, _)| id).collect();
+        }
+        gids
     }
 
     /// Adds groups from later rows.
@@ -1070,10 +1205,7 @@ impl Groups {
             *self = other;
             return;
         }
-        let mut gids = vec![0u32];
-        for (key, other_key) in self.keys.iter_mut().zip(&other.keys) {
-            gids = key.merge(other_key, &gids).map(|(id, _)| id).collect();
-        }
+        let gids = self.merge_keys(&other.keys);
         self.resize();
         for (agg, other_agg) in self.aggs.iter_mut().zip(&other.aggs) {
             match (agg, other_agg) {
@@ -1159,7 +1291,7 @@ impl Database {
         metrics.pages_scanned = pages.len();
 
         let what = format!("GROUP BY on '{}'", schema.name);
-        let page_bytes = |page: &PageMeta| decoded_bytes(page, schema, Some(&plan.needed));
+        let page_bytes = |page: &PageMeta| column_bytes(page, schema, &plan.needed, plan.computed.len());
         let load = |reader: &mut PageReader, page: &PageMeta| -> Result<(ColumnBatch, Vec<usize>)> {
             let mut batch = reader.batch(schema, page, &plan.needed, false)?;
             let sel = plan.prepare(&mut batch, &page.deleted_slots)?;
@@ -1190,25 +1322,36 @@ impl Database {
                 groups_held.set(&what, || groups.mem_bytes())?;
             }
         } else if rounds {
-            // Workers decode, and this thread adds the rows up in scan order.
+            // One worker per page, and then one per aggregate, which takes the rows in scan order.
             let read_ahead = memory.share(READ_AHEAD_BYTES);
+            let number = |page: &&Shared<PageMeta>| -> Result<NumberedPage> {
+                let (mut batch, sel) = load(&mut PageReader::new(path, cache), page)?;
+                let (mut keys, mut gids) = (plan.key_maps(), plan.buffers.take(sel.len()));
+                number_groups(&mut keys, &batch, &sel, &mut gids);
+                for (slot, column) in batch.columns.iter_mut().enumerate() {
+                    if !plan.aggs.iter().any(|agg| agg.reads(slot)) {
+                        plan.buffers.give_columns([column.take()]);
+                    }
+                }
+                Ok(NumberedPage { batch, sel, keys, gids })
+            };
             let mut pages_held = memory.hold();
             let mut rest = &pages[..];
             while !rest.is_empty() {
                 let mut bytes = 0;
-                let fits = rest.iter().take(workers).take_while(|page| {
+                let fits = rest.iter().take(workers * PAGES_PER_WORKER).take_while(|page| {
                     bytes += page_bytes(page);
                     bytes <= read_ahead
                 });
                 let (window, tail) = rest.split_at(fits.count().max(1));
                 rest = tail;
                 pages_held.set(&what, || window.iter().map(|p| page_bytes(p)).sum())?;
-                let loaded = self
-                    .pool
-                    .execute_indexed(window, |_, page| load(&mut PageReader::new(path, cache), page));
-                for batch in loaded {
-                    let (batch, sel) = batch?;
-                    groups.ingest(&batch, &sel);
+                let numbered: Result<Vec<_>> = self.pool.execute_each(window, number).into_iter().collect();
+                let mut numbered = numbered?;
+                groups.ingest_pages(&self.pool, &mut numbered);
+                for page in numbered {
+                    plan.give(page.batch, page.sel);
+                    plan.buffers.give(page.gids);
                 }
                 groups_held.set(&what, || groups.mem_bytes())?;
             }
@@ -1225,6 +1368,7 @@ impl Database {
                         page_held.set(&what, || page_bytes(page))?;
                         let (batch, sel) = load(&mut reader, page)?;
                         part.ingest(&batch, &sel);
+                        plan.give(batch, sel);
                         held.set(&what, || part.mem_bytes())?;
                     }
                     Ok((part, held))
@@ -1456,7 +1600,9 @@ fn compile(
         let SelectItem::Expr { expr, .. } = item else {
             return Ok(None);
         };
-        let Some(expr) = plan.over_groups(expr, alias) else {
+        // With many groups the extra expression per group costs more than a computed column.
+        let shared = if plan.keys.is_empty() { plan.share_sums(db, expr, alias) } else { None };
+        let Some(expr) = plan.over_groups(shared.as_ref().unwrap_or(expr), alias) else {
             return Ok(None);
         };
         items.push(expr);
@@ -1501,4 +1647,50 @@ fn compile(
         order.push((resolved, *asc));
     }
     Ok(Some((items, having, order)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::DbOptions;
+
+    #[test]
+    fn sums_are_shared_only_if_nothing_can_overflow() {
+        let path = std::env::temp_dir().join(format!("squishdb_share_sums_{}.sqdb", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let opts = DbOptions { page_rows: 10, ..DbOptions::default() };
+        let mut db = Database::open_with_options(&path, opts).unwrap();
+        db.execute("CREATE TABLE t (i INTEGER, r REAL)").unwrap();
+        let row = |i: i64| vec![Value::Integer(i % 10 - 9), Value::Real(1.0)];
+        db.bulk_insert("t", (0..20).map(row).collect()).unwrap();
+        // 20 rows in pages and one in the buffer, with absolute values of at most 9 and 5.
+        db.execute("INSERT INTO t VALUES (5, 1.0)").unwrap();
+        assert_eq!(db.catalog.tables[0].pages.len(), 2);
+        let schema = db.catalog.tables[0].schema.clone();
+        db.execute("CREATE TABLE buffered (r REAL); INSERT INTO buffered VALUES (0.1)").unwrap();
+        let buffered = db.catalog.tables[1].schema.clone();
+        let shared_in = |schema: &TableSchema, sum: Expr| {
+            let expr = Expr::Aggregate(AggFunc::Sum(Box::new(sum)));
+            let found = Plan::new(&db, schema).share_sums(&db, &expr, &schema.name).unwrap();
+            !matches!(found, Expr::Aggregate(_))
+        };
+        let shared = |sum| shared_in(&schema, sum);
+        let int = |n| Expr::Literal(Value::Integer(n));
+        let binary = |a, op, b| Expr::Binary { left: Box::new(a), op, right: Box::new(b) };
+        let i = || column("i".into());
+        let most = (i64::MAX - 20 * 9 - 5) / 21;
+        assert!(shared(binary(i(), BinOp::Add, int(most))));
+        assert!(!shared(binary(i(), BinOp::Add, int(most + 1))));
+        assert!(shared(binary(i(), BinOp::Sub, int(-most))));
+        assert!(!shared(binary(i(), BinOp::Sub, int(i64::MIN))));
+        assert!(shared(binary(int(3), BinOp::Add, i())));
+        assert!(!shared(binary(int(3), BinOp::Sub, i())));
+        assert!(!shared(binary(i(), BinOp::Mul, int(3))));
+        let real = binary(column("r".into()), BinOp::Add, int(3));
+        assert!(!shared(real.clone()) && !shared_in(&buffered, real));
+        drop(db);
+        for suffix in ["", "-wal", ".lock"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
 }

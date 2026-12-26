@@ -286,6 +286,7 @@ impl Database {
                 if !sel.is_empty() {
                     top.push(&batch, &sel, number, 0);
                 }
+                plan.give(batch, sel);
                 held.set(&what, || top.bytes)?;
             }
             Ok((top, scanned, held))

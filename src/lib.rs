@@ -4,6 +4,7 @@ pub mod analyze;
 #[cfg(feature = "arrow")]
 pub mod arrow_io;
 mod backup;
+mod buffers;
 pub mod cache;
 pub mod check;
 pub mod csv_io;
@@ -4298,6 +4299,7 @@ impl Database {
                         page_held.set(&what, || batch_bytes(p_i))?;
                         let batch = reader.batch(schema_ref, page_meta, needed_cols, false)?;
                         local.ingest_batch(&batch, &page_meta.deleted_slots, vec_filter)?;
+                        cache.buffers.give_columns(batch.columns);
                         if local.multi_len() > limit {
                             stop.store(true, std::sync::atomic::Ordering::Relaxed);
                             break;

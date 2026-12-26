@@ -1,5 +1,6 @@
 use std::any::Any;
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 
@@ -223,6 +224,28 @@ impl ParallelPool {
         out
     }
 
+    /// Like `execute_indexed`, but a worker takes the next item when it is done with one. Use it if
+    /// items or processor cores differ in speed.
+    pub(crate) fn execute_each<T, R, F>(&self, items: &[T], f: F) -> Vec<R>
+    where
+        T: Sync,
+        R: Send,
+        F: Fn(&T) -> R + Sync,
+    {
+        let next = AtomicUsize::new(0);
+        let parts = self.execute_shards(self.num_threads.min(items.len()), |_, _| {
+            let mut out = Vec::new();
+            loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                let Some(item) = items.get(i) else { return out };
+                out.push((i, f(item)));
+            }
+        });
+        let mut out: Vec<(usize, R)> = parts.into_iter().flatten().collect();
+        out.sort_unstable_by_key(|&(i, _)| i);
+        out.into_iter().map(|(_, r)| r).collect()
+    }
+
     /// Runs `num_shards` independent shard closures in parallel, returning each shard's output.
     pub fn execute_shards<R, F>(&self, num_shards: usize, f: F) -> Vec<R>
     where
@@ -276,6 +299,28 @@ impl Drop for ParallelPool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_item_runs_once_and_keeps_its_place() {
+        for threads in [1, 2, 8] {
+            let pool = ParallelPool::new(threads);
+            for n in [0usize, 1, 3, 100] {
+                let items: Vec<usize> = (0..n).collect();
+                let runs: Vec<AtomicUsize> = (0..n).map(|_| AtomicUsize::new(0)).collect();
+                let out = pool.execute_each(&items, |&i| {
+                    runs[i].fetch_add(1, Ordering::Relaxed);
+                    if i % 7 == 0 {
+                        thread::sleep(std::time::Duration::from_micros(200));
+                    }
+                    i * 3
+                });
+                assert_eq!(out, items.iter().map(|i| i * 3).collect::<Vec<_>>());
+                assert!(runs.iter().all(|r| r.load(Ordering::Relaxed) == 1));
+            }
+            let panics = || pool.execute_each(&[1, 2, 3, 4], |&i| assert_ne!(i, 3));
+            assert!(catch_unwind(AssertUnwindSafe(panics)).is_err());
+        }
+    }
 
     #[test]
     fn the_first_parallel_job_starts_the_workers() {
