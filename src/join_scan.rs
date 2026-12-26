@@ -18,9 +18,6 @@ use crate::types::{Error, Result, TableSchema, Value};
 use crate::vector::ColumnVector;
 use crate::{Database, ScanMetrics};
 
-/// Smaller tables are read in one pass.
-const MIN_PAGES: usize = 4;
-
 struct KeptPage {
     page: Shared<PageMeta>,
     /// Rows that the filter keeps.
@@ -53,7 +50,7 @@ pub(crate) type Partners<'a> = (&'a HashMap<u64, Vec<usize>>, &'a [usize]);
 pub(crate) type NextKeys = (usize, HashSet<u64>);
 
 impl JoinScan {
-    /// `None` if the table is small, an index matches, or the filter needs the row path.
+    /// `None` if no page is left to read, an index matches, or the filter needs the row path.
     pub(crate) fn new(
         db: &Database,
         schema: &TableSchema,
@@ -80,7 +77,7 @@ impl JoinScan {
             .find_table_idx(&schema.name)
             .ok_or_else(|| Error::Schema(format!("No such table: '{}'", schema.name)))?;
         let (pages, mut metrics) = pages_to_scan(&db.catalog.tables[idx].pages, schema, filter);
-        if keys.is_empty() || pages.len() < MIN_PAGES {
+        if keys.is_empty() || pages.is_empty() {
             return Ok(None);
         }
 

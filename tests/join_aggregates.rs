@@ -312,3 +312,60 @@ fn a_join_respects_the_memory_limit() {
     let err = run(&mut db, "SELECT COUNT(*) FROM f AS x JOIN f AS y ON x.late = y.late JOIN f AS z ON z.late = y.late").unwrap_err();
     assert!(err.contains("memory_limit"), "{err}");
 }
+
+#[test]
+fn tables_of_few_pages_match_rows() {
+    for workers in [1, 4] {
+        let (mut db, _file) = open("few_pages", workers);
+        db.execute(
+            "CREATE TABLE a (id INTEGER, k INTEGER, r REAL, t TEXT);
+             CREATE TABLE b (k INTEGER, r REAL, t TEXT, raw BLOB);",
+        )
+        .unwrap();
+        let reals = [0.0, -0.0, f64::NAN, 0.1, 1e300, -2.7];
+        let null = |i: i64, every: i64, v: Value| if i % every == 0 { Value::Null } else { v };
+        let a = |i: i64| {
+            let text = Value::Text(format!("t{}", i % 9));
+            vec![Value::Integer(i), null(i, 7, Value::Integer(i % 50)), Value::Real(reals[i as usize % 6]), null(i, 5, text)]
+        };
+        let b = |i: i64| {
+            let key = if i == 49 { i64::MIN } else { i };
+            let text = Value::Text(format!("name {}", i % 4));
+            vec![null(i, 10, Value::Integer(key)), null(i, 3, Value::Real(i as f64 / 3.0)), text, Value::Blob(vec![i as u8; 3])]
+        };
+        db.bulk_insert("a", (0..150).map(a).collect()).unwrap();
+        db.bulk_insert("b", (0..60).map(b).collect()).unwrap();
+
+        // Stages: pages only, changed rows, a new column with buffered rows, an open transaction.
+        let stages = [
+            "",
+            "DELETE FROM a WHERE id < 5; DELETE FROM b WHERE k = 12; UPDATE b SET r = -0.0 WHERE k = 13;",
+            "ALTER TABLE b ADD COLUMN extra INTEGER;
+             INSERT INTO b VALUES (14, 1.5, 'new', NULL, 7), (NULL, NULL, NULL, NULL, 8);
+             INSERT INTO a VALUES (200, 14, NULL, 'x');",
+            "BEGIN; DELETE FROM a WHERE k = 20; INSERT INTO b VALUES (21, 2.5, 'open', NULL, 9);",
+        ];
+        for (n, stage) in stages.iter().enumerate() {
+            if !stage.is_empty() {
+                db.execute(stage).unwrap();
+            }
+            for query in [
+                "SELECT * FROM a JOIN b ON a.k = b.k ORDER BY a.id, b.t",
+                "SELECT a.id, b.t, b.raw FROM a JOIN b ON a.k = b.k WHERE b.r > 2 AND a.t <> 't1' ORDER BY a.id, b.t",
+                "SELECT a.id, b.* FROM a LEFT JOIN b ON a.k = b.k ORDER BY a.id, b.t",
+                "SELECT COUNT(*), SUM(a.id), MIN(b.r), MAX(b.t) FROM a JOIN b ON a.k = b.k",
+                "SELECT b.t, COUNT(a.r), SUM(b.r), AVG(b.r) FROM a JOIN b ON a.k = b.k GROUP BY b.t ORDER BY b.t",
+                "SELECT a.t, COUNT(b.k), MAX(b.r) FROM a LEFT JOIN b ON a.k = b.k AND b.r < 9 GROUP BY a.t ORDER BY a.t",
+                "SELECT COUNT(*) FROM a JOIN b ON a.k = b.k WHERE b.k = -5",
+            ] {
+                // A subquery gives the join finished rows.
+                let (from, rest) = query.split_once("FROM a").unwrap();
+                let rest = rest.replacen("JOIN b", "JOIN (SELECT * FROM b) AS b", 1);
+                let reference = format!("{from}FROM (SELECT * FROM a) AS a{rest}");
+                let (got, want) = (run(&mut db, query).unwrap(), run(&mut db, &reference).unwrap());
+                assert_eq!(format!("{got:?}"), format!("{want:?}"), "stage {n}: {query}");
+            }
+        }
+        db.execute("ROLLBACK").unwrap();
+    }
+}
