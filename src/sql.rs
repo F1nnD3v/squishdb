@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
@@ -5022,43 +5023,43 @@ fn try_vectorized_group_by(
     };
 
     let mut held = db.memory().hold();
-    held.add("The GROUP BY result", || {
-        groups.iter().map(|(k, a)| 2 * (values_bytes(k) + values_bytes(a))).sum()
-    })?;
+    held.add("The GROUP BY result", || groups.mem_bytes())?;
 
-    if let Some((target, op, lit)) = &having_check {
-        groups.retain(|(gkeys, agg_vals)| {
-            let v = match *target {
-                VecSelectItem::GroupCol(gp) => &gkeys[gp],
-                VecSelectItem::Agg(ai) => &agg_vals[ai],
-            };
-            if v.is_null() || lit.is_null() {
-                return false;
-            }
-            let ord = v.sql_cmp(lit);
-            match op {
-                BinOp::Eq => ord == Ordering::Equal,
-                BinOp::Ne => ord != Ordering::Equal,
-                BinOp::Lt => ord == Ordering::Less,
-                BinOp::Le => ord != Ordering::Greater,
-                BinOp::Gt => ord == Ordering::Greater,
-                BinOp::Ge => ord != Ordering::Less,
-                _ => false,
-            }
-        });
-    }
-    let groups = sort_and_limit(groups, sel, |(a_keys, a_vals), (b_keys, b_vals)| {
-        for &(item, asc) in &order_plan {
-            let o = match item {
-                VecSelectItem::GroupCol(gp) => a_keys[gp].sql_cmp(&b_keys[gp]),
-                VecSelectItem::Agg(ai) => a_vals[ai].sql_cmp(&b_vals[ai]),
-            };
+    let value = |group: usize, item: VecSelectItem| match item {
+        VecSelectItem::GroupCol(gp) => groups.key(group, gp),
+        VecSelectItem::Agg(ai) => groups.agg(group, ai),
+    };
+    let passes = |&group: &usize| {
+        let Some((target, op, lit)) = &having_check else { return true };
+        let v = value(group, *target);
+        if v.is_null() || lit.is_null() {
+            return false;
+        }
+        let ord = v.sql_cmp(lit);
+        match op {
+            BinOp::Eq => ord == Ordering::Equal,
+            BinOp::Ne => ord != Ordering::Equal,
+            BinOp::Lt => ord == Ordering::Less,
+            BinOp::Le => ord != Ordering::Greater,
+            BinOp::Gt => ord == Ordering::Greater,
+            BinOp::Ge => ord != Ordering::Less,
+            _ => false,
+        }
+    };
+    let passed: Vec<usize> = (0..groups.len()).filter(passes).collect();
+    let order_values: Vec<(Vec<Cow<Value>>, bool)> = (order_plan.iter())
+        .map(|&(item, asc)| (passed.iter().map(|&group| value(group, item)).collect(), asc))
+        .collect();
+    let picked = sort_and_limit((0..passed.len()).collect(), sel, |&a, &b| {
+        for (values, asc) in &order_values {
+            let o = values[a].sql_cmp(&values[b]);
             if o != Ordering::Equal {
-                return if asc { o } else { o.reverse() };
+                return if *asc { o } else { o.reverse() };
             }
         }
         Ordering::Equal
     });
+    drop(order_values);
 
     // Values can be moved without cloning if no two items read the same one.
     let mut g_uses = vec![0usize; group_keys.len()];
@@ -5070,8 +5071,9 @@ fn try_vectorized_group_by(
         }
     }
     let can_move = g_uses.iter().chain(&a_uses).all(|&u| u <= 1);
-    let mut final_rows: Vec<Vec<Value>> = Vec::with_capacity(groups.len());
-    for (mut gkeys, mut agg_vals) in groups {
+    let mut final_rows: Vec<Vec<Value>> = Vec::with_capacity(picked.len());
+    for at in picked {
+        let (mut gkeys, mut agg_vals) = groups.take(passed[at]);
         let mut proj = Vec::with_capacity(item_plan.len());
         for p in &item_plan {
             let v = match *p {
