@@ -1459,3 +1459,155 @@ fn workers_without_values_of_a_key_keep_the_order() {
         }
     }
 }
+
+/// A table of one page takes the branch for one worker, which reads through the cache.
+#[test]
+fn small_tables_show_every_change() {
+    let file = TempDb::new("small_cached");
+    let mut db = file.open(1000, 4);
+    db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER, v INTEGER)").unwrap();
+    db.bulk_insert("t", (0..900).map(|id| vec![Value::Integer(id), Value::Integer(id % 7), Value::Integer(id)]).collect()).unwrap();
+    for change in [
+        "DELETE FROM t WHERE id < 0",
+        "UPDATE t SET v = v + 1000 WHERE id < 100",
+        "VACUUM",
+        "DELETE FROM t WHERE g = 3",
+        "VACUUM",
+        "BEGIN; UPDATE t SET v = 0; ROLLBACK",
+        "DROP TABLE t; CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER, v INTEGER); INSERT INTO t VALUES (1, 2, 3)",
+        "VACUUM",
+    ] {
+        db.execute(change).unwrap();
+        for sql in [
+            "SELECT COUNT(*), SUM(v), MAX(v) FROM t",
+            "SELECT SUM(v), COUNT(*) FROM t WHERE v BETWEEN 50 AND 1050",
+            "SELECT g, COUNT(*), SUM(v) FROM t GROUP BY g ORDER BY g",
+            "SELECT g + 1, COUNT(DISTINCT v) FROM t GROUP BY g + 1 ORDER BY 1",
+        ] {
+            let want = rows(&mut db, &sql.replace("FROM t", "FROM (SELECT * FROM t) AS t"));
+            for _ in 0..2 {
+                assert!(same(&rows(&mut db, sql), &want), "after {change}: {sql}");
+            }
+        }
+    }
+}
+
+
+/// Global aggregates of plain columns with simple filters stay on the typed path, which `check`
+/// does not compare. The REAL values are halves, so every order of adding gives the same sum.
+#[test]
+fn filters_without_group_by_match_the_row_path() {
+    let numbers = "COUNT(*), COUNT(v), MIN(v), MAX(v), MIN(r), MAX(r), AVG(h), SUM(h), MIN(big), MAX(big), AVG(v), SUM(v), MIN(s), MAX(s)";
+    for workers in [1, 4] {
+        let file = TempDb::new("typed_filter");
+        let mut db = file.open(200, workers);
+        db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, ts INTEGER, v INTEGER, big INTEGER, r REAL, h REAL, s TEXT)").unwrap();
+        let row = |id: i64| {
+            let n = id * 7919 % 10_007;
+            let null = |every: i64, v: Value| if n % every == 0 { Value::Null } else { v };
+            vec![
+                Value::Integer(id),
+                Value::Integer(id * 3),
+                null(7, Value::Integer(n % 100 - 50)),
+                Value::Integer([i64::MIN, i64::MIN + 1, n, i64::MAX - 1, i64::MAX][n as usize % 5]),
+                null(5, Value::Real([1.5, f64::NAN, n as f64, f64::INFINITY, -2.5][n as usize % 5])),
+                null(9, Value::Real(n as f64 / 2.0)),
+                null(8, Value::Text(format!("t{}", n % 30))),
+            ]
+        };
+        db.bulk_insert("t", (0..3000).map(row).collect()).unwrap();
+        let mut filters: Vec<String> = [
+            "ts BETWEEN 600 AND 4000",
+            "ts >= 191 AND ts <= 192",
+            "ts > 192 AND ts < 384",
+            "ts > 4000 AND ts < 600",
+            "ts = 1200",
+            "ts BETWEEN 0 AND 9000 AND v > 0",
+            "v >= -10 AND v < 10",
+            "v BETWEEN -50 AND 49",
+            "r > 100.0",
+            "r <= 1.5",
+            "ts > 300 AND r >= 0.0",
+            "s >= 't2' AND ts < 5000",
+        ]
+        .map(String::from)
+        .to_vec();
+        for edge in [i64::MIN + 1, i64::MAX - 1, i64::MAX] {
+            filters.extend(["<", "<=", "=", ">=", ">"].map(|op| format!("big {op} {edge}")));
+        }
+        filters.push("big > 9223372036854775806 AND big <= 9223372036854775807".into());
+        let compare = |db: &mut Database| {
+            for filter in &filters {
+                let sql = format!("SELECT {numbers} FROM t WHERE {filter}");
+                assert!(plan(db, &sql).contains("VECTORIZED COLUMNAR SCAN"), "{sql}");
+                let want = rows(db, &sql.replace("FROM t", "FROM (SELECT * FROM t) AS t"));
+                // Twice, because the second run finds the pages in the cache.
+                for _ in 0..2 {
+                    let got = rows(db, &sql);
+                    assert!(same(&got, &want), "{workers} workers, {sql}\n  got {got:?}\n want {want:?}");
+                }
+            }
+        };
+        compare(&mut db);
+        db.execute("DELETE FROM t WHERE id IN (0, 63, 64, 65, 199, 200, 400, 1333, 2999) OR id BETWEEN 500 AND 710").unwrap();
+        compare(&mut db);
+        db.execute("UPDATE t SET v = 77, h = 0.5 WHERE id BETWEEN 300 AND 900; INSERT INTO t VALUES (9000, 1200, 5, 7, 0.5, 1.5, 'z')").unwrap();
+        compare(&mut db);
+    }
+}
+
+/// The values of all types come in runs and also far apart, on pages with and without a dictionary.
+#[test]
+fn distinct_values_of_all_workers_count_once() {
+    for workers in [1, 4] {
+        let file = TempDb::new("distinct");
+        let mut db = file.open(256, workers);
+        db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER, i INTEGER, r REAL, few TEXT, many TEXT)").unwrap();
+        let row = |id: i64| {
+            let n = id * 7919 % 10_007;
+            let null = |every: i64, v: Value| if n % every == 0 { Value::Null } else { v };
+            vec![
+                Value::Integer(id),
+                Value::Integer(id / 40 % 9),
+                null(11, Value::Integer(if id % 3 == 0 { id / 5 } else { n * 1_000_003 })),
+                null(9, Value::Real([0.0, -0.0, f64::NAN, n as f64 / 4.0][n as usize % 4])),
+                null(5, Value::Text(["", "a", "\u{e9}", "b"][(id / 7) as usize % 4].into())),
+                null(13, Value::Text(format!("text {}", n % 3000))),
+            ]
+        };
+        db.bulk_insert("t", (0..6000).map(row).collect()).unwrap();
+        let compare = |db: &mut Database| {
+            for filter in ["", " WHERE id + 0 > 3000", " WHERE id + 0 < 2000", " WHERE i > 0 AND few <> 'a'", " WHERE id + 0 < 0"] {
+                for sql in [
+                    "SELECT COUNT(DISTINCT i) FROM t",
+                    "SELECT COUNT(DISTINCT few), COUNT(few) FROM t",
+                    "SELECT COUNT(DISTINCT many), COUNT(DISTINCT r), SUM(i), MIN(many) FROM t",
+                    "SELECT COUNT(DISTINCT few), COUNT(DISTINCT g), COUNT(DISTINCT i + g) FROM t",
+                ] {
+                    assert!(check_ordered(db, &format!("{sql}{filter}")).is_some());
+                }
+                for key in ["g", "few", "few, g", "r", "i, few", "id"] {
+                    let sql = format!("SELECT {key}, COUNT(DISTINCT many), COUNT(DISTINCT i), COUNT(DISTINCT r), MAX(id), COUNT(DISTINCT few) FROM t{filter} GROUP BY {key} ORDER BY {key}");
+                    assert!(check_ordered(db, &sql).is_some());
+                }
+            }
+        };
+        compare(&mut db);
+        // Rows that no page has yet repeat old values and bring new ones.
+        db.execute("DELETE FROM t WHERE id BETWEEN 500 AND 900; INSERT INTO t VALUES (9000, 1, 77, 0.0, 'new', 'text 1'), (9001, 1, 77, 2.5, 'a', 'late'), (9002, 99, NULL, NULL, NULL, NULL)").unwrap();
+        compare(&mut db);
+    }
+}
+
+/// A NULL has the code of some text, which must still count if all its rows come later.
+#[test]
+fn a_null_does_not_hide_a_distinct_text() {
+    for texts in [["", "a"], ["a", ""], ["b", "a"], ["a", "b"]] {
+        let file = TempDb::new("distinct_null");
+        let mut db = file.open(256, 1);
+        db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, s TEXT)").unwrap();
+        let text = |id: i64| if id < 50 { Value::Null } else { Value::Text(texts[(id >= 150) as usize].into()) };
+        db.bulk_insert("t", (0..256).map(|id| vec![Value::Integer(id), text(id)]).collect()).unwrap();
+        assert_eq!(rows(&mut db, "SELECT COUNT(DISTINCT s) FROM t")[0][0].to_string(), "2", "{texts:?}");
+    }
+}

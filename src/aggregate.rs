@@ -1359,6 +1359,62 @@ fn number_all(
     (ids, firsts)
 }
 
+/// Counts the different values of each group in all `parts`, whose groups have the numbers `gids`.
+/// Each worker takes the values with hashes in one range.
+fn count_distinct(pool: &ParallelPool, parts: &[&ValueMap], gids: &[Vec<u32>], counts: &mut [i64]) {
+    let shares = pool.worker_count().next_power_of_two();
+    let all: Vec<usize> = (0..parts.len()).collect();
+    let split = pool.execute_each(&all, |&part| {
+        let (values, gids) = (parts[part], &gids[part]);
+        let mut by_share = vec![Vec::with_capacity(values.map.pairs.len() / shares * 5 / 4); shares];
+        for (id, pair) in values.map.pairs.iter().enumerate() {
+            let code = if values.is_text { values.texts.hash(pair.code as usize) } else { pair.code as u64 };
+            let hash = splitmix64(code ^ splitmix64(gids[pair.prev as usize] as u64));
+            by_share[(hash >> 32) as usize % shares].push((hash, id as u32));
+        }
+        by_share
+    });
+    let entry = |part: usize, id: u32| {
+        let pair = parts[part].map.pairs[id as usize];
+        let text = parts[part].is_text.then(|| parts[part].texts.key(pair.code as usize));
+        // The number of a text means nothing in another part.
+        (gids[part][pair.prev as usize], if text.is_some() { 0 } else { pair.code }, text)
+    };
+    let all: Vec<usize> = (0..shares).collect();
+    let groups = counts.len();
+    let new = pool.execute_each(&all, |&share| {
+        let most: usize = split.iter().map(|by_share| by_share[share].len()).sum();
+        let mut slots = PairMap::slots_for(most);
+        let mask = slots.len() - 1;
+        let mut firsts: Vec<(u64, u32, u32)> = Vec::with_capacity(most);
+        for (part, by_share) in split.iter().enumerate() {
+            for &(hash, id) in &by_share[share] {
+                let mut i = hash as usize & mask;
+                loop {
+                    if slots[i] == EMPTY {
+                        slots[i] = firsts.len() as u32;
+                        firsts.push((hash, part as u32, id));
+                        break;
+                    }
+                    let (other, other_part, other_id) = firsts[slots[i] as usize];
+                    if other == hash && entry(other_part as usize, other_id) == entry(part, id) {
+                        break;
+                    }
+                    i = (i + 1) & mask;
+                }
+            }
+        }
+        match groups {
+            1 => (firsts.len(), Vec::new()),
+            _ => (0, firsts.iter().map(|&(_, part, id)| entry(part as usize, id).0).collect()),
+        }
+    });
+    for (values, gids) in new {
+        counts[0] += values as i64;
+        gids.iter().for_each(|&gid| counts[gid as usize] += 1);
+    }
+}
+
 /// A set of `(prev, value)` pairs over one column.
 struct ValueMap {
     slot: usize,
@@ -1443,6 +1499,17 @@ impl ValueMap {
             }
             Some(ColumnVector::Blob { .. }) | None => rows.for_each(|(i, _)| f(map, i, None)),
         }
+    }
+
+    /// The first row of `sel` with each text of the dictionary, if the column has one.
+    fn first_rows(&self, batch: &ColumnBatch, sel: &[usize]) -> Option<Vec<usize>> {
+        let Some(ColumnVector::DictText { dict, codes, valid }) = &batch.columns[self.slot] else { return None };
+        let mut seen = vec![false; dict.len()];
+        let mut is_first = |row: usize| {
+            valid.as_ref().map_or(true, |v| v[row])
+                && seen.get_mut(codes[row] as usize).is_some_and(|seen| !std::mem::replace(seen, true))
+        };
+        Some(sel.iter().copied().filter(|&row| is_first(row)).collect())
     }
 
     /// Adds the texts of `other` and returns their new numbers.
@@ -1580,12 +1647,21 @@ impl AggState {
                 let rows = (sel.len() < batch.row_count).then_some(sel);
                 col.update_rows(*kind, batch, rows, gids, false, None)
             }
-            AggState::Distinct(values, counts) => values.each_code(batch, sel, |map, i, code| {
-                if let Some(code) = code {
-                    let pair = Pair { prev: gids[i], null: false, code };
-                    counts[gids[i] as usize] += map.insert(pair).1 as i64;
-                }
-            }),
+            AggState::Distinct(values, counts) => {
+                let firsts = if counts.len() == 1 { values.first_rows(batch, sel) } else { None };
+                // Neighbouring rows often have the same value.
+                let mut last = None;
+                values.each_code(batch, firsts.as_deref().unwrap_or(sel), |map, i, code| {
+                    let pair = code.map(|code| Pair { prev: gids[i], null: false, code });
+                    if pair == last {
+                        return;
+                    }
+                    last = pair;
+                    if let Some(pair) = pair {
+                        counts[pair.prev as usize] += map.insert(pair).1 as i64;
+                    }
+                })
+            }
         }
     }
 
@@ -1634,9 +1710,14 @@ fn number_groups(keys: &mut [ValueMap], batch: &ColumnBatch, sel: &[usize], gids
     }
     let mut next = keys.last().map_or(0, |key| key.map.pairs.len() as u32);
     for key in keys.iter_mut() {
+        // Neighbouring rows often have the same key.
+        let mut last = (Pair { prev: EMPTY, null: false, code: 0 }, 0);
         key.each_code(batch, sel, |map, i, code| {
             let pair = Pair { prev: gids[i], null: code.is_none(), code: code.unwrap_or(0) };
-            gids[i] = map.insert(pair).0;
+            if pair != last.0 {
+                last = (pair, map.insert(pair).0);
+            }
+            gids[i] = last.1;
         });
     }
     let columns = keys.iter().enumerate().map(|(k, key)| (k, &batch.columns[key.slot]));
@@ -1786,7 +1867,8 @@ impl Groups {
         gids
     }
 
-    /// `merge` of all `parts` into empty groups, on all workers.
+    /// `merge` of all `parts` into empty groups, on all workers. The DISTINCT values stay in the parts,
+    /// so no rows can follow.
     fn merge_all(&mut self, pool: &ParallelPool, parts: &[Groups]) {
         let keys: Vec<&[ValueMap]> = parts.iter().map(|part| &part.keys[..]).collect();
         let gids = self.merge_all_keys(pool, &keys);
@@ -1801,10 +1883,13 @@ impl Groups {
             let others: Vec<&ValueMap> = (parts.iter())
                 .filter_map(|part| if let AggState::Distinct(values, _) = &part.aggs[a] { Some(values) } else { None })
                 .collect();
-            if counts.len() > 1 || values.merge_all_codes(pool, &others).is_none() {
-                values.merge_all(pool, &others, &gids);
+            // The merge of codes would copy the texts.
+            let codes = counts.len() == 1 && !others.iter().any(|values| values.is_text);
+            if codes && values.merge_all_codes(pool, &others).is_some() {
+                counts[0] = values.map.pairs.len() as i64;
+            } else {
+                count_distinct(pool, &others, &gids, counts);
             }
-            values.map.pairs.iter().for_each(|pair| counts[pair.prev as usize] += 1);
         }
         pool.execute_each(&aggs, |(a, agg)| {
             let mut agg = agg.lock().unwrap_or_else(|e| e.into_inner());
@@ -2161,13 +2246,12 @@ impl Database {
         let mut groups_held = memory.hold();
         if workers == 1 {
             let mut page_held = memory.hold();
+            let mut reader = PageReader::new(path, cache);
             for page in &pages {
                 page_held.set(&what, || page_bytes(page))?;
-                let mut batch = self
-                    .storage
-                    .read_pax_batch(schema, page, &plan.needed, false)?;
-                let sel = plan.prepare(&mut batch, &page.deleted_slots)?;
+                let (batch, sel) = load(&mut reader, page)?;
                 groups.ingest(&batch, &sel);
+                plan.give(batch, sel);
                 groups_held.set(&what, || groups.mem_bytes())?;
             }
         } else if rounds {
@@ -2209,19 +2293,20 @@ impl Database {
             let fits = merge_held.add(&what, || entries * MERGE_ENTRY_BYTES).is_ok();
             if entries >= MERGE_TOGETHER && fits {
                 let (mut parts, held): (Vec<Groups>, Vec<Held>) = parts.into_iter().unzip();
-                if by_shares {
-                    if hot.is_some_and(|hot| hot.len() > 0) {
-                        let mut part = Groups::new(plan);
-                        ingest_hot(&mut part)?;
-                        parts.push(part);
-                    }
-                    let merged = Merged::new(plan, &self.pool, parts);
-                    drop((merge_held, held));
-                    groups_held.set(&what, || merged.mem_bytes())?;
-                    return Ok((merged, metrics));
+                if hot.is_some_and(|hot| hot.len() > 0) {
+                    let mut part = Groups::new(plan);
+                    ingest_hot(&mut part)?;
+                    parts.push(part);
                 }
-                groups.merge_all(&self.pool, &parts);
-                held.into_iter().for_each(|held| groups_held.absorb(held));
+                let merged = if by_shares {
+                    Merged::new(plan, &self.pool, parts)
+                } else {
+                    groups.merge_all(&self.pool, &parts);
+                    Merged::one(groups)
+                };
+                drop((merge_held, held));
+                groups_held.set(&what, || merged.mem_bytes())?;
+                return Ok((merged, metrics));
             } else {
                 merge_held.shrink_to(0);
                 for (part, held) in parts {
