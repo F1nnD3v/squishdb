@@ -37,6 +37,7 @@ import sys
 import tarfile
 import tempfile
 import time
+import urllib.error
 import urllib.request
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
@@ -85,6 +86,7 @@ PROFILE = "balanced"
 LOAD_ROUNDS = 3
 SMALL_RUN = {"rounds": 1, "samples": 2, "load_rounds": 1}  # --fixture and --limit
 FIXTURE_TPCH_SCALE = 0.01
+RETRY_PAUSES = (5, 15, 45)  # seconds
 
 
 # ---------------------------------------------------------------------------
@@ -99,6 +101,20 @@ def file_record(path: Path) -> dict:
     return {"bytes": path.stat().st_size, "sha256": digest.hexdigest()}
 
 
+def open_url(url: str):
+    """Open a URL. Try again after a pause if the server is busy or the connection fails."""
+    request = urllib.request.Request(url, headers={"User-Agent": "squishdb-benchmark"})
+    for pause in (*RETRY_PAUSES, None):
+        try:
+            return urllib.request.urlopen(request, timeout=60)
+        except (urllib.error.URLError, TimeoutError) as exc:
+            code = getattr(exc, "code", None)
+            if pause is None or (code is not None and code != 429 and code < 500):
+                raise
+            print(f"{url}: {exc}. Trying again in {pause} s", flush=True)
+            time.sleep(pause)
+
+
 def fetch(source: dict, data_dir: Path) -> tuple[Path, dict]:
     """Download a source once and compare it with its pinned SHA-256."""
     path = data_dir / source["url"].rsplit("/", 1)[1]
@@ -106,8 +122,7 @@ def fetch(source: dict, data_dir: Path) -> tuple[Path, dict]:
         print(f"Downloading {source['url']}", flush=True)
         data_dir.mkdir(parents=True, exist_ok=True)
         part = path.with_name(path.name + ".part")
-        request = urllib.request.Request(source["url"], headers={"User-Agent": "squishdb-benchmark"})
-        with urllib.request.urlopen(request, timeout=60) as response, open(part, "wb") as f:
+        with open_url(source["url"]) as response, open(part, "wb") as f:
             while chunk := response.read(1 << 20):
                 f.write(chunk)
         # A closed connection ends the loop without an error, and not every file has a pinned hash.

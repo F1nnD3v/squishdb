@@ -1,6 +1,6 @@
 # SquishDB installation and usage guide
 
-This guide covers `v0.6.0-alpha.1`. The examples use `./target/release/squishdb`, the path of a [source build](#build-from-source). With an installed release, type `squishdb` instead. SquishDB uses the `SQSHDB05` PAX-v4 format with automatic forward migration from `SQSHDB04`.
+This guide covers `v0.6.0-alpha.2`. The examples use `./target/release/squishdb`, the path of a [source build](#build-from-source). With an installed release, type `squishdb` instead. SquishDB uses the `SQSHDB05` PAX-v4 format with automatic forward migration from `SQSHDB04`.
 
 ## Prerequisites and installation
 
@@ -9,7 +9,7 @@ SquishDB compiles as pure Rust with three crate dependencies (`brotli`, `flate2`
 ### Install the released CLI with Cargo
 
 ```bash
-cargo install --git https://github.com/F1nnD3v/squishdb --tag v0.6.0-alpha.1 squishdb
+cargo install --git https://github.com/F1nnD3v/squishdb --tag v0.6.0-alpha.2 squishdb
 ```
 
 Run `squishdb --version` to confirm the binary is on your `PATH`. The [README](../README.md#prebuilt-binaries-install-or-upgrade) has the prebuilt binary installers.
@@ -30,7 +30,7 @@ Add this line to `Cargo.toml`:
 
 ```toml
 [dependencies]
-squishdb = { git = "https://github.com/F1nnD3v/squishdb", tag = "v0.6.0-alpha.1" }
+squishdb = { git = "https://github.com/F1nnD3v/squishdb", tag = "v0.6.0-alpha.2" }
 ```
 
 Remove `tag` to build against `main`.
@@ -644,11 +644,11 @@ Supported query syntax:
 - `SELECT [DISTINCT]`, column and table aliases, qualified wildcards (`t.*`), and quoted identifiers (`"a""b"`).
 - `INNER JOIN` and `LEFT [OUTER] JOIN` with cost-based join reordering, single-table predicate pushdown, multi-column smaller-side hash join, and nested-loop fallback. `RIGHT`, `FULL`, `CROSS`, and `NATURAL` joins return an explicit error.
 - `WHERE` with 3-valued `NULL` logic: `AND`, `OR`, `NOT`, `IS [NOT] NULL`, `[NOT] BETWEEN`, `[NOT] IN (...)`, `[NOT] IN (SELECT ...)`, `[NOT] LIKE`, and `CASE WHEN ... THEN ... ELSE ... END`. `LIKE` ignores the case of ASCII letters only, as in SQLite, so `'É' LIKE 'é'` is false. `_` matches one character.
-- Single-column and multi-column vectorized `GROUP BY`, `HAVING`, `COUNT(*)`, `COUNT([DISTINCT] expr)`, `SUM`, `AVG`, `MIN`, and `MAX`. `GROUP BY` also takes expressions and `SELECT` aliases.
+- Single-column and multi-column vectorized `GROUP BY`, `HAVING`, `COUNT(*)`, `COUNT([DISTINCT] expr)`, `SUM`, `AVG`, `MIN`, and `MAX`. `GROUP BY` also takes expressions, `SELECT` aliases, and the numbers of result columns, as in `GROUP BY 1`.
 - Time-series functions `TIME_BUCKET`, `NOW`, `FIRST`, and `LAST`. See [Time series](#time-series).
 - `INSERT INTO t [(cols)] SELECT ...`.
 - Window functions: `ROW_NUMBER()`, `RANK()`, `COUNT(*) OVER (...)`, `SUM(...) OVER (...)`, and `AVG(...) OVER (...)` with SQL `RANGE` peer-tie semantics when `ORDER BY` is present.
-- `ORDER BY ... [ASC|DESC]`, `LIMIT`, and `OFFSET`.
+- `ORDER BY ... [ASC|DESC]`, `LIMIT`, and `OFFSET`. `ORDER BY 2` sorts by the second column of the result. A parameter, as in `ORDER BY ?`, is a value and not a column number.
 - `EXPLAIN <SELECT>` to print the execution plan and pruning counts.
 - `PRAGMA STATS;` to print the storage and cache report.
 
@@ -926,6 +926,6 @@ python3 benchmarks/test_latency.py
 
 **File size did not drop after `DELETE`.** Deletes write slot tombstones instead of rewriting compressed pages. Run `VACUUM;` to rebuild pages and reclaim space.
 
-**Slow single-row `INSERT` loop.** With `sync_wal = true`, each auto-commit insert waits for a disk fsync (a median of 5,402 rows/sec in our [throughput report](benchmarks/throughput_results.json), on a volume that skips disk cache flushes). Wrap loops in `BEGIN; ... COMMIT;`, or call `insert_batch` or `bulk_insert`.
+**Slow single-row `INSERT` loop.** With `sync_wal = true`, each auto-commit insert waits for a disk fsync (a median of 5,333 rows/sec in our [throughput report](benchmarks/throughput_results.json), on a volume that skips disk cache flushes). Wrap loops in `BEGIN; ... COMMIT;`, or call `insert_batch` or `bulk_insert`.
 
 **Verifying index or vectorized execution.** Prefix any `SELECT` with `EXPLAIN` to see whether SquishDB used the metadata `COUNT(*)` path, vectorized `GROUP BY`, a columnar hash aggregate, paged secondary index lookup, zone-map pruning, or Bloom pruning.

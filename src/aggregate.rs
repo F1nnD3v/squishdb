@@ -17,7 +17,7 @@ use crate::scan::{column_bytes, pages_to_scan, READ_AHEAD_BYTES};
 use crate::shared::Shared;
 use crate::sql::{
     alias_matches, cmp_matches, collect_expr_columns, default_expr_label, eval_expr_ctx,
-    extract_column_predicates, sql_like, substitute_select_aliases,
+    extract_column_predicates, numbered_column, sql_like, substitute_select_aliases,
     value_to_bool, AggFunc, BinOp, EvalSchema, Expr, SelectItem, SelectStmt,
 };
 use crate::storage::{PageMeta, PageReader};
@@ -2320,8 +2320,8 @@ fn compile(
     };
     let mut order = Vec::with_capacity(sel.order_by.len());
     for (expr, asc) in &sel.order_by {
+        let mut item = numbered_column(expr);
         // A bare name is an alias of the SELECT list first and one of its columns second.
-        let mut item = None;
         if let Expr::Column { table: None, name } = expr {
             let is_alias = |i: &SelectItem| matches!(i, SelectItem::Expr { alias: Some(a), .. } if a.eq_ignore_ascii_case(name));
             let is_column = |i: &SelectItem| {
