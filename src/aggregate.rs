@@ -34,6 +34,9 @@ const PAGES_PER_WORKER: usize = 4;
 /// Keys or groups from which merging or ordering them on all workers beats one thread.
 const MERGE_TOGETHER: usize = if cfg!(debug_assertions) { 64 } else { 16_384 };
 
+/// Besides the maps, `ValueMap::merge_all` holds up to four copies of each pair and ten numbers for it.
+const MERGE_ENTRY_BYTES: usize = 4 * std::mem::size_of::<Pair>() + 10 * std::mem::size_of::<u32>();
+
 // ============================================================================
 // Plan
 // ============================================================================
@@ -75,7 +78,9 @@ pub(crate) struct Plan<'a> {
     key_names: Vec<String>,
     agg_names: Vec<String>,
     pub(crate) needed: Vec<bool>,
-    buffers: Arc<Buffers>,
+    pub(crate) buffers: Arc<Buffers>,
+    /// Tables and names of the columns in the query, if `schema` is that of joined tables.
+    joined: Option<&'a EvalSchema>,
 }
 
 /// Rebuilds `expr` with `f` applied to each child. `None` for aggregates, windows and subqueries.
@@ -143,13 +148,19 @@ fn column(name: String) -> Expr {
 /// Rewrites every column to its name in the schema, without the table alias. `None` if the
 /// expression has a part that a row of this table cannot answer alone.
 pub(crate) fn canonical(expr: &Expr, schema: &TableSchema, alias: &str) -> Option<Expr> {
+    rename_columns(expr, schema, &|table, name| schema.col_index(name).filter(|_| alias_matches(table, alias)))
+}
+
+/// `canonical` with `find` for the number of a column.
+fn rename_columns(
+    expr: &Expr,
+    schema: &TableSchema,
+    find: &dyn Fn(&Option<String>, &str) -> Option<usize>,
+) -> Option<Expr> {
     if let Expr::Column { table, name } = expr {
-        let idx = schema
-            .col_index(name)
-            .filter(|_| alias_matches(table, alias))?;
-        return Some(column(schema.columns[idx].name.clone()));
+        return Some(column(schema.columns[find(table, name)?].name.clone()));
     }
-    map_children(expr, &mut |e| canonical(e, schema, alias))
+    map_children(expr, &mut |e| rename_columns(e, schema, find))
 }
 
 /// The only type that a canonical expression returns besides NULL, or `None` if it varies.
@@ -224,6 +235,31 @@ impl<'a> Plan<'a> {
             agg_names: Vec::new(),
             needed: vec![false; schema.columns.len()],
             buffers: Arc::clone(&db.cache.buffers),
+            joined: None,
+        }
+    }
+
+    /// Over the rows of an inner join. `schema` has a name of its own for each column of `names`.
+    /// `None` if `filter` has a part that the joined row cannot answer.
+    pub(crate) fn for_join(
+        db: &Database,
+        schema: &'a TableSchema,
+        names: &'a EvalSchema,
+        filter: Option<&Expr>,
+    ) -> Result<Option<Self>> {
+        let mut plan = Plan { joined: Some(names), ..Plan::new(db, schema) };
+        if let Some(filter) = filter {
+            let Some(filter) = plan.canonical(filter, "") else { return Ok(None) };
+            collect_expr_columns(&filter, schema, &mut plan.needed)?;
+            plan.filter = Some(filter);
+        }
+        Ok(Some(plan))
+    }
+
+    fn canonical(&self, expr: &Expr, alias: &str) -> Option<Expr> {
+        match self.joined {
+            Some(names) => rename_columns(expr, self.schema, &|table, name| names.resolve(table.as_deref(), name).ok()),
+            None => canonical(expr, self.schema, alias),
         }
     }
 
@@ -271,8 +307,7 @@ impl<'a> Plan<'a> {
     }
 
     fn add_aggregate(&mut self, agg: &AggFunc, alias: &str) -> Option<usize> {
-        let schema = self.schema;
-        let mut arg = |e: &Expr| self.slot(&canonical(e, schema, alias)?);
+        let mut arg = |e: &Expr| self.slot(&self.canonical(e, alias)?);
         let numeric =
             |(slot, t)| matches!(t, ColumnType::Integer | ColumnType::Real).then_some(slot);
         let plan = match agg {
@@ -330,7 +365,7 @@ impl<'a> Plan<'a> {
                 (Expr::Literal(Value::Integer(n)), col @ Expr::Column { .. }) if *op == BinOp::Add => (col, *n),
                 _ => return None,
             };
-            let name = canonical(col, self.schema, alias)?;
+            let name = self.canonical(col, alias)?;
             let Expr::Column { name, .. } = &name else { return None };
             let slot = self.schema.col_index(name)?;
             if self.schema.columns[slot].col_type != ColumnType::Integer {
@@ -351,13 +386,54 @@ impl<'a> Plan<'a> {
         Some(shared().unwrap_or_else(|| expr.clone()))
     }
 
+    /// Rewrites `SUM(CASE ... THEN real ELSE 0 END)`, whose rows have two types, to sums of one type
+    /// each. The integer 0 adds what `0.0` adds, and the sum is an integer if no row has a real.
+    /// shortcut: other integers keep the row path, sum them on their own if a query needs it.
+    fn split_zeros(&self, agg: &AggFunc, alias: &str) -> Option<Expr> {
+        let (AggFunc::Sum(arg) | AggFunc::Avg(arg)) = agg else { return None };
+        let Expr::Case { whens, else_expr } = &**arg else { return None };
+        let is_zero = |e: &Expr| matches!(e, Expr::Literal(Value::Integer(0)));
+        let values = || whens.iter().map(|(_, v)| v).chain(else_expr.as_deref());
+        let is_real = |e: &Expr| self.canonical(e, alias).and_then(|e| static_type(&e, self.schema)) == Some(ColumnType::Real);
+        let is_null = |e: &Expr| matches!(e, Expr::Literal(Value::Null));
+        if !values().any(is_zero) || !values().any(is_real) || !values().all(|e| is_zero(e) || is_real(e) || is_null(e)) {
+            return None;
+        }
+        let with_zeros = |zero: Value| {
+            let value = |e: &Expr| if is_zero(e) { Expr::Literal(zero.clone()) } else { e.clone() };
+            Box::new(Expr::Case {
+                whens: whens.iter().map(|(c, v)| (c.clone(), value(v))).collect(),
+                else_expr: else_expr.as_deref().map(|e| Box::new(value(e))),
+            })
+        };
+        if let AggFunc::Avg(_) = agg {
+            return Some(Expr::Aggregate(AggFunc::Avg(with_zeros(Value::Real(0.0)))));
+        }
+        let has_rows = |arg| Expr::Binary {
+            left: Box::new(Expr::Aggregate(AggFunc::Count(arg, false))),
+            op: BinOp::Gt,
+            right: Box::new(Expr::Literal(Value::Integer(0))),
+        };
+        let sum = Expr::Aggregate(AggFunc::Sum(with_zeros(Value::Real(0.0))));
+        Some(Expr::Case {
+            whens: vec![
+                (has_rows(with_zeros(Value::Null)), sum),
+                (has_rows(with_zeros(Value::Real(0.0))), Expr::Literal(Value::Integer(0))),
+            ],
+            else_expr: None,
+        })
+    }
+
     /// Rewrites an expression of the SELECT list, HAVING or ORDER BY to read `k<n>` for group key
     /// n and `a<n>` for aggregate n. `None` if it reads a column that is not a group key.
     fn over_groups(&mut self, expr: &Expr, alias: &str) -> Option<Expr> {
         if let Expr::Aggregate(agg) = expr {
+            if let Some(split) = self.split_zeros(agg, alias) {
+                return self.over_groups(&split, alias);
+            }
             return Some(column(format!("a{}", self.add_aggregate(agg, alias)?)));
         }
-        if let Some(e) = canonical(expr, self.schema, alias) {
+        if let Some(e) = self.canonical(expr, alias) {
             let name = format!("{:?}", e);
             if let Some(pos) = self.key_names.iter().position(|k| *k == name) {
                 return Some(column(format!("k{}", pos)));
@@ -880,11 +956,51 @@ impl Plan<'_> {
                 },
             });
         }
+        if let Some(cases) = self.cases(expr, t, batch, sel)? {
+            return Ok(cases);
+        }
         let mut values = vec![Value::Null; n];
         for (&row, v) in sel.iter().zip(self.each_row(expr, batch, sel, Ok)?) {
             values[row] = v;
         }
         Ok(ColumnVector::from_values(t, values))
+    }
+
+    /// `compute` for a CASE with numbers. `None` for other expressions, and if one may fail, because
+    /// the first row that fails has to give the error.
+    fn cases(&self, expr: &Expr, t: ColumnType, batch: &ColumnBatch, sel: &[usize]) -> Result<Option<ColumnVector>> {
+        let Expr::Case { whens, else_expr } = expr else { return Ok(None) };
+        if !matches!(t, ColumnType::Integer | ColumnType::Real) || may_fail(expr, self.schema) {
+            return Ok(None);
+        }
+        let mut out = ColumnVector::filled(t, None, batch.row_count);
+        let mut fill = |value: &Expr, rows: &[usize]| -> Result<()> {
+            if rows.is_empty() || matches!(value, Expr::Literal(Value::Null)) {
+                return Ok(());
+            }
+            let values = self.compute(value, t, batch, rows)?;
+            match (&mut out, &values) {
+                (ColumnVector::Int64 { data, valid: Some(valid) }, ColumnVector::Int64 { data: from, .. }) => {
+                    rows.iter().for_each(|&row| (data[row], valid[row]) = (from[row], values.is_valid(row)));
+                }
+                (ColumnVector::Float64 { data, valid: Some(valid) }, ColumnVector::Float64 { data: from, .. }) => {
+                    rows.iter().for_each(|&row| (data[row], valid[row]) = (from[row], values.is_valid(row)));
+                }
+                _ => return Err(Error::Sql("CASE has values of another type".into())),
+            }
+            Ok(())
+        };
+        let mut rest = sel.to_vec();
+        for (condition, value) in whens {
+            let taken = self.filter(condition, batch, rest.clone())?;
+            let mut next = taken.iter().peekable();
+            rest.retain(|row| next.next_if_eq(&row).is_none());
+            fill(value, &taken)?;
+        }
+        if let Some(value) = else_expr {
+            fill(value, &rest)?;
+        }
+        Ok(Some(out))
     }
 
     /// Filters a batch and adds the computed columns to it. Returns the rows to aggregate.
@@ -982,6 +1098,10 @@ struct ValueMap {
     slot: usize,
     texts: StrGroupMap,
     is_text: bool,
+    is_real: bool,
+    /// Pairs whose first row has `-0.0`, which has the code of `0.0`, and the key it is in. Both
+    /// ascend. Only the last key of a group has them, since a group takes the values of its first row.
+    negative_zeros: Vec<(u32, usize)>,
     map: PairMap,
 }
 
@@ -991,6 +1111,8 @@ impl ValueMap {
             slot,
             texts: StrGroupMap::new(),
             is_text: false,
+            is_real: false,
+            negative_zeros: Vec::new(),
             map: PairMap::default(),
         }
     }
@@ -1009,22 +1131,25 @@ impl ValueMap {
             Some(ColumnVector::Int64 { data, valid }) => {
                 rows.for_each(|(i, row)| f(map, i, some(valid, row).then(|| data[row])));
             }
-            Some(ColumnVector::Float64 { data, valid }) => rows.for_each(|(i, row)| {
-                let code = |v: f64| {
-                    if v.is_nan() {
-                        f64::NAN
-                    } else if v == 0.0 {
-                        0.0
-                    } else {
-                        v
-                    }
-                };
-                f(
-                    map,
-                    i,
-                    some(valid, row).then(|| code(data[row]).to_bits() as i64),
-                );
-            }),
+            Some(ColumnVector::Float64 { data, valid }) => {
+                self.is_real = true;
+                rows.for_each(|(i, row)| {
+                    let code = |v: f64| {
+                        if v.is_nan() {
+                            f64::NAN
+                        } else if v == 0.0 {
+                            0.0
+                        } else {
+                            v
+                        }
+                    };
+                    f(
+                        map,
+                        i,
+                        some(valid, row).then(|| code(data[row]).to_bits() as i64),
+                    );
+                });
+            }
             Some(ColumnVector::Text { data, valid }) => {
                 self.is_text = true;
                 rows.for_each(|(i, row)| {
@@ -1057,6 +1182,7 @@ impl ValueMap {
     /// Adds the texts of `other` and returns their new numbers.
     fn merge_texts(&mut self, other: &ValueMap) -> Vec<i64> {
         self.is_text |= other.is_text;
+        self.is_real |= other.is_real;
         let new = |id| self.texts.get_or_insert_with_hash(other.texts.key(id), other.texts.hash(id)).0;
         (0..other.texts.len()).map(new).map(|id| id as i64).collect()
     }
@@ -1116,11 +1242,13 @@ impl ValueMap {
             ids
         });
         self.map.pairs.reserve_exact(numbered.iter().map(|(_, first)| first.len()).sum());
-        for (ids, (pairs, _)) in ids.iter_mut().zip(&split) {
+        for ((ids, (pairs, _)), other) in ids.iter_mut().zip(&split).zip(others) {
             for (id, pair) in ids.iter_mut().zip(pairs).filter(|(id, _)| **id != EMPTY) {
                 *id = self.map.pairs.len() as u32;
                 self.map.pairs.push(*pair);
             }
+            let zeros = other.negative_zeros.iter().map(|&(zero, key)| (ids[zero as usize], key));
+            self.negative_zeros.extend(zeros.filter(|&(id, _)| id != EMPTY));
         }
         let firsts = pool.execute_each(&numbered, |(_, first)| {
             first.iter().map(|&(part, id)| ids[part][id as usize]).collect::<Vec<u32>>()
@@ -1144,22 +1272,29 @@ impl ValueMap {
         prevs: &'m [u32],
     ) -> impl Iterator<Item = (u32, bool)> + 'm {
         let texts = self.merge_texts(other);
-        other.map.pairs.iter().map(move |p| {
+        let mut negative_zeros = other.negative_zeros.iter().peekable();
+        other.map.pairs.iter().enumerate().map(move |(from, p)| {
             let code = if other.is_text && !p.null {
                 texts[p.code as usize]
             } else {
                 p.code
             };
-            self.map.insert(Pair {
+            let (id, new) = self.map.insert(Pair {
                 prev: prevs[p.prev as usize],
                 null: p.null,
                 code,
-            })
+            });
+            while let Some(&(_, key)) = negative_zeros.next_if(|&&(zero, _)| zero as usize == from) {
+                if new {
+                    self.negative_zeros.push((id, key));
+                }
+            }
+            (id, new)
         })
     }
 
     fn mem_bytes(&self) -> usize {
-        self.map.mem_bytes() + self.texts.mem_bytes()
+        self.map.mem_bytes() + self.texts.mem_bytes() + self.negative_zeros.len() * 16
     }
 }
 
@@ -1208,11 +1343,31 @@ fn number_groups(keys: &mut [ValueMap], batch: &ColumnBatch, sel: &[usize], gids
         // Such a batch has no computed columns.
         return;
     }
-    for key in keys {
+    let mut next = keys.last().map_or(0, |key| key.map.pairs.len() as u32);
+    for key in keys.iter_mut() {
         key.each_code(batch, sel, |map, i, code| {
             let pair = Pair { prev: gids[i], null: code.is_none(), code: code.unwrap_or(0) };
             gids[i] = map.insert(pair).0;
         });
+    }
+    let columns = keys.iter().enumerate().map(|(k, key)| (k, &batch.columns[key.slot]));
+    let reals: Vec<_> = columns.filter(|(_, c)| matches!(c, Some(ColumnVector::Float64 { .. }))).collect();
+    if reals.is_empty() {
+        return;
+    }
+    let mut zeros = Vec::new();
+    for (&row, &gid) in sel.iter().zip(&*gids) {
+        if gid == next {
+            next += 1;
+            // The value of a NULL does not matter, since its pair has no code.
+            let negative = |c: &Option<ColumnVector>| {
+                matches!(c, Some(ColumnVector::Float64 { data, .. }) if data[row].to_bits() == (-0.0f64).to_bits())
+            };
+            zeros.extend(reals.iter().filter(|(_, c)| negative(c)).map(|&(k, _)| (gid, k)));
+        }
+    }
+    if let Some(last) = keys.last_mut() {
+        last.negative_zeros.extend(zeros);
     }
 }
 
@@ -1277,11 +1432,21 @@ impl Groups {
     }
 
     /// Like `ingest` for each page in turn. Every aggregate takes the rows in scan order, so each
-    /// of them can have its own worker.
-    fn ingest_pages(&mut self, pool: &ParallelPool, pages: &mut [NumberedPage]) {
-        for page in pages.iter_mut().filter(|p| !p.sel.is_empty()) {
-            let ids = self.merge_keys(&page.keys);
-            page.gids.iter_mut().for_each(|gid| *gid = ids[*gid as usize]);
+    /// of them can have its own worker. The keys of all pages merge `together` or one after another.
+    fn ingest_pages(&mut self, pool: &ParallelPool, pages: &mut [NumberedPage], together: bool) {
+        if together {
+            let keys: Vec<&[ValueMap]> = pages.iter().map(|page| &page.keys[..]).collect();
+            let ids = self.merge_all_keys(pool, &keys);
+            let pages: Vec<_> = pages.iter_mut().zip(&ids).map(Mutex::new).collect();
+            pool.execute_each(&pages, |page| {
+                let (page, ids) = &mut *page.lock().unwrap_or_else(|e| e.into_inner());
+                page.gids.iter_mut().for_each(|gid| *gid = ids[*gid as usize]);
+            });
+        } else {
+            for page in pages.iter_mut().filter(|p| !p.sel.is_empty()) {
+                let ids = self.merge_keys(&page.keys);
+                page.gids.iter_mut().for_each(|gid| *gid = ids[*gid as usize]);
+            }
         }
         self.resize();
         let aggs: Vec<_> = self.aggs.iter_mut().map(Mutex::new).collect();
@@ -1315,13 +1480,23 @@ impl Groups {
         }
     }
 
-    /// `merge` of all `parts` into empty groups, on all workers.
-    fn merge_all(&mut self, pool: &ParallelPool, parts: &[Groups]) {
-        let mut gids = vec![vec![0u32]; parts.len()];
+    /// `merge_keys` of all `parts`, on all workers.
+    fn merge_all_keys(&mut self, pool: &ParallelPool, parts: &[&[ValueMap]]) -> Vec<Vec<u32>> {
+        let mut gids = vec![vec![0u32]; parts.len() + 1];
         for (k, key) in self.keys.iter_mut().enumerate() {
-            let others: Vec<&ValueMap> = parts.iter().map(|part| &part.keys[k]).collect();
+            // The old groups come first, so they keep their numbers.
+            let old = std::mem::replace(key, ValueMap::new(key.slot));
+            let others: Vec<&ValueMap> = std::iter::once(&old).chain(parts.iter().map(|part| &part[k])).collect();
             gids = key.merge_all(pool, &others, &gids);
         }
+        gids.remove(0);
+        gids
+    }
+
+    /// `merge` of all `parts` into empty groups, on all workers.
+    fn merge_all(&mut self, pool: &ParallelPool, parts: &[Groups]) {
+        let keys: Vec<&[ValueMap]> = parts.iter().map(|part| &part.keys[..]).collect();
+        let gids = self.merge_all_keys(pool, &keys);
         self.resize();
         let aggs: Vec<_> = self.aggs.iter_mut().enumerate().map(|(a, agg)| (a, Mutex::new(agg))).collect();
         pool.execute_each(&aggs, |(a, agg)| {
@@ -1357,6 +1532,12 @@ impl Groups {
             Some(key) => match self.key_code(slot, gid) {
                 None => Value::Null,
                 Some(code) if key.is_text => Value::Text(key.texts.key(code as usize).to_owned()),
+                Some(0) if key.is_real => {
+                    let zeros = self.keys.last().map_or(&[][..], |last| &last.negative_zeros);
+                    let negative = zeros.binary_search(&(gid as u32, slot)).is_ok();
+                    Value::Real(if negative { -0.0 } else { 0.0 })
+                }
+                Some(code) if key.is_real => Value::Real(f64::from_bits(code as u64)),
                 Some(code) => Value::Integer(code),
             },
             None => match &self.aggs[slot - self.keys.len()] {
@@ -1376,8 +1557,8 @@ impl Groups {
                 };
                 text(a).cmp(&text(b))
             }
-            Some(_) => self.key_code(slot, a).cmp(&self.key_code(slot, b)),
-            None => self.value(slot, a).sql_cmp(&self.value(slot, b)),
+            Some(key) if !key.is_real => self.key_code(slot, a).cmp(&self.key_code(slot, b)),
+            _ => self.value(slot, a).sql_cmp(&self.value(slot, b)),
         }
     }
 }
@@ -1387,6 +1568,63 @@ impl Groups {
 // ============================================================================
 
 impl Database {
+    /// Adds the rows of all `pages` to `groups`. One worker takes each page, and then one each
+    /// aggregate, which gets the rows in the order of the pages.
+    #[allow(clippy::too_many_arguments)]
+    fn group_in_order<P: Sync>(
+        &self,
+        plan: &Plan,
+        groups: &mut Groups,
+        groups_held: &mut Held,
+        what: &str,
+        pages: &[P],
+        workers: usize,
+        page_bytes: &dyn Fn(&P) -> usize,
+        load: impl Fn(&P) -> Result<(ColumnBatch, Vec<usize>)> + Sync,
+    ) -> Result<()> {
+        let read_ahead = self.memory.share(READ_AHEAD_BYTES);
+        let number = |page: &P| -> Result<NumberedPage> {
+            let (mut batch, sel) = load(page)?;
+            let (mut keys, mut gids) = (plan.key_maps(), plan.buffers.take(sel.len()));
+            number_groups(&mut keys, &batch, &sel, &mut gids);
+            for (slot, column) in batch.columns.iter_mut().enumerate() {
+                if !plan.aggs.iter().any(|agg| agg.reads(slot)) {
+                    plan.buffers.give_columns([column.take()]);
+                }
+            }
+            Ok(NumberedPage { batch, sel, keys, gids })
+        };
+        let mut pages_held = self.memory.hold();
+        let mut rest = pages;
+        while !rest.is_empty() {
+            let mut bytes = 0;
+            let fits = rest.iter().take(workers * PAGES_PER_WORKER).take_while(|page| {
+                bytes += page_bytes(page);
+                bytes <= read_ahead
+            });
+            let (window, tail) = rest.split_at(fits.count().max(1));
+            rest = tail;
+            pages_held.set(what, || window.iter().map(page_bytes).sum())?;
+            let numbered: Result<Vec<_>> = self.pool.execute_each(window, number).into_iter().collect();
+            let mut numbered = numbered?;
+            let new = key_entries(numbered.iter().map(|page| &page.keys[..]));
+            let old = key_entries([&groups.keys[..]]);
+            // The merge of all visits the old groups again.
+            let mut merge_held = self.memory.hold();
+            let together = new >= MERGE_TOGETHER
+                && old <= 4 * new
+                && merge_held.add(what, || (old + new) * MERGE_ENTRY_BYTES).is_ok();
+            groups.ingest_pages(&self.pool, &mut numbered, together);
+            drop(merge_held);
+            for page in numbered {
+                plan.give(page.batch, page.sel);
+                plan.buffers.give(page.gids);
+            }
+            groups_held.set(what, || groups.mem_bytes())?;
+        }
+        Ok(())
+    }
+
     fn aggregate(
         &mut self,
         plan: &Plan,
@@ -1431,39 +1669,8 @@ impl Database {
                 groups_held.set(&what, || groups.mem_bytes())?;
             }
         } else if rounds {
-            // One worker per page, and then one per aggregate, which takes the rows in scan order.
-            let read_ahead = memory.share(READ_AHEAD_BYTES);
-            let number = |page: &&Shared<PageMeta>| -> Result<NumberedPage> {
-                let (mut batch, sel) = load(&mut PageReader::new(path, cache), page)?;
-                let (mut keys, mut gids) = (plan.key_maps(), plan.buffers.take(sel.len()));
-                number_groups(&mut keys, &batch, &sel, &mut gids);
-                for (slot, column) in batch.columns.iter_mut().enumerate() {
-                    if !plan.aggs.iter().any(|agg| agg.reads(slot)) {
-                        plan.buffers.give_columns([column.take()]);
-                    }
-                }
-                Ok(NumberedPage { batch, sel, keys, gids })
-            };
-            let mut pages_held = memory.hold();
-            let mut rest = &pages[..];
-            while !rest.is_empty() {
-                let mut bytes = 0;
-                let fits = rest.iter().take(workers * PAGES_PER_WORKER).take_while(|page| {
-                    bytes += page_bytes(page);
-                    bytes <= read_ahead
-                });
-                let (window, tail) = rest.split_at(fits.count().max(1));
-                rest = tail;
-                pages_held.set(&what, || window.iter().map(|p| page_bytes(p)).sum())?;
-                let numbered: Result<Vec<_>> = self.pool.execute_each(window, number).into_iter().collect();
-                let mut numbered = numbered?;
-                groups.ingest_pages(&self.pool, &mut numbered);
-                for page in numbered {
-                    plan.give(page.batch, page.sel);
-                    plan.buffers.give(page.gids);
-                }
-                groups_held.set(&what, || groups.mem_bytes())?;
-            }
+            let load = |page: &&Shared<PageMeta>| load(&mut PageReader::new(path, cache), page);
+            self.group_in_order(plan, &mut groups, &mut groups_held, &what, &pages, workers, &|page| page_bytes(page), load)?;
         } else {
             let shard_len = pages.len().div_ceil(workers);
             let shards: Vec<&[&Shared<PageMeta>]> = pages.chunks(shard_len).collect();
@@ -1483,11 +1690,9 @@ impl Database {
                     Ok((part, held))
                 });
             let parts = parts.into_iter().collect::<Result<Vec<_>>>()?;
-            let entries: usize = parts.iter().flat_map(|(part, _)| &part.keys).map(|key| key.map.pairs.len()).sum();
-            // Besides the parts, `merge_all` holds up to four copies of each pair and ten numbers for it.
+            let entries = key_entries(parts.iter().map(|(part, _)| &part.keys[..]));
             let mut merge_held = memory.hold();
-            let copies = || entries * (4 * std::mem::size_of::<Pair>() + 10 * std::mem::size_of::<u32>());
-            let fits = merge_held.add(&what, copies).is_ok();
+            let fits = merge_held.add(&what, || entries * MERGE_ENTRY_BYTES).is_ok();
             if entries >= MERGE_TOGETHER && fits {
                 let (parts, held): (Vec<Groups>, Vec<Held>) = parts.into_iter().unzip();
                 groups.merge_all(&self.pool, &parts);
@@ -1521,6 +1726,10 @@ impl Database {
     }
 }
 
+fn key_entries<'k>(parts: impl IntoIterator<Item = &'k [ValueMap]>) -> usize {
+    parts.into_iter().flatten().map(|key| key.map.pairs.len()).sum()
+}
+
 /// An output or sort column: a value of the group, or an expression over them for every group.
 enum Output {
     Slot(usize),
@@ -1548,10 +1757,84 @@ fn run(
     alias: &str,
 ) -> Result<Option<(Vec<String>, Vec<Vec<Value>>, String)>> {
     let mut plan = Plan::new(db, schema);
-    let Some((items, having, order)) = compile(db, &mut plan, sel, alias)? else {
+    if !sel.joins.is_empty() || !plan.set_filter(db, sel, alias)? {
+        return Ok(None);
+    }
+    let names = EvalSchema::from_single(alias, schema);
+    let Some(compiled) = compile(db, &mut plan, sel, &names, alias)? else {
         return Ok(None);
     };
     let (groups, metrics) = db.aggregate(&plan, plan.filter.as_ref())?;
+    let (labels, rows) = output(db, sel, &plan, compiled, &groups)?;
+    let parallel = match metrics.parallel_workers {
+        0 | 1 => String::new(),
+        n => format!(" | PARALLEL (workers={})", n),
+    };
+    let text = format!(
+        "COLUMNAR SCAN + HASH AGGREGATE '{}' (group_by={}){} | total_pages={} | pruned: zonemap={} bloom={} | scanned={} -> {} groups",
+        schema.name,
+        sel.group_by.len(),
+        parallel,
+        metrics.total_pages,
+        metrics.pruned_by_zonemap,
+        metrics.pruned_by_bloom,
+        metrics.pages_scanned,
+        rows.len()
+    );
+    Ok(Some((labels, rows, text)))
+}
+
+/// Runs the aggregates of `sel` over joined rows. `prepare` gets the finished plan and returns the
+/// batches, the bytes of each, and what makes the columns of one. Needs a plan from
+/// `Plan::for_join`. `None` if the row path has to run it.
+#[allow(clippy::type_complexity)]
+pub(crate) fn aggregate_join<B: Sync, L>(
+    db: &Database,
+    sel: &SelectStmt,
+    mut plan: Plan,
+    prepare: impl FnOnce(&Plan) -> Result<Option<(Vec<B>, usize, L)>>,
+) -> Result<Option<(Vec<String>, Vec<Vec<Value>>)>>
+where
+    L: Fn(&B, &Plan) -> ColumnBatch + Sync,
+{
+    let Some(names) = plan.joined else { return Ok(None) };
+    let Some(compiled) = compile(db, &mut plan, sel, names, "")? else {
+        return Ok(None);
+    };
+    let Some((batches, batch_bytes, make)) = prepare(&plan)? else {
+        return Ok(None);
+    };
+    let (mut groups, mut held) = (Groups::new(&plan), db.memory.hold());
+    let workers = db.memory.workers(db.pool.worker_count(), || batch_bytes);
+    let load = |rows: &B| {
+        let mut batch = make(rows, &plan);
+        let sel = plan.prepare(&mut batch, &[])?;
+        Ok((batch, sel))
+    };
+    db.group_in_order(&plan, &mut groups, &mut held, "GROUP BY after JOIN", &batches, workers, &|_| batch_bytes, load)?;
+    output(db, sel, &plan, compiled, &groups).map(Some)
+}
+
+/// The columns that `aggregate_join` reads, or `None` if the row path has to run the query.
+pub(crate) fn columns_after_join(
+    db: &Database,
+    sel: &SelectStmt,
+    schema: &TableSchema,
+    names: &EvalSchema,
+    filter: Option<&Expr>,
+) -> Result<Option<Vec<bool>>> {
+    let Some(mut plan) = Plan::for_join(db, schema, names, filter)? else { return Ok(None) };
+    Ok(compile(db, &mut plan, sel, names, "")?.map(|_| plan.needed))
+}
+
+/// The labels and rows of the result.
+fn output(
+    db: &Database,
+    sel: &SelectStmt,
+    plan: &Plan,
+    (items, having, order): Compiled,
+    groups: &Groups,
+) -> Result<(Vec<String>, Vec<Vec<Value>>)> {
     let overflowed = |agg: &AggState| matches!(agg, AggState::Plain(_, col) if col.overflowed());
     if groups.aggs.iter().any(overflowed) {
         return Err(integer_overflow());
@@ -1571,16 +1854,26 @@ fn run(
         }
         let mut used = vec![false; slots];
         mark_slots(expr, &names, &mut used);
-        let mut row = vec![Value::Null; slots];
-        let values = (0..groups.len()).map(|gid| {
-            for slot in (0..slots).filter(|&s| used[s]) {
-                row[slot] = groups.value(slot, gid);
-            }
-            eval_expr_ctx(expr, &group_schema, Some(&row), None, None)
-        });
-        Ok(Output::Values(values.collect::<Result<_>>()?))
+        let evaluate = |gids: std::ops::Range<usize>| -> Result<Vec<Value>> {
+            let mut row = vec![Value::Null; slots];
+            let values = gids.map(|gid| {
+                for slot in (0..slots).filter(|&s| used[s]) {
+                    row[slot] = groups.value(slot, gid);
+                }
+                eval_expr_ctx(expr, &group_schema, Some(&row), None, None)
+            });
+            values.collect()
+        };
+        let len = groups.len();
+        if len < MERGE_TOGETHER {
+            return Ok(Output::Values(evaluate(0..len)?));
+        }
+        let share = len.div_ceil(db.pool.worker_count());
+        let shares: Vec<_> = (0..len).step_by(share).map(|start| start..(start + share).min(len)).collect();
+        let parts = db.pool.execute_each(&shares, |share| evaluate(share.clone()));
+        Ok(Output::Values(parts.into_iter().collect::<Result<Vec<_>>>()?.concat()))
     };
-    let mut held = db.memory().hold();
+    let mut held = db.memory.hold();
     let mut output = |expr: &Expr| -> Result<Output> {
         let out = output(expr)?;
         held.add("The GROUP BY result", || match &out {
@@ -1665,22 +1958,7 @@ fn run(
         }
         SelectItem::Wildcard(_) => None,
     });
-    let parallel = match metrics.parallel_workers {
-        0 | 1 => String::new(),
-        n => format!(" | PARALLEL (workers={})", n),
-    };
-    let text = format!(
-        "COLUMNAR SCAN + HASH AGGREGATE '{}' (group_by={}){} | total_pages={} | pruned: zonemap={} bloom={} | scanned={} -> {} groups",
-        schema.name,
-        sel.group_by.len(),
-        parallel,
-        metrics.total_pages,
-        metrics.pruned_by_zonemap,
-        metrics.pruned_by_bloom,
-        metrics.pages_scanned,
-        rows.len()
-    );
-    Ok(Some((labels.collect(), rows, text)))
+    Ok((labels.collect(), rows))
 }
 
 fn mark_slots(expr: &Expr, names: &[String], used: &mut [bool]) {
@@ -1702,23 +1980,17 @@ fn compile(
     db: &Database,
     plan: &mut Plan,
     sel: &SelectStmt,
+    names: &EvalSchema,
     alias: &str,
 ) -> Result<Option<Compiled>> {
-    let schema = plan.schema;
-    if !sel.joins.is_empty() || sel.distinct {
-        return Ok(None);
-    }
-    let names = EvalSchema::from_single(alias, schema);
-    if !plan.set_filter(db, sel, alias)? {
+    if sel.distinct {
         return Ok(None);
     }
     for expr in &sel.group_by {
-        let resolved = substitute_select_aliases(expr, &sel.items, &names, false)?;
-        // `-0.0` and `0.0` are one group, whose value is that of its first row, so a REAL key
-        // would need more than the pair maps hold.
-        let key = canonical(&resolved, schema, alias).and_then(|key| {
+        let resolved = substitute_select_aliases(expr, &sel.items, names, false)?;
+        let key = plan.canonical(&resolved, alias).and_then(|key| {
             let (slot, t) = plan.slot(&key)?;
-            matches!(t, ColumnType::Integer | ColumnType::Text).then_some((slot, key))
+            (t != ColumnType::Blob).then_some((slot, key))
         });
         let Some((slot, key)) = key else {
             return Ok(None);
@@ -1740,7 +2012,7 @@ fn compile(
         items.push(expr);
     }
     let mut over_groups = |expr: &Expr| -> Result<Option<Expr>> {
-        let resolved = substitute_select_aliases(expr, &sel.items, &names, true)?;
+        let resolved = substitute_select_aliases(expr, &sel.items, names, true)?;
         Ok(plan.over_groups(&resolved, alias))
     };
     let having = match &sel.having {

@@ -375,6 +375,12 @@ const AGGREGATES: &[&str] = &[
     "SUM(CASE WHEN d = 'a' THEN 1 ELSE 0 END)",
     "SUM(CASE WHEN i > 0 THEN r END)",
     "SUM(CASE WHEN i > 0 THEN r ELSE 1 END)",
+    "SUM(CASE WHEN i > 0 THEN r ELSE 0 END)",
+    "SUM(CASE WHEN d LIKE '%a%' THEN 0 WHEN i > 2 THEN r * (1 - i) WHEN u IS NULL THEN NULL ELSE 0 END)",
+    "AVG(CASE WHEN d = 'a' THEN r ELSE 0 END)",
+    "SUM(CASE WHEN i > 2 THEN i WHEN i > 0 THEN n ELSE id END)",
+    "SUM(CASE WHEN i > 2 THEN big + 1 ELSE i END)",
+    "MIN(CASE WHEN d THEN CASE WHEN i > 0 THEN r WHEN r > 0 THEN -r END ELSE 0.5 END)",
     "SUM(d)",
     "SUM(1)",
     "AVG(i)",
@@ -550,12 +556,13 @@ fn issue_shapes_leave_the_row_path_and_the_others_keep_it() {
         "SELECT SUM(r * (1 - i)) FROM t WHERE d LIKE '%a%'",
         "SELECT 1, u, COUNT(*) FROM t GROUP BY 1, u",
         "SELECT i, id / 60 - id / 3600 * 60 AS m, COUNT(*) FROM t GROUP BY i, m",
+        "SELECT r, COUNT(DISTINCT i) FROM t GROUP BY r",
+        "SELECT r, 0 - r, -r, COUNT(*) FROM t GROUP BY r, 0 - r, -r",
     ] {
         assert!(is_columnar(&mut db, sql), "{sql}\n{}", plan(&mut db, sql));
         assert!(check(&mut db, sql));
     }
     for sql in [
-        "SELECT r, COUNT(DISTINCT i) FROM t GROUP BY r",
         "SELECT u, COUNT(DISTINCT i) FROM t GROUP BY i",
         "SELECT DISTINCT COUNT(DISTINCT i) FROM t GROUP BY d",
         "SELECT COUNT(DISTINCT b) FROM t",
@@ -812,8 +819,8 @@ fn many_groups_with_several_keys_leave_the_typed_path() {
             ("few, later, u", true),
             ("few, d", false),
             ("later, few, d", false),
-            // `try_aggregate` has no REAL keys, so the typed path starts again.
-            ("k, r", false),
+            ("k, r", true),
+            ("r, u", true),
         ];
         for step in [
             "",
@@ -1057,6 +1064,56 @@ fn sums_of_a_column_and_a_constant_match_the_row_path() {
     }
 }
 
+/// The typed path picks the groups of the result before it builds their values.
+#[test]
+fn one_key_picks_its_groups_like_the_row_path() {
+    for workers in [1, 4] {
+        let file = TempDb::new(&format!("pick{workers}"));
+        let mut db = file.open(512, workers);
+        db.execute("CREATE TABLE t (id INTEGER, k INTEGER, d TEXT, u TEXT, v INTEGER, big INTEGER, few TEXT, r REAL)").unwrap();
+        let row = |id: i64| {
+            let n = id * 7919 % 10_007;
+            let null = |every: i64, v: Value| if n % every == 0 { Value::Null } else { v };
+            vec![
+                Value::Integer(id),
+                null(50, Value::Integer(n % 900 - 450)),
+                null(60, Value::Text(format!("d{}", n % 7))),
+                null(70, Value::Text(format!("text {}", n % 1300))),
+                null(4, Value::Integer(n % 13 - 6)),
+                Value::Integer(if n % 900 == 77 { i64::MAX / 2 } else { 1 }),
+                Value::Text(format!("f{}", n % 3)),
+                null(80, Value::Real([-0.0, 0.0, 0.5][n as usize % 3] * (n % 40) as f64)),
+            ]
+        };
+        let check_all = |db: &mut Database, filled: bool| {
+            for key in ["k", "d", "u", "r"] {
+                for having in ["", "HAVING c > 3", "HAVING COUNT(*) <= 2", "HAVING s <> 0", "HAVING s >= 1000000", "HAVING {k} < 'd3'", "HAVING {k} > 17", "HAVING c = NULL"] {
+                    for order in ["ORDER BY {k}", "ORDER BY {k} DESC LIMIT 7", "ORDER BY s DESC, {k} LIMIT 5 OFFSET 3", "ORDER BY m, c DESC, {k}", "ORDER BY few, {k} LIMIT 9 OFFSET 100000", "ORDER BY {k} LIMIT 0"] {
+                        let sql = format!("SELECT COUNT(*) AS c, {{k}}, SUM(v) AS s, MIN(few) AS few, MAX(v) AS m, AVG(v), {{k}} AS again FROM t GROUP BY {{k}} {having} {order}").replace("{k}", key);
+                        assert!(!filled || plan(db, &sql).contains("VECTORIZED COLUMNAR SCAN"), "{sql}");
+                        check_ordered(db, &sql);
+                    }
+                }
+            }
+        };
+        check_all(&mut db, false);
+        db.bulk_insert("t", (0..6000).map(row).collect()).unwrap();
+        db.execute("DELETE FROM t WHERE id BETWEEN 1000 AND 1100; UPDATE t SET v = 40 WHERE id < 30").unwrap();
+        check_all(&mut db, true);
+        // Twelve rows of one group add up to more than fits. HAVING decides on the row path.
+        for sql in [
+            "SELECT k, SUM(big) FROM t GROUP BY k ORDER BY k LIMIT 3",
+            "SELECT k, SUM(big) FROM t GROUP BY k HAVING k < 0 ORDER BY k",
+            "SELECT u, SUM(big) FROM t GROUP BY u ORDER BY u",
+            "SELECT few, SUM(big) FROM t GROUP BY few ORDER BY few",
+        ] {
+            check_ordered(&mut db, sql);
+        }
+        assert!(run(&mut db, "SELECT k, SUM(big) FROM t GROUP BY k ORDER BY k LIMIT 3").is_err());
+        assert_eq!(rows(&mut db, "SELECT k, SUM(big) FROM t WHERE big = 1 GROUP BY k").len(), 882);
+    }
+}
+
 /// Sums of reals keep the typed path, whose digits depend on the pages of each worker.
 #[test]
 fn few_groups_with_several_keys_use_the_pair_maps_if_nothing_rounds() {
@@ -1072,7 +1129,7 @@ fn few_groups_with_several_keys_use_the_pair_maps_if_nothing_rounds() {
             ("a, b", "SUM(r)", false),
             ("a, b", "AVG(a)", false),
             ("a, b", "MIN(r)", false),
-            ("a, r", "COUNT(*)", false),
+            ("a, r", "COUNT(*)", true),
             ("TIME_BUCKET(5, a), b", "COUNT(*)", false),
         ];
         let check_all = |db: &mut Database, any: bool, pages: bool| {
@@ -1111,4 +1168,38 @@ fn few_groups_with_several_keys_use_the_pair_maps_if_nothing_rounds() {
         db.execute("DELETE FROM t WHERE id BETWEEN 1000 AND 1700; UPDATE t SET a = 77 WHERE id = 5000").unwrap();
         check_all(&mut db, true, true);
     }
+}
+
+#[test]
+fn a_sum_with_zeros_keeps_its_type() {
+    let file = TempDb::new("zeros");
+    let mut db = file.open(64, 4);
+    db.execute("CREATE TABLE t (g INTEGER, i INTEGER, r REAL)").unwrap();
+    // Group 0 has reals, group 1 only zeros, group 2 only NULL, and group 3 only the real -0.0.
+    let row = |n: i64| {
+        let g = n % 4;
+        let real = if g == 3 { -0.0 } else { 0.1 * n as f64 };
+        vec![Value::Integer(g), Value::Integer([n % 2, 0, 5, 1][g as usize]), Value::Real(real)]
+    };
+    db.bulk_insert("t", (0..400).map(row).collect()).unwrap();
+    db.execute("INSERT INTO t VALUES (4, 1, NULL), (4, 9, 7.5)").unwrap();
+    let sum = "SUM(CASE WHEN i = 1 THEN r WHEN i = 5 THEN NULL ELSE 0 END)";
+    let sql = format!("SELECT g, {sum} FROM t GROUP BY g ORDER BY g");
+    assert!(is_columnar(&mut db, &sql) && check(&mut db, &sql));
+    let got = rows(&mut db, &sql);
+    assert!(matches!(
+        [&got[0][1], &got[1][1], &got[2][1], &got[3][1], &got[4][1]],
+        [Value::Integer(0), Value::Integer(0), Value::Null, Value::Real(_), Value::Integer(0)]
+    ), "{got:?}");
+    for sql in [
+        format!("SELECT {sum}, AVG(CASE WHEN i = 1 THEN r ELSE 0 END), 100.0 * {sum} / SUM(r) FROM t"),
+        format!("SELECT {sum} FROM t WHERE g = 1"),
+        format!("SELECT {sum} FROM t WHERE g = 9"),
+        format!("SELECT g, COUNT(*) FROM t GROUP BY g HAVING {sum} = 0 ORDER BY {sum}, g"),
+    ] {
+        assert!(is_columnar(&mut db, &sql) && check(&mut db, &sql), "{sql}");
+    }
+    // Another integer keeps the row path.
+    let sql = "SELECT SUM(CASE WHEN i = 1 THEN r ELSE 1 END) FROM t";
+    assert!(!is_columnar(&mut db, sql) && check(&mut db, sql));
 }
