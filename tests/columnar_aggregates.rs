@@ -915,8 +915,20 @@ fn groups_of_all_workers_merge_in_the_order_of_the_rows() {
                      FROM t GROUP BY {keys} {rest}"
                 );
                 assert!(check(&mut db, &sql), "{sql}");
+                // Without DISTINCT, the workers divide the groups.
+                let sql = format!(
+                    "SELECT {keys}, few + 1, COUNT(few) AS c, SUM(few), AVG(k), MIN(r), MAX(u) AS most, MIN(k) AS least, FIRST(u, id), LAST(r, id) \
+                     FROM t GROUP BY {keys}, few {rest}"
+                );
+                assert!(check(&mut db, &sql), "{sql}");
             }
         }
+    }
+    // One group fails in HAVING, and it is not among the first ones.
+    assert!(!check(&mut db, "SELECT id, k, COUNT(*) FROM t GROUP BY id, k HAVING SUM(big) + 6 > 0 ORDER BY id LIMIT 3"));
+    for limit in ["LIMIT 0", "LIMIT 3 OFFSET 50000", "LIMIT 100 OFFSET 11000"] {
+        assert!(check(&mut db, &format!("SELECT id, k, COUNT(*) FROM t GROUP BY id, k ORDER BY k DESC, id {limit}")));
+        assert!(check(&mut db, &format!("SELECT id, k, COUNT(*) FROM t GROUP BY id, k {limit}")));
     }
     // The total of one group fits, and the total of the other does not.
     assert!(check(&mut db, "SELECT id, SUM(big) FROM t GROUP BY id"));

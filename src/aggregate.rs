@@ -35,6 +35,13 @@ const PAGES_PER_WORKER: usize = 4;
 /// Keys or groups from which merging or ordering them on all workers beats one thread.
 const MERGE_TOGETHER: usize = if cfg!(debug_assertions) { 64 } else { 16_384 };
 
+/// A worker starts another part at this number of groups if they have few rows each. The maps of a
+/// part then stay in the cache of a core.
+const PART_GROUPS: usize = if cfg!(debug_assertions) { 48 } else { 16_384 };
+
+/// Groups are not spread evenly over the shares, so each worker takes several.
+const SHARES_PER_WORKER: usize = 4;
+
 /// Besides the maps, `ValueMap::merge_all` holds up to four copies of each pair and ten numbers for it.
 const MERGE_ENTRY_BYTES: usize = 4 * std::mem::size_of::<Pair>() + 10 * std::mem::size_of::<u32>();
 
@@ -457,6 +464,14 @@ impl<'a> Plan<'a> {
 
     fn key_maps(&self) -> Vec<ValueMap> {
         self.keys.iter().map(|&slot| ValueMap::new(slot)).collect()
+    }
+
+    fn agg_states(&self) -> Vec<AggState> {
+        let state = |agg: &AggPlan| match *agg {
+            AggPlan::Plain(kind) => AggState::Plain(kind, VecAggCol::new(kind)),
+            AggPlan::Distinct(slot) => AggState::Distinct(ValueMap::new(slot), Vec::new()),
+        };
+        self.aggs.iter().map(state).collect()
     }
 
     /// Whether some sum may round, which makes its result depend on the order of the additions.
@@ -1546,6 +1561,23 @@ impl AggState {
     }
 }
 
+impl AggState {
+    /// Bytes for `len` groups.
+    fn mem_bytes(&self, len: usize) -> usize {
+        match self {
+            AggState::Plain(_, col) => len * std::mem::size_of::<Value>() + col.heap_bytes(),
+            AggState::Distinct(values, counts) => values.mem_bytes() + counts.len() * 8,
+        }
+    }
+
+    fn value(&self, gid: usize) -> Value {
+        match self {
+            AggState::Plain(_, col) => col.finalize_at(gid),
+            AggState::Distinct(_, counts) => Value::Integer(counts[gid]),
+        }
+    }
+}
+
 /// Adds the keys of the rows in `sel` to `keys` and sets `gids` to the group of each row.
 fn number_groups(keys: &mut [ValueMap], batch: &ColumnBatch, sel: &[usize], gids: &mut Vec<u32>) {
     gids.clear();
@@ -1601,14 +1633,7 @@ impl Groups {
     fn new(plan: &Plan) -> Self {
         let mut groups = Groups {
             keys: plan.key_maps(),
-            aggs: plan
-                .aggs
-                .iter()
-                .map(|agg| match *agg {
-                    AggPlan::Plain(kind) => AggState::Plain(kind, VecAggCol::new(kind)),
-                    AggPlan::Distinct(slot) => AggState::Distinct(ValueMap::new(slot), Vec::new()),
-                })
-                .collect(),
+            aggs: plan.agg_states(),
             gids: Vec::new(),
         };
         groups.resize();
@@ -1745,11 +1770,36 @@ impl Groups {
 
     fn mem_bytes(&self) -> usize {
         let keys: usize = self.keys.iter().map(ValueMap::mem_bytes).sum();
-        let aggs = self.aggs.iter().map(|agg| match agg {
-            AggState::Plain(_, col) => self.len() * std::mem::size_of::<Value>() + col.heap_bytes(),
-            AggState::Distinct(values, counts) => values.mem_bytes() + counts.len() * 8,
-        });
-        keys + aggs.sum::<usize>()
+        keys + self.aggs.iter().map(|agg| agg.mem_bytes(self.len())).sum::<usize>()
+    }
+
+    /// A hash of the keys of each group, which does not depend on the numbers in this map.
+    fn hashes(&self) -> Vec<u64> {
+        let mut hashes = vec![0u64];
+        for key in &self.keys {
+            let hash = |pair: &Pair| {
+                let code = if key.is_text && !pair.null { key.texts.hash(pair.code as usize) } else { pair.code as u64 };
+                splitmix64(code ^ splitmix64(hashes[pair.prev as usize] ^ pair.null as u64))
+            };
+            hashes = key.map.pairs.iter().map(hash).collect();
+        }
+        hashes
+    }
+
+    /// Whether group `gid` has the same keys as group `other_gid` of `other`.
+    fn same_keys(&self, gid: u32, other: &Groups, other_gid: u32) -> bool {
+        let (mut id, mut other_id) = (gid as usize, other_gid as usize);
+        self.keys.iter().zip(&other.keys).rev().all(|(key, other_key)| {
+            let (pair, other_pair) = (&key.map.pairs[id], &other_key.map.pairs[other_id]);
+            (id, other_id) = (pair.prev as usize, other_pair.prev as usize);
+            pair.null == other_pair.null
+                && (pair.null
+                    || if key.is_text {
+                        key.texts.key(pair.code as usize) == other_key.texts.key(other_pair.code as usize)
+                    } else {
+                        pair.code == other_pair.code
+                    })
+        })
     }
 
     /// Code of group `gid` in key column `key`.
@@ -1776,24 +1826,170 @@ impl Groups {
                 Some(code) if key.is_real => Value::Real(f64::from_bits(code as u64)),
                 Some(code) => Value::Integer(code),
             },
-            None => match &self.aggs[slot - self.keys.len()] {
-                AggState::Plain(_, col) => col.finalize_at(gid),
-                AggState::Distinct(_, counts) => Value::Integer(counts[gid]),
-            },
+            None => self.aggs[slot - self.keys.len()].value(gid),
+        }
+    }
+}
+
+/// A group of `Merged`, as the number of its share and its number there.
+type Gid = (u32, u32);
+
+/// Groups whose keys have hashes in one range.
+struct Share {
+    /// The first part with each group, and its number there. They ascend.
+    firsts: Vec<Gid>,
+    aggs: Vec<AggState>,
+}
+
+/// The groups of all parts. The keys stay in the parts.
+struct Merged {
+    parts: Vec<Groups>,
+    /// Empty if there is one part, whose aggregates are those of the query.
+    shares: Vec<Share>,
+}
+
+impl Merged {
+    fn one(groups: Groups) -> Self {
+        Merged { parts: vec![groups], shares: Vec::new() }
+    }
+
+    /// Merges parts with GROUP BY and no DISTINCT. Each worker takes the groups of one share from
+    /// all parts, in the order of the parts.
+    fn new(plan: &Plan, pool: &ParallelPool, mut parts: Vec<Groups>) -> Self {
+        let count = (pool.worker_count() * SHARES_PER_WORKER).next_power_of_two();
+        // The low bits choose the slot, so the high ones choose the share.
+        let split = pool.execute_each(&parts, |part| {
+            let mut by_share = vec![Vec::with_capacity(part.len() / count * 5 / 4); count];
+            for (id, hash) in part.hashes().into_iter().enumerate() {
+                by_share[(hash >> 32) as usize % count].push((hash, id as u32));
+            }
+            by_share
+        });
+        let shares: Vec<usize> = (0..count).collect();
+        let shares = pool.execute_each(&shares, |&share| {
+            let most: usize = split.iter().map(|by_share| by_share[share].len()).sum();
+            let mut slots = PairMap::slots_for(most);
+            let mask = slots.len() - 1;
+            let mut firsts: Vec<(u64, Gid)> = Vec::with_capacity(most);
+            let ids: Vec<Vec<(u32, u32)>> = split.iter().enumerate().map(|(part, by_share)| {
+                let number = |&(hash, id): &(u64, u32)| {
+                    let mut i = hash as usize & mask;
+                    loop {
+                        if slots[i] == EMPTY {
+                            slots[i] = firsts.len() as u32;
+                            firsts.push((hash, (part as u32, id)));
+                            return (id, slots[i]);
+                        }
+                        let (other, (first_part, first_id)) = firsts[slots[i] as usize];
+                        if other == hash && parts[first_part as usize].same_keys(first_id, &parts[part], id) {
+                            return (id, slots[i]);
+                        }
+                        i = (i + 1) & mask;
+                    }
+                };
+                by_share[share].iter().map(number).collect()
+            }).collect();
+            let mut aggs = plan.agg_states();
+            for (a, agg) in aggs.iter_mut().enumerate() {
+                let AggState::Plain(_, col) = agg else { continue };
+                col.resize_empty(firsts.len());
+                for (part, ids) in parts.iter().zip(&ids) {
+                    if let AggState::Plain(_, from) = &part.aggs[a] {
+                        col.merge_rows(from, ids.iter().map(|&(from, to)| (from as usize, to as usize)));
+                    }
+                }
+            }
+            Share { firsts: firsts.into_iter().map(|(_, first)| first).collect(), aggs }
+        });
+        // Only the keys are read from now on.
+        for part in &mut parts {
+            part.aggs.clear();
+            part.keys.iter_mut().for_each(|key| key.map.slots = Vec::new());
+        }
+        Merged { parts, shares }
+    }
+
+    /// Number of groups in each share.
+    fn lens(&self) -> Vec<usize> {
+        match &self.shares[..] {
+            [] => vec![self.parts[0].len()],
+            shares => shares.iter().map(|share| share.firsts.len()).collect(),
         }
     }
 
+    /// The first part with a group, and its number there. This order is the one of the first rows.
+    fn first(&self, (share, id): Gid) -> Gid {
+        self.shares.get(share as usize).map_or((0, id), |share| share.firsts[id as usize])
+    }
+
+    /// Sorts by `first`, with a place for each group of each part instead of comparisons.
+    fn sort_by_first(&self, gids: &mut Vec<Gid>) {
+        let mut starts = Vec::with_capacity(self.parts.len());
+        let mut len = 0;
+        for part in &self.parts {
+            starts.push(len);
+            len += part.len();
+        }
+        let mut places: Vec<Option<Gid>> = vec![None; len];
+        for &gid in &*gids {
+            let (part, id) = self.first(gid);
+            places[starts[part as usize] + id as usize] = Some(gid);
+        }
+        gids.clear();
+        gids.extend(places.into_iter().flatten());
+    }
+
+    fn overflowed(&self) -> bool {
+        let overflowed = |agg: &AggState| matches!(agg, AggState::Plain(_, col) if col.overflowed());
+        match &self.shares[..] {
+            [] => self.parts[0].aggs.iter().any(overflowed),
+            shares => shares.iter().flat_map(|share| &share.aggs).any(overflowed),
+        }
+    }
+
+    fn mem_bytes(&self) -> usize {
+        let shares = self.shares.iter().map(|share| {
+            let aggs = share.aggs.iter().map(|agg| agg.mem_bytes(share.firsts.len()));
+            share.firsts.len() * std::mem::size_of::<Gid>() + aggs.sum::<usize>()
+        });
+        self.parts.iter().map(Groups::mem_bytes).sum::<usize>() + shares.sum::<usize>()
+    }
+
+    /// Value number `slot` of a group, counting the keys first and then the aggregates.
+    fn value(&self, slot: usize, gid: Gid) -> Value {
+        let agg = slot.checked_sub(self.parts[0].keys.len());
+        if let (Some(agg), Some(share)) = (agg, self.shares.get(gid.0 as usize)) {
+            return share.aggs[agg].value(gid.1 as usize);
+        }
+        let (part, id) = self.first(gid);
+        self.parts[part as usize].value(slot, id as usize)
+    }
+
     /// `Value::sql_cmp` of two groups on one value.
-    fn cmp(&self, slot: usize, a: usize, b: usize) -> Ordering {
-        match self.keys.get(slot) {
+    fn cmp(&self, slot: usize, a: Gid, b: Gid) -> Ordering {
+        let code = |gid| {
+            let (part, id) = self.first(gid);
+            let part = &self.parts[part as usize];
+            (&part.keys[slot], part.key_code(slot, id as usize))
+        };
+        let keys = &self.parts[0].keys;
+        let agg = |(share, id): Gid| {
+            let aggs = self.shares.get(share as usize).map_or(&self.parts[0].aggs, |share| &share.aggs);
+            (aggs.get(slot.wrapping_sub(keys.len())), id as usize)
+        };
+        // Without a `Value` for each count.
+        if let ((Some(AggState::Plain(_, VecAggCol::Count(x))), i), (Some(AggState::Plain(_, VecAggCol::Count(y))), j)) = (agg(a), agg(b)) {
+            return x[i].cmp(&y[j]);
+        }
+        match keys.get(slot) {
             Some(key) if key.is_text => {
                 let text = |gid| {
-                    self.key_code(slot, gid)
-                        .map(|code| key.texts.key(code as usize))
+                    let (key, code) = code(gid);
+                    code.map(|code| key.texts.key(code as usize))
                 };
                 text(a).cmp(&text(b))
             }
-            Some(key) if !key.is_real => self.key_code(slot, a).cmp(&self.key_code(slot, b)),
+            Some(key) if !key.is_real => code(a).1.cmp(&code(b).1),
             _ => self.value(slot, a).sql_cmp(&self.value(slot, b)),
         }
     }
@@ -1865,7 +2061,7 @@ impl Database {
         &mut self,
         plan: &Plan,
         where_clause: Option<&Expr>,
-    ) -> Result<(Groups, ScanMetrics)> {
+    ) -> Result<(Merged, ScanMetrics)> {
         let schema = plan.schema;
         let idx = self
             .find_table_idx(&schema.name)
@@ -1891,6 +2087,24 @@ impl Database {
         };
         metrics.parallel_workers = workers;
 
+        let hot = self.hot_buffers.get(&schema.name.to_ascii_lowercase());
+        let ingest_hot = |groups: &mut Groups| -> Result<()> {
+            for rows in hot.iter().flat_map(|hot| hot.chunks()) {
+                let columns = schema.columns.iter().enumerate().map(|(c, col)| {
+                    let values = || rows.iter().map(|r| r.values[c].clone()).collect();
+                    plan.needed[c].then(|| ColumnVector::from_values(col.col_type, values()))
+                });
+                let mut batch = ColumnBatch {
+                    row_count: rows.len(),
+                    rowids: Vec::new(),
+                    columns: columns.collect(),
+                };
+                let sel = plan.prepare(&mut batch, &[])?;
+                groups.ingest(&batch, &sel);
+            }
+            Ok(())
+        };
+
         let mut groups = Groups::new(plan);
         let mut groups_held = memory.hold();
         if workers == 1 {
@@ -1908,31 +2122,52 @@ impl Database {
             let load = |page: &&Shared<PageMeta>| load(&mut PageReader::new(path, cache), page);
             self.group_in_order(plan, &mut groups, &mut groups_held, &what, &pages, workers, &|page| page_bytes(page), load)?;
         } else {
+            let by_shares = !plan.keys.is_empty() && plan.aggs.iter().all(|agg| matches!(agg, AggPlan::Plain(_)));
             let shard_len = pages.len().div_ceil(workers);
             let shards: Vec<&[&Shared<PageMeta>]> = pages.chunks(shard_len).collect();
             let parts = self
                 .pool
-                .execute_indexed(&shards, |_, shard| -> Result<(Groups, Held)> {
-                    let mut part = Groups::new(plan);
+                .execute_indexed(&shards, |_, shard| -> Result<Vec<(Groups, Held)>> {
+                    let mut parts = Vec::new();
+                    let (mut part, mut rows) = (Groups::new(plan), 0);
                     let (mut page_held, mut held) = (memory.hold(), memory.hold());
                     let mut reader = PageReader::new(path, cache);
                     for page in *shard {
                         page_held.set(&what, || page_bytes(page))?;
                         let (batch, sel) = load(&mut reader, page)?;
                         part.ingest(&batch, &sel);
+                        rows += sel.len();
                         plan.give(batch, sel);
                         held.set(&what, || part.mem_bytes())?;
+                        if by_shares && part.len() >= PART_GROUPS && part.len() > rows / 2 {
+                            let full = std::mem::replace(&mut part, Groups::new(plan));
+                            parts.push((full, std::mem::replace(&mut held, memory.hold())));
+                            rows = 0;
+                        }
                     }
-                    Ok((part, held))
+                    parts.push((part, held));
+                    Ok(parts)
                 });
             let parts = parts.into_iter().collect::<Result<Vec<_>>>()?;
+            let parts: Vec<(Groups, Held)> = parts.into_iter().flatten().collect();
             let distinct = |agg: &AggState| if let AggState::Distinct(values, _) = agg { values.map.pairs.len() } else { 0 };
             let entries = key_entries(parts.iter().map(|(part, _)| &part.keys[..]))
                 + parts.iter().flat_map(|(part, _)| &part.aggs).map(distinct).sum::<usize>();
             let mut merge_held = memory.hold();
             let fits = merge_held.add(&what, || entries * MERGE_ENTRY_BYTES).is_ok();
             if entries >= MERGE_TOGETHER && fits {
-                let (parts, held): (Vec<Groups>, Vec<Held>) = parts.into_iter().unzip();
+                let (mut parts, held): (Vec<Groups>, Vec<Held>) = parts.into_iter().unzip();
+                if by_shares {
+                    if hot.is_some_and(|hot| hot.len() > 0) {
+                        let mut part = Groups::new(plan);
+                        ingest_hot(&mut part)?;
+                        parts.push(part);
+                    }
+                    let merged = Merged::new(plan, &self.pool, parts);
+                    drop((merge_held, held));
+                    groups_held.set(&what, || merged.mem_bytes())?;
+                    return Ok((merged, metrics));
+                }
                 groups.merge_all(&self.pool, &parts);
                 held.into_iter().for_each(|held| groups_held.absorb(held));
             } else {
@@ -1944,23 +2179,9 @@ impl Database {
             }
         }
 
-        if let Some(hot) = self.hot_buffers.get(&schema.name.to_ascii_lowercase()) {
-            for rows in hot.chunks() {
-                let columns = schema.columns.iter().enumerate().map(|(c, col)| {
-                    let values = || rows.iter().map(|r| r.values[c].clone()).collect();
-                    plan.needed[c].then(|| ColumnVector::from_values(col.col_type, values()))
-                });
-                let mut batch = ColumnBatch {
-                    row_count: rows.len(),
-                    rowids: Vec::new(),
-                    columns: columns.collect(),
-                };
-                let sel = plan.prepare(&mut batch, &[])?;
-                groups.ingest(&batch, &sel);
-            }
-        }
+        ingest_hot(&mut groups)?;
         groups_held.set(&what, || groups.mem_bytes())?;
-        Ok((groups, metrics))
+        Ok((Merged::one(groups), metrics))
     }
 }
 
@@ -1973,18 +2194,19 @@ enum Output {
     Slot(usize),
     /// An INTEGER value of the group plus a number, in range for every group.
     Shifted(usize, i64),
-    Values(Vec<Value>),
+    /// For each share.
+    Values(Vec<Vec<Value>>),
 }
 
 impl Output {
-    fn value(&self, groups: &Groups, gid: usize) -> Value {
+    fn value(&self, groups: &Merged, gid: Gid) -> Value {
         match self {
             Output::Slot(slot) => groups.value(*slot, gid),
             Output::Shifted(slot, n) => match groups.value(*slot, gid) {
                 Value::Integer(v) => Value::Integer(v + n),
                 other => other,
             },
-            Output::Values(values) => values[gid].clone(),
+            Output::Values(values) => values[gid.0 as usize][gid.1 as usize].clone(),
         }
     }
 }
@@ -2075,7 +2297,7 @@ where
         Ok((batch, sel))
     };
     db.group_in_order(&plan, &mut groups, &mut held, "GROUP BY after JOIN", &batches, workers, &|_| batch_bytes, load)?;
-    output(db, sel, &plan, compiled, &groups).map(Some)
+    output(db, sel, &plan, compiled, &Merged::one(groups)).map(Some)
 }
 
 /// The columns that `aggregate_join` reads, or `None` if the row path has to run the query.
@@ -2096,12 +2318,20 @@ fn output(
     sel: &SelectStmt,
     plan: &Plan,
     (items, having, order): Compiled,
-    groups: &Groups,
+    groups: &Merged,
 ) -> Result<(Vec<String>, Vec<Vec<Value>>)> {
-    let overflowed = |agg: &AggState| matches!(agg, AggState::Plain(_, col) if col.overflowed());
-    if groups.aggs.iter().any(overflowed) {
+    if groups.overflowed() {
         return Err(integer_overflow());
     }
+
+    let lens = groups.lens();
+    let len: usize = lens.iter().sum();
+    // Groups that one worker takes at a time.
+    let step = if len < MERGE_TOGETHER { usize::MAX } else { len.div_ceil(db.pool.worker_count()) };
+    let ranges = lens.iter().enumerate().flat_map(|(share, &len)| {
+        (0..len).step_by(step).map(move |start| (share as u32, start..start.saturating_add(step).min(len)))
+    });
+    let ranges: Vec<(u32, std::ops::Range<usize>)> = ranges.collect();
 
     let slots = plan.keys.len() + plan.aggs.len();
     let names: Vec<String> = (0..plan.keys.len())
@@ -2117,42 +2347,47 @@ fn output(
         }
         if let Some((Expr::Column { name, .. }, n)) = column_plus(expr) {
             if let Some(slot) = names.iter().position(|c| c == name) {
-                let fits = |gid| match groups.value(slot, gid) {
+                let fits = |value| match value {
                     Value::Integer(v) => v.checked_add(n).is_some(),
                     v => v.is_null(),
                 };
-                if (0..groups.len()).all(fits) {
+                let fit = if slot < plan.keys.len() {
+                    let fits = |pair: &Pair| pair.null || pair.code.checked_add(n).is_some();
+                    let mut keys = groups.parts.iter().map(|part| &part.keys[slot]);
+                    keys.all(|key| !key.is_text && !key.is_real && key.map.pairs.iter().all(fits))
+                } else {
+                    let mut gids = lens.iter().enumerate().flat_map(|(share, &len)| (0..len).map(move |id| (share as u32, id as u32)));
+                    gids.all(|gid| fits(groups.value(slot, gid)))
+                };
+                if fit {
                     return Ok(Output::Shifted(slot, n));
                 }
             }
         }
         let mut used = vec![false; slots];
         mark_slots(expr, &names, &mut used);
-        let evaluate = |gids: std::ops::Range<usize>| -> Result<Vec<Value>> {
+        let evaluate = |(share, ids): &(u32, std::ops::Range<usize>)| -> Result<Vec<Value>> {
             let mut row = vec![Value::Null; slots];
-            let values = gids.map(|gid| {
+            let values = ids.clone().map(|id| {
                 for slot in (0..slots).filter(|&s| used[s]) {
-                    row[slot] = groups.value(slot, gid);
+                    row[slot] = groups.value(slot, (*share, id as u32));
                 }
                 eval_expr_ctx(expr, &group_schema, Some(&row), None, None)
             });
             values.collect()
         };
-        let len = groups.len();
-        if len < MERGE_TOGETHER {
-            return Ok(Output::Values(evaluate(0..len)?));
+        let mut values: Vec<Vec<Value>> = vec![Vec::new(); lens.len()];
+        for ((share, _), part) in ranges.iter().zip(db.pool.execute_each(&ranges, evaluate)) {
+            values[*share as usize].append(&mut part?);
         }
-        let share = len.div_ceil(db.pool.worker_count());
-        let shares: Vec<_> = (0..len).step_by(share).map(|start| start..(start + share).min(len)).collect();
-        let parts = db.pool.execute_each(&shares, |share| evaluate(share.clone()));
-        Ok(Output::Values(parts.into_iter().collect::<Result<Vec<_>>>()?.concat()))
+        Ok(Output::Values(values))
     };
     let mut held = db.memory.hold();
     let mut output = |expr: &Expr| -> Result<Output> {
         let out = output(expr)?;
         held.add("The GROUP BY result", || match &out {
             Output::Slot(_) | Output::Shifted(..) => 0,
-            Output::Values(values) => values_bytes(values),
+            Output::Values(values) => values.iter().map(|values| values_bytes(values)).sum(),
         })?;
         Ok(out)
     };
@@ -2160,69 +2395,78 @@ fn output(
     // Fails if one of them is out of range, as its key would.
     plan.shifted.iter().try_for_each(|key| output(key).map(drop))?;
 
-    let mut gids: Vec<usize> = (0..groups.len()).collect();
     let number = |expr| match column_and_literal(expr) {
         Some((name, op, literal @ (Value::Integer(_) | Value::Real(_)))) if is_comparison(op) => {
             Some((names.iter().position(|n| n == name)?, op, literal))
         }
         _ => None,
     };
-    if let Some((slot, op, literal)) = having.as_ref().and_then(number) {
-        gids.retain(|&gid| {
+    let compared = having.as_ref().and_then(number);
+    let having = having.as_ref().filter(|_| compared.is_none()).map(&mut output).transpose()?;
+    let keep = |gid: Gid| -> Result<bool> {
+        if let Some((slot, op, literal)) = compared {
             let v = groups.value(slot, gid);
-            !v.is_null() && cmp_matches(op, &v, literal)
-        });
-    } else if let Some(having) = &having {
-        let having = output(having)?;
-        let mut kept = Vec::new();
-        for gid in gids {
-            if value_to_bool(having.value(groups, gid))? == Some(true) {
-                kept.push(gid);
-            }
+            return Ok(!v.is_null() && cmp_matches(op, &v, literal));
         }
-        gids = kept;
-    }
+        having.as_ref().map_or(Ok(true), |having| Ok(value_to_bool(having.value(groups, gid))? == Some(true)))
+    };
     let items = items.iter().map(&mut output).collect::<Result<Vec<_>>>()?;
     let order = order
         .iter()
         .map(|(expr, asc)| Ok((output(expr)?, *asc)))
         .collect::<Result<Vec<_>>>()?;
 
-    let start = sel.offset.unwrap_or(0).min(gids.len());
-    let end = sel
-        .limit
-        .map_or(gids.len(), |l| start.saturating_add(l).min(gids.len()));
-    if !order.is_empty() {
-        // Ties keep the order of the first rows, as the stable sort of the row path does.
-        let by_order = |&a: &usize, &b: &usize| {
-            for (key, asc) in &order {
-                let ord = match key {
-                    Output::Slot(slot) | Output::Shifted(slot, _) => groups.cmp(*slot, a, b),
-                    Output::Values(values) => values[a].sql_cmp(&values[b]),
-                };
-                if ord.is_ne() {
-                    return if *asc { ord } else { ord.reverse() };
+    // Ties keep the order of the first rows, as the stable sort of the row path does.
+    let by_order = |&a: &Gid, &b: &Gid| {
+        for (key, asc) in &order {
+            let ord = match key {
+                Output::Slot(slot) | Output::Shifted(slot, _) => groups.cmp(*slot, a, b),
+                Output::Values(values) => {
+                    let value = |gid: Gid| &values[gid.0 as usize][gid.1 as usize];
+                    value(a).sql_cmp(value(b))
                 }
-            }
-            a.cmp(&b)
-        };
-        if end > 0 && end < gids.len() {
-            let first = |mut gids: Vec<usize>| {
-                if end < gids.len() {
-                    gids.select_nth_unstable_by(end - 1, by_order);
-                    gids.truncate(end);
-                }
-                gids
             };
-            // Every worker leaves out the groups that are too late in its own share.
-            if gids.len() >= MERGE_TOGETHER {
-                let shares: Vec<&[usize]> = gids.chunks(gids.len().div_ceil(db.pool.worker_count())).collect();
-                gids = db.pool.execute_each(&shares, |share| first(share.to_vec())).concat();
+            if ord.is_ne() {
+                return if *asc { ord } else { ord.reverse() };
             }
-            gids = first(gids);
         }
+        groups.first(a).cmp(&groups.first(b))
+    };
+    let offset = sel.offset.unwrap_or(0);
+    let most = sel.limit.map_or(usize::MAX, |limit| offset.saturating_add(limit).max(1));
+    // Every worker leaves out the groups that are too late in its own ranges. Most of them are later
+    // than the last one of an earlier cut, which takes one comparison.
+    let cut = |gids: &mut Vec<Gid>| {
+        if most < gids.len() {
+            gids.select_nth_unstable_by(most - 1, by_order);
+            gids.truncate(most);
+        }
+    };
+    let first = |(share, ids): &(u32, std::ops::Range<usize>)| -> Result<Vec<Gid>> {
+        let (mut kept, mut last) = (Vec::new(), None);
+        for id in ids.clone() {
+            let gid = (*share, id as u32);
+            if !keep(gid)? || last.is_some_and(|last| by_order(&gid, &last).is_gt()) {
+                continue;
+            }
+            kept.push(gid);
+            if kept.len() >= most.saturating_mul(2).max(64) {
+                cut(&mut kept);
+                last = kept.get(most - 1).copied();
+            }
+        }
+        cut(&mut kept);
+        Ok(kept)
+    };
+    let mut gids = db.pool.execute_each(&ranges, first).into_iter().collect::<Result<Vec<_>>>()?.concat();
+    cut(&mut gids);
+    if !order.is_empty() || most < len {
         gids.sort_unstable_by(by_order);
+    } else if lens.len() > 1 {
+        groups.sort_by_first(&mut gids);
     }
+    let start = offset.min(gids.len());
+    let end = sel.limit.map_or(gids.len(), |limit| start.saturating_add(limit).min(gids.len()));
     let mut rows = Vec::with_capacity(end - start);
     for &gid in &gids[start..end] {
         let row: Vec<Value> = items.iter().map(|item| item.value(groups, gid)).collect();
@@ -2348,6 +2592,32 @@ mod tests {
         let (ids, firsts) = number_all(&ParallelPool::new(4), &lens, |_| 5, same);
         assert_eq!(ids, [vec![0, 1, 2], vec![], vec![1, 3, 0]]);
         assert_eq!(firsts, [(0, 0), (0, 1), (0, 2), (2, 1)]);
+    }
+
+    #[test]
+    fn groups_of_two_parts_are_equal_if_every_key_is() {
+        // The texts have other numbers in the other part.
+        let part = |keys: &[(Option<&str>, Option<i64>)]| {
+            let (mut text, mut number) = (ValueMap::new(0), ValueMap::new(1));
+            text.is_text = true;
+            for (t, n) in keys {
+                let code = t.map_or(0, |t| text.texts.get_or_insert(t).0 as i64);
+                let prev = text.map.insert(Pair { prev: 0, null: t.is_none(), code }).0;
+                number.map.insert(Pair { prev, null: n.is_none(), code: n.unwrap_or(0) });
+            }
+            Groups { keys: vec![text, number], aggs: Vec::new(), gids: Vec::new() }
+        };
+        let keys = [(Some("a"), Some(0)), (Some("b"), Some(0)), (Some("a"), None), (None, Some(0)), (Some("a"), Some(1))];
+        let mut other_keys = keys;
+        other_keys.reverse();
+        let (one, other) = (part(&keys), part(&other_keys));
+        let (hashes, other_hashes) = (one.hashes(), other.hashes());
+        for (a, key) in keys.iter().enumerate() {
+            for (b, other_key) in other_keys.iter().enumerate() {
+                assert_eq!(one.same_keys(a as u32, &other, b as u32), key == other_key, "{key:?} {other_key:?}");
+                assert_eq!(hashes[a] == other_hashes[b], key == other_key, "{key:?} {other_key:?}");
+            }
+        }
     }
 
     #[test]

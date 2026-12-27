@@ -2422,10 +2422,15 @@ impl VecAggCol {
     }
 
     pub(crate) fn merge_from_mapped(&mut self, other: &VecAggCol, dst_gids: &[u32]) {
+        self.merge_rows(other, dst_gids.iter().map(|&gid| gid as usize).enumerate());
+    }
+
+    /// Adds groups of `other` to groups of this column. `rows` has the numbers of both.
+    pub(crate) fn merge_rows(&mut self, other: &VecAggCol, rows: impl Iterator<Item = (usize, usize)> + Clone) {
         match (self, other) {
             (VecAggCol::Count(dst), VecAggCol::Count(src)) => {
-                for (&sv, &dg) in src.iter().zip(dst_gids) {
-                    dst[dg as usize] += sv;
+                for (s, d) in rows {
+                    dst[d] += src[s];
                 }
             }
             (
@@ -2438,8 +2443,8 @@ impl VecAggCol {
                     sum: s_sum,
                 },
             ) => {
-                for ((&sc, &ss), &dg) in s_cnt.iter().zip(s_sum.iter()).zip(dst_gids) {
-                    let d = dg as usize;
+                for (s, d) in rows {
+                    let (sc, ss) = (s_cnt[s], s_sum[s]);
                     d_cnt[d] += sc;
                     d_sum[d] += ss;
                 }
@@ -2458,18 +2463,18 @@ impl VecAggCol {
                             sum: d_sum,
                             wraps: d_wraps,
                         } => {
-                            for ((&sh, &sv), &dg) in s_has.iter().zip(s_sum.iter()).zip(dst_gids) {
+                            for (s, d) in rows.clone() {
+                                let (sh, sv) = (s_has[s], s_sum[s]);
                                 if sh != 0 {
-                                    let d = dg as usize;
                                     d_has[d] = 1;
                                     if let Some(n) = add_wrapping(&mut d_sum[d], sv) {
                                         add_wraps(d_wraps, d, n);
                                     }
                                 }
                             }
-                            for (&n, &dg) in s_wraps.iter().zip(dst_gids) {
-                                if n != 0.0 {
-                                    add_wraps(d_wraps, dg as usize, n);
+                            for (s, d) in rows.filter(|_| !s_wraps.is_empty()) {
+                                if let Some(&n) = s_wraps.get(s).filter(|&&n| n != 0.0) {
+                                    add_wraps(d_wraps, d, n);
                                 }
                             }
                         }
@@ -2479,9 +2484,8 @@ impl VecAggCol {
                             sum_i: d_i,
                             sum_f: d_f,
                         } => {
-                            for (s, &dg) in dst_gids.iter().enumerate() {
+                            for (s, d) in rows {
                                 if s_has[s] != 0 {
-                                    let d = dg as usize;
                                     let v = exact_sum(s_sum[s], s_wraps.get(s).map_or(0.0, |&n| n));
                                     d_has[d] = 1;
                                     if d_real[d] != 0 {
@@ -2505,9 +2509,9 @@ impl VecAggCol {
                             has: d_has,
                             sum: d_sum,
                         } => {
-                            for ((&sh, &sv), &dg) in s_has.iter().zip(s_sum.iter()).zip(dst_gids) {
+                            for (s, d) in rows {
+                                let (sh, sv) = (s_has[s], s_sum[s]);
                                 if sh != 0 {
-                                    let d = dg as usize;
                                     d_has[d] = 1;
                                     d_sum[d] += sv;
                                 }
@@ -2519,9 +2523,9 @@ impl VecAggCol {
                             sum_i: d_i,
                             sum_f: d_f,
                         } => {
-                            for ((&sh, &sv), &dg) in s_has.iter().zip(s_sum.iter()).zip(dst_gids) {
+                            for (s, d) in rows {
+                                let (sh, sv) = (s_has[s], s_sum[s]);
                                 if sh != 0 {
-                                    let d = dg as usize;
                                     if d_has[d] != 0 && d_real[d] == 0 {
                                         d_f[d] = exact_sum(d_i[d], d_f[d]) as f64;
                                     }
@@ -2548,22 +2552,21 @@ impl VecAggCol {
                         sum_f: d_f,
                     } = dst
                     {
-                        for (src_gid, &dg) in dst_gids.iter().enumerate() {
-                            if s_has[src_gid] == 0 {
+                        for (s, d) in rows {
+                            if s_has[s] == 0 {
                                 continue;
                             }
-                            let d = dg as usize;
                             let prev_dr = d_real[d] != 0;
-                            let sr = s_real[src_gid] != 0;
+                            let sr = s_real[s] != 0;
                             let total = exact_sum(d_i[d], d_f[d]);
-                            let v = exact_sum(s_i[src_gid], s_f[src_gid]);
+                            let v = exact_sum(s_i[s], s_f[s]);
                             d_has[d] = 1;
                             if prev_dr || sr {
                                 if !prev_dr {
                                     d_f[d] = total as f64;
                                 }
                                 d_real[d] = 1;
-                                d_f[d] += if sr { s_f[src_gid] } else { v as f64 };
+                                d_f[d] += if sr { s_f[s] } else { v as f64 };
                             } else {
                                 (d_i[d], d_f[d]) = wrapped_sum(total + v);
                             }
@@ -2572,21 +2575,21 @@ impl VecAggCol {
                 }
             },
             (VecAggCol::Timed(_, dst), VecAggCol::Timed(_, src)) => {
-                for (&gid, acc) in dst_gids.iter().zip(src) {
-                    dst[gid as usize].merge_from(acc);
+                for (s, d) in rows {
+                    dst[d].merge_from(&src[s]);
                 }
             }
             (VecAggCol::Min(dst), VecAggCol::Min(src)) => {
-                Self::merge_minmax(dst, src, dst_gids, true);
+                Self::merge_minmax(dst, src, rows, true);
             }
             (VecAggCol::Max(dst), VecAggCol::Max(src)) => {
-                Self::merge_minmax(dst, src, dst_gids, false);
+                Self::merge_minmax(dst, src, rows, false);
             }
             _ => {}
         }
     }
 
-    fn merge_minmax(dst: &mut MinMaxCol, src: &MinMaxCol, dst_gids: &[u32], is_min: bool) {
+    fn merge_minmax(dst: &mut MinMaxCol, src: &MinMaxCol, rows: impl Iterator<Item = (usize, usize)> + Clone, is_min: bool) {
         match src {
             MinMaxCol::Empty(_) => {}
             MinMaxCol::Int64 {
@@ -2605,9 +2608,9 @@ impl VecAggCol {
                 } = dst
                 {
                     if is_min {
-                        for ((&sh, &sv), &dg) in s_has.iter().zip(s_val.iter()).zip(dst_gids) {
+                        for (s, d) in rows {
+                            let (sh, sv) = (s_has[s], s_val[s]);
                             if sh != 0 {
-                                let d = dg as usize;
                                 if d_has[d] == 0 || sv < d_val[d] {
                                     d_has[d] = 1;
                                     d_val[d] = sv;
@@ -2615,9 +2618,9 @@ impl VecAggCol {
                             }
                         }
                     } else {
-                        for ((&sh, &sv), &dg) in s_has.iter().zip(s_val.iter()).zip(dst_gids) {
+                        for (s, d) in rows {
+                            let (sh, sv) = (s_has[s], s_val[s]);
                             if sh != 0 {
-                                let d = dg as usize;
                                 if d_has[d] == 0 || sv > d_val[d] {
                                     d_has[d] = 1;
                                     d_val[d] = sv;
@@ -2629,10 +2632,11 @@ impl VecAggCol {
                 }
                 dst.upgrade_to_general();
                 if let MinMaxCol::General(d_vec) = dst {
-                    for ((&sh, &sv), &dg) in s_has.iter().zip(s_val.iter()).zip(dst_gids) {
+                    for (s, d) in rows {
+                        let (sh, sv) = (s_has[s], s_val[s]);
                         if sh != 0 {
                             let val = Value::Integer(sv);
-                            let slot = &mut d_vec[dg as usize];
+                            let slot = &mut d_vec[d];
                             match slot {
                                 None => *slot = Some(val),
                                 Some(cur)
@@ -2663,9 +2667,9 @@ impl VecAggCol {
                 } = dst
                 {
                     if is_min {
-                        for ((&sh, &sv), &dg) in s_has.iter().zip(s_val.iter()).zip(dst_gids) {
+                        for (s, d) in rows {
+                            let (sh, sv) = (s_has[s], s_val[s]);
                             if sh != 0 {
-                                let d = dg as usize;
                                 if d_has[d] == 0 || f64_sql_lt(sv, d_val[d]) {
                                     d_has[d] = 1;
                                     d_val[d] = sv;
@@ -2673,9 +2677,9 @@ impl VecAggCol {
                             }
                         }
                     } else {
-                        for ((&sh, &sv), &dg) in s_has.iter().zip(s_val.iter()).zip(dst_gids) {
+                        for (s, d) in rows {
+                            let (sh, sv) = (s_has[s], s_val[s]);
                             if sh != 0 {
-                                let d = dg as usize;
                                 if d_has[d] == 0 || f64_sql_gt(sv, d_val[d]) {
                                     d_has[d] = 1;
                                     d_val[d] = sv;
@@ -2687,10 +2691,11 @@ impl VecAggCol {
                 }
                 dst.upgrade_to_general();
                 if let MinMaxCol::General(d_vec) = dst {
-                    for ((&sh, &sv), &dg) in s_has.iter().zip(s_val.iter()).zip(dst_gids) {
+                    for (s, d) in rows {
+                        let (sh, sv) = (s_has[s], s_val[s]);
                         if sh != 0 {
                             let val = Value::Real(sv);
-                            let slot = &mut d_vec[dg as usize];
+                            let slot = &mut d_vec[d];
                             match slot {
                                 None => *slot = Some(val),
                                 Some(cur)
@@ -2708,9 +2713,9 @@ impl VecAggCol {
             MinMaxCol::General(s_vec) => {
                 dst.upgrade_to_general();
                 if let MinMaxCol::General(d_vec) = dst {
-                    for (sv_opt, &dg) in s_vec.iter().zip(dst_gids) {
-                        if let Some(ref sv) = sv_opt {
-                            let slot = &mut d_vec[dg as usize];
+                    for (s, d) in rows {
+                        if let Some(sv) = &s_vec[s] {
+                            let slot = &mut d_vec[d];
                             match slot {
                                 None => *slot = Some(sv.clone()),
                                 Some(cur)
