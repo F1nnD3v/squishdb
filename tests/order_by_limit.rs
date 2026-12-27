@@ -320,7 +320,8 @@ fn top_rows_fail_as_the_row_path_does() {
         "SELECT nope FROM t ORDER BY id LIMIT 3",
         "SELECT id FROM t ORDER BY nope LIMIT 3",
         "SELECT id FROM t WHERE nope = 1 ORDER BY id LIMIT 3",
-        "SELECT id, k AS id FROM t ORDER BY id LIMIT 3",
+        // The label of `id + 1` is not a name.
+        "SELECT id + 1 FROM t WHERE id < 800 ORDER BY expr LIMIT 3",
         "SELECT other.* FROM t ORDER BY id LIMIT 3",
     ] {
         let reference = sql.replace("FROM t", "FROM (SELECT * FROM t) AS t");
@@ -331,6 +332,7 @@ fn top_rows_fail_as_the_row_path_does() {
     for (sql, columnar) in [
         ("SELECT id FROM t WHERE k * 2 >= 0 AND id < 800 ORDER BY id LIMIT 3", true),
         ("SELECT id FROM t WHERE id < 800 ORDER BY k DESC, id DESC LIMIT 3", true),
+        ("SELECT id, k AS id FROM t ORDER BY id DESC LIMIT 3", true),
         ("SELECT rowid, id FROM t ORDER BY id DESC LIMIT 3", false),
         ("SELECT id FROM t ORDER BY rowid DESC LIMIT 3", false),
         ("SELECT id, SUM(id) OVER (ORDER BY id) FROM t ORDER BY id DESC LIMIT 3", false),

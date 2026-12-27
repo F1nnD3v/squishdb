@@ -693,7 +693,7 @@ Scan order is insertion order while rows remain in the hot buffer. Page flushes 
 
 Units are `'s'`, `'ms'`, `'us'`, and `'ns'`. Duration strings take a whole number and a unit: `ns`, `us`, `ms`, `s`, `m`, `h`, `d`, or `w`, and the long forms `seconds`, `minutes`, `hours`, `days`, and `weeks`. `'5m'`, `'15 minutes'`, and `'1 hour'` all work. Months and years return an error because their length varies.
 
-`GROUP BY` accepts a `SELECT` alias such as `bucket`. A real column with the same name takes precedence over the alias. `INSERT INTO t [(cols)] SELECT ...` runs the `SELECT` to completion before the first insert, so it can read from its own target table.
+`GROUP BY` accepts a `SELECT` alias such as `bucket`. A real column with the same name takes precedence over the alias. In `ORDER BY`, a name that several result columns have means the first one with an alias or from a `*`, as in SQLite. In `HAVING` and in `ORDER BY` expressions, a `GROUP BY` column takes precedence over an alias with its name. `INSERT INTO t [(cols)] SELECT ...` runs the `SELECT` to completion before the first insert, so it can read from its own target table.
 
 Grouping by `TIME_BUCKET` uses the hash aggregate path, not the vectorized `GROUP BY`. Empty buckets do not appear in the output.
 

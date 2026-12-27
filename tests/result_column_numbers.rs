@@ -169,3 +169,89 @@ fn other_constants_and_parameters_stay_values() {
         same(&mut db, &format!("SELECT id, RANK() OVER (ORDER BY {order}) FROM t"), &[], all_equal);
     }
 }
+
+/// A name that several result columns have means the first one with an alias or from a `*`, as in
+/// SQLite. The number is the column that it means.
+#[test]
+fn a_repeated_name_orders_by_the_column_of_sqlite() {
+    let (mut db, _file) = open("repeated");
+    for (query, column) in [
+        ("SELECT id, * FROM t ORDER BY id", 1),
+        ("SELECT id, * FROM t ORDER BY ID DESC LIMIT 5", 1),
+        ("SELECT *, * FROM t ORDER BY id DESC", 1),
+        ("SELECT id, id FROM t ORDER BY id DESC", 1),
+        ("SELECT id, id, a FROM t ORDER BY id DESC LIMIT 5 OFFSET 2", 1),
+        ("SELECT id, r AS id FROM t ORDER BY id", 2),
+        ("SELECT id, r AS id FROM t ORDER BY id LIMIT 6", 2),
+        ("SELECT r AS id, * FROM t ORDER BY id", 1),
+        ("SELECT *, r AS id FROM t ORDER BY id", 1),
+        ("SELECT *, r AS id FROM t ORDER BY id DESC LIMIT 6", 1),
+        ("SELECT r AS x, id AS x FROM t ORDER BY x", 1),
+        ("SELECT r AS x, id AS x FROM t ORDER BY x LIMIT 6", 1),
+        ("SELECT DISTINCT id, * FROM t ORDER BY id DESC", 1),
+        ("SELECT id, *, ROW_NUMBER() OVER (PARTITION BY b) AS n FROM t ORDER BY id DESC", 1),
+        ("SELECT t.id, * FROM t JOIN u ON t.a = u.k ORDER BY id DESC", 1),
+        ("SELECT u.k, x.* FROM (SELECT id AS k, a FROM t) AS x JOIN u ON x.a = u.k ORDER BY k", 2),
+        ("SELECT * FROM u JOIN (SELECT id AS k, a FROM t) AS x ON x.a = u.k ORDER BY k", 1),
+        ("SELECT u.k, x.k AS k FROM (SELECT id AS k, a FROM t) AS x JOIN u ON x.a = u.k ORDER BY k", 2),
+        // SQLite calls this name ambiguous.
+        ("SELECT x.a, x.k FROM (SELECT id AS k, a FROM t) AS x JOIN u ON x.a = u.k ORDER BY k DESC", 2),
+        ("SELECT id, COUNT(*), id FROM t GROUP BY id ORDER BY id DESC", 1),
+        ("SELECT a, SUM(id) AS a FROM t GROUP BY a ORDER BY a", 2),
+        ("SELECT a, SUM(id) AS a FROM t GROUP BY a ORDER BY a LIMIT 4", 2),
+        ("SELECT b, SUM(id) AS x, MIN(id) AS x FROM t GROUP BY b ORDER BY x", 2),
+        ("SELECT AVG(r) AS a, a, b FROM t GROUP BY a, b ORDER BY a", 1),
+        ("SELECT *, 0 - id AS id FROM t GROUP BY id ORDER BY id", 1),
+        ("SELECT id * 2, 0 - id, expr FROM (SELECT id, r AS expr FROM t) AS x ORDER BY expr", 3),
+    ] {
+        let (head, tail) = query.rsplit_once(" ORDER BY ").unwrap();
+        let rest = tail.split_once(' ').map_or("", |(_, rest)| rest);
+        same(&mut db, query, &[], &format!("{head} ORDER BY {column} {rest}"));
+    }
+    // Two columns of the tables have the name, and neither an alias nor a `*` picks one.
+    for query in [
+        "SELECT u.k, x.k FROM (SELECT id AS k, a FROM t) AS x JOIN u ON x.a = u.k ORDER BY k",
+        "SELECT u.k, x.k FROM (SELECT id AS k, a FROM t) AS x JOIN u ON x.a = 0 - 1 ORDER BY k",
+        "SELECT u.k, x.k, COUNT(*) FROM (SELECT id AS k, a FROM t) AS x JOIN u ON x.a = u.k GROUP BY u.k, x.k ORDER BY k",
+    ] {
+        let error = run(&mut db, query, &[]).unwrap_err();
+        assert!(error.contains("Ambiguous column 'k'"), "{query}: {error}");
+    }
+}
+
+/// In HAVING and in ORDER BY expressions, the name of a GROUP BY column is the column, even if an
+/// alias has it too. The reference names the column with its table.
+#[test]
+fn a_group_column_wins_over_an_alias_in_expressions() {
+    let (mut db, _file) = open("shadowed");
+    db.execute("DELETE FROM t WHERE a IS NULL").unwrap();
+    // Each `#` before a name becomes `t.` in the reference.
+    for query in [
+        "SELECT a, 0 - a AS a, COUNT(*) FROM t GROUP BY a ORDER BY #a + 1",
+        "SELECT a AS x, 0 - a AS a, COUNT(*) FROM t GROUP BY a ORDER BY -#a LIMIT 5",
+        "SELECT a AS x, 0 - a AS a FROM t GROUP BY a HAVING #a > 20 ORDER BY x",
+        "SELECT a AS x, COUNT(*) AS a FROM t GROUP BY a HAVING #a > 20 ORDER BY x",
+        "SELECT a AS x, COUNT(*) AS A FROM t GROUP BY a HAVING #a + 0 > 20 ORDER BY x",
+        "SELECT a AS id, COUNT(*) FROM t GROUP BY TIME_BUCKET(50, id), TIME_BUCKET(50, a), id, a HAVING TIME_BUCKET(50, #id) > 100 ORDER BY TIME_BUCKET(50, #id) DESC, t.id",
+        "SELECT a AS x, COUNT(*) AS a FROM t GROUP BY a HAVING #a BETWEEN 5 AND 30 AND COUNT(*) > 2 ORDER BY #a * 2 DESC",
+        "SELECT a AS x, COUNT(*) AS a FROM t GROUP BY x HAVING #a > 20 ORDER BY 0 - #a",
+        "SELECT a, id AS b, b AS id FROM t GROUP BY a, id, b HAVING #id > 700 OR #b = 'b3' ORDER BY #id + #a",
+        "SELECT b, SUM(r) AS b FROM t GROUP BY b HAVING #b > 'b3' ORDER BY CASE WHEN #b = 'b5' THEN 0 ELSE 1 END",
+        "SELECT b AS y, MAX(id) AS b FROM t GROUP BY b HAVING #b <> 'b3' ORDER BY y",
+        "SELECT TIME_BUCKET(50, id) AS w, a AS id, COUNT(*) FROM t GROUP BY w, a ORDER BY w + 0, a",
+        "SELECT t.a AS x, COUNT(*) AS a FROM t JOIN u ON t.a = u.k GROUP BY t.a HAVING #a > 1 ORDER BY -#a",
+    ] {
+        for table in ["FROM t", "FROM (SELECT * FROM t) AS t"] {
+            let sql = query.replace('#', "").replace("FROM t", table);
+            same(&mut db, &sql, &[], &query.replace('#', "t.").replace("FROM t", table));
+        }
+    }
+    // Without the column among the keys, the alias wins.
+    for (sql, reference) in [
+        ("SELECT b, MAX(a) AS a FROM t GROUP BY b HAVING a > 38 ORDER BY a + 1, b", "SELECT b, MAX(a) FROM t GROUP BY b HAVING MAX(a) > 38 ORDER BY MAX(a) + 1, b"),
+        ("SELECT b, SUM(a) AS a FROM t GROUP BY b HAVING a > 900 ORDER BY 0 - a", "SELECT b, SUM(a) FROM t GROUP BY b HAVING SUM(a) > 900 ORDER BY 0 - SUM(a)"),
+        ("SELECT COUNT(*) AS id FROM t HAVING id > 10", "SELECT COUNT(*) FROM t HAVING COUNT(*) > 10"),
+    ] {
+        same(&mut db, sql, &[], reference);
+    }
+}
