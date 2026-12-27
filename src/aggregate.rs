@@ -666,9 +666,20 @@ fn retain_valid(
     mut keep: impl FnMut(usize) -> bool,
 ) {
     match valid {
-        Some(valid) => sel.retain(|&row| valid[row] && keep(row)),
-        None => sel.retain(|&row| keep(row)),
+        Some(valid) => retain(sel, |row| valid[row] & keep(row)),
+        None => retain(sel, keep),
     }
+}
+
+/// `Vec::retain` without a branch per row, which costs more than the test if the rows alternate.
+fn retain(sel: &mut Vec<usize>, mut keep: impl FnMut(usize) -> bool) {
+    let mut kept = 0;
+    for i in 0..sel.len() {
+        let row = sel[i];
+        sel[kept] = row;
+        kept += keep(row) as usize;
+    }
+    sel.truncate(kept);
 }
 
 impl Plan<'_> {
@@ -752,6 +763,11 @@ impl Plan<'_> {
                     return Ok(sel);
                 }
                 Some(ColumnVector::DictText { dict, codes, valid }) => {
+                    if dict.len() <= sel.len() {
+                        let passes: Vec<bool> = (0..dict.len()).map(|code| dict.get(code).is_some_and(&test)).collect();
+                        retain_valid(&mut sel, valid, |row| passes.get(codes[row] as usize) == Some(&true));
+                        return Ok(sel);
+                    }
                     let mut known: Vec<Option<bool>> = vec![None; dict.len()];
                     retain_valid(&mut sel, valid, |row| {
                         let code = codes[row] as usize;
