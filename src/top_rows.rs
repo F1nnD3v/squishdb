@@ -64,7 +64,8 @@ impl<'a> Top<'a> {
     fn push(&mut self, batch: &ColumnBatch, sel: &[usize], page: usize, first: usize) {
         let columns: Vec<Option<&ColumnVector>> =
             self.order.iter().map(|&(slot, _)| batch.columns[slot].as_ref()).collect();
-        for &slot in sel {
+        let before = self.before_bound(columns[0], sel);
+        for &slot in before.as_deref().unwrap_or(sel) {
             if let Some(bound) = &self.bound {
                 let smaller = columns.iter().zip(bound).zip(self.order).find_map(|((column, bound), &(_, asc))| {
                     let ord = match column {
@@ -84,6 +85,43 @@ impl<'a> Top<'a> {
             if self.rows.len() >= self.limit.saturating_mul(2).max(64) {
                 self.cut();
             }
+        }
+    }
+
+    /// The rows of `sel` that may come before the bound by their first key. `None` if a pass over the
+    /// column does not pay off. A text of a dictionary is compared once.
+    fn before_bound(&self, column: Option<&ColumnVector>, sel: &[usize]) -> Option<Vec<usize>> {
+        let (column, bound) = (column?, self.bound.as_ref()?.first()?);
+        let asc = self.order[0].1;
+        // The other keys decide between equal first keys. Without them the earlier row wins.
+        let ties = self.order.len() > 1;
+        let fits = |ord: Ordering| directed(ord, asc).is_lt() || ties && ord.is_eq();
+        let fits_at = |row: usize| {
+            fits(if column.is_valid(row) { column.cmp_value_at(row, bound) } else { Value::Null.sql_cmp(bound) })
+        };
+        // Pages full of ties keep all their rows.
+        if fits_at(*sel.first()?) && fits_at(*sel.last()?) {
+            return None;
+        }
+        // NULL is the smallest value, and here the bound is another one.
+        let rows = |valid: &Option<Vec<bool>>, fits: &dyn Fn(usize) -> bool| match valid {
+            None => sel.iter().copied().filter(|&row| fits(row)).collect(),
+            Some(valid) => sel.iter().copied().filter(|&row| if valid[row] { fits(row) } else { asc }).collect(),
+        };
+        match (column, bound) {
+            (ColumnVector::Int64 { data, valid }, &Value::Integer(bound)) => Some(match (asc, ties) {
+                (true, true) => rows(valid, &|row| data[row] <= bound),
+                (true, false) => rows(valid, &|row| data[row] < bound),
+                (false, true) => rows(valid, &|row| data[row] >= bound),
+                (false, false) => rows(valid, &|row| data[row] > bound),
+            }),
+            (ColumnVector::DictText { dict, codes, valid }, Value::Text(bound)) if dict.len() <= sel.len() => {
+                let near: Vec<bool> = (0..dict.len())
+                    .map(|code| dict.get(code).map_or(true, |text| fits(text.cmp(bound.as_str()))))
+                    .collect();
+                Some(rows(valid, &|row| near.get(codes[row] as usize).copied().unwrap_or(true)))
+            }
+            _ => None,
         }
     }
 
