@@ -236,9 +236,9 @@ See [docs/BINDINGS.md](docs/BINDINGS.md) for install commands, full CI status ma
 
 | Dimension | SQLite | DuckDB | SquishDB |
 |---|---|---|---|
-| Typical binary size | ~1 MB C library | ~40 to 60 MB C++ library | ~3 MB pure-Rust binary (~1.5 MB compressed download, no C toolchain) |
+| Typical library size | ~1 MB C library | ~40 to 60 MB C++ library | ~4 to 4.6 MB pure-Rust library (~2 MB compressed download, no C toolchain) |
 | Storage layout | 4 KB row-oriented B-tree pages | Columnar row groups (~122,880 rows) | Hybrid 16,384-row PAX-v4 columnar pages + compressed B-tree secondary indexes |
-| Disk footprint on structured data | Baseline (uncompressed pages) | Compact columnar files | 5.4x to 18.7x smaller than vacuumed SQLite on our benchmark suite (7.3x overall) |
+| Disk footprint on structured data | Baseline (uncompressed pages) | Compact columnar files | 1.96x to 18.7x smaller than vacuumed SQLite on our five relational datasets (7.3x overall) |
 | Direct SQLite migration | Native | Via SQLite scanner extension | Built-in `squishdb migrate` in pure Rust (no `libsqlite3`) |
 | Best fit | Heavy OLTP, random point updates, production reliability | Multi-GB OLAP, Parquet/CSV federation, complex analytical SQL | Embedded single-file archives, telemetry, market data, and local analytics where disk size and binary size matter |
 
