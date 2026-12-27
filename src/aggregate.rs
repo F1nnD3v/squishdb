@@ -2221,6 +2221,13 @@ fn column_plus(expr: &Expr) -> Option<(&Expr, i64)> {
     }
 }
 
+/// Whether the sum of an INTEGER column has no rounding as `f64`, in whatever order it adds up.
+pub(crate) fn adds_exactly(db: &Database, schema: &TableSchema, col: usize) -> bool {
+    let Some(table) = db.find_table_idx(&schema.name) else { return false };
+    let pages: Vec<_> = db.catalog.tables[table].pages.iter().collect();
+    Plan::new(db, schema).largest_sum(db, &pages, col).is_some_and(|sum| sum <= EXACT_F64)
+}
+
 /// Runs a single-table aggregate, or returns `None` if the row path has to.
 pub(crate) fn try_aggregate(
     db: &mut Database,

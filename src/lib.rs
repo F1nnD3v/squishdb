@@ -4204,8 +4204,8 @@ impl Database {
             .map(|(groups, metrics)| (groups.into_rows(), metrics))
     }
 
-    /// `vectorized_group_by` that stops with `None` if a worker holds more than `limit` groups with
-    /// one INTEGER key or several keys. Keys that are all texts with small dictionaries have a limit of at least
+    /// `vectorized_group_by` that stops with `None` if a worker holds more than `limit` groups, or four
+    /// times as many with one TEXT key. Keys that are all texts with small dictionaries have a limit of at least
     /// `MAX_TYPED_GROUPS`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn group_by_up_to(

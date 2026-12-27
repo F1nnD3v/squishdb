@@ -838,23 +838,13 @@ fn many_groups_with_several_keys_leave_the_typed_path() {
             .unwrap();
         db.execute("INSERT INTO t (id, k, few, d) VALUES (90000, 1, 1, 'a'), (90001, NULL, NULL, NULL), (90002, 1, 1, 'a')")
             .unwrap();
-        // The keys, and whether `try_aggregate` runs them.
-        let keys = [
-            ("k, few", true),
-            ("u, k", true),
-            ("d, u", true),
-            ("few, later, u", true),
-            ("few, d", false),
-            ("later, few, d", false),
-            ("k, r", true),
-            ("r, u", true),
-        ];
+        let keys = ["k, few", "u, k", "d, u", "few, later, u", "few, d", "later, few, d", "k, r", "r, u"];
         for step in [
             "",
             "BEGIN; DELETE FROM t WHERE few = 1; UPDATE t SET k = 5 WHERE id > 29990",
         ] {
             db.execute(step).unwrap();
-            for (keys, columnar) in keys {
+            for keys in keys {
                 let base = format!(
                     "SELECT {keys}, COUNT(*) AS c, SUM(few), AVG(few), MIN(d), MAX(id) FROM t"
                 );
@@ -868,7 +858,7 @@ fn many_groups_with_several_keys_leave_the_typed_path() {
                     assert!(check_ordered(&mut db, &sql).unwrap() > 0, "{sql}");
                 }
                 let sql = format!("{base} GROUP BY {keys} ORDER BY {keys}");
-                assert_eq!(is_columnar(&mut db, &sql), columnar, "{sql}");
+                assert!(is_columnar(&mut db, &sql), "{sql}");
             }
         }
         db.execute("ROLLBACK").unwrap();
@@ -1128,7 +1118,7 @@ fn one_key_picks_its_groups_like_the_row_path() {
             for key in ["k", "d", "u", "r"] {
                 for having in ["", "HAVING c > 3", "HAVING COUNT(*) <= 2", "HAVING s <> 0", "HAVING s >= 1000000", "HAVING {k} < 'd3'", "HAVING {k} > 17", "HAVING c = NULL"] {
                     for order in ["ORDER BY {k}", "ORDER BY {k} DESC LIMIT 7", "ORDER BY s DESC, {k} LIMIT 5 OFFSET 3", "ORDER BY m, c DESC, {k}", "ORDER BY few, {k} LIMIT 9 OFFSET 100000", "ORDER BY {k} LIMIT 0"] {
-                        let sql = format!("SELECT COUNT(*) AS c, {{k}}, SUM(v) AS s, MIN(few) AS few, MAX(v) AS m, AVG(v), {{k}} AS again FROM t GROUP BY {{k}} {having} {order}").replace("{k}", key);
+                        let sql = format!("SELECT COUNT(*) AS c, {{k}}, SUM(v) AS s, MIN(few) AS few, MAX(v) AS m, AVG(r), {{k}} AS again FROM t GROUP BY {{k}} {having} {order}").replace("{k}", key);
                         assert!(!filled || plan(db, &sql).contains("VECTORIZED COLUMNAR SCAN"), "{sql}");
                         check_ordered(db, &sql);
                     }
@@ -1183,6 +1173,11 @@ fn many_groups_of_one_integer_key_leave_the_typed_path() {
         db.execute("DELETE FROM t WHERE id BETWEEN 100 AND 900; UPDATE t SET mixed = 77 WHERE id > 39900").unwrap();
         db.execute("INSERT INTO t VALUES (90000, 1, 1, 1, 0.5, 'late'), (90001, NULL, NULL, 1, NULL, NULL), (90002, 1000000, 1000000, 1, 1.0, 'a')")
             .unwrap();
+        // Integers add up exactly below 2^53. Above that, the digits depend on the order as well.
+        for (column, columnar) in [("few", true), ("mixed", false)] {
+            let sql = format!("SELECT sorted, AVG({column}) FROM t GROUP BY sorted");
+            assert_eq!(is_columnar(&mut db, &sql), columnar, "{sql}");
+        }
         for (key, many) in [("sorted", true), ("mixed", true), ("few", false)] {
             for (sum, columnar) in [("SUM(few)", many), ("SUM(r)", false)] {
                 let base = format!("SELECT {key}, COUNT(*) AS c, {sum}, MIN(d), MAX(id) FROM t");
@@ -1255,7 +1250,8 @@ fn few_groups_with_several_keys_use_the_pair_maps_if_nothing_rounds() {
             ("d, a", "COUNT(*), SUM(a)", true),
             ("d, e", "COUNT(*), SUM(a)", false),
             ("a, b", "SUM(r)", false),
-            ("a, b", "AVG(a)", false),
+            ("a, b", "AVG(a)", true),
+            ("a, b", "AVG(r)", false),
             ("a, b", "MIN(r)", false),
             ("a, r", "COUNT(*)", true),
             ("TIME_BUCKET(5, a), b", "COUNT(*)", false),

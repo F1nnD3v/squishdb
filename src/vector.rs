@@ -3327,10 +3327,10 @@ impl VectorGroupTable {
         groups * row + heap
     }
 
-    /// Number of groups with one INTEGER key or several keys. Groups with several keys whose hashes
-    /// collide count once.
+    /// Number of groups to compare with a limit. Groups with several keys whose hashes collide count
+    /// once. Four texts count once, because pages with dictionaries make them faster here.
     pub(crate) fn group_count(&self) -> usize {
-        self.multi_groups.len() + self.int_keys.len()
+        self.multi_groups.len() + self.int_keys.len() + self.str_keys.len() / 4
     }
 
     fn merge_multi_entry(&mut self, key: Vec<Value>, accs: Vec<VecAggAcc>) {
