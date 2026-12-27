@@ -2161,13 +2161,12 @@ impl Database {
         let mut groups_held = memory.hold();
         if workers == 1 {
             let mut page_held = memory.hold();
+            let mut reader = PageReader::new(path, cache);
             for page in &pages {
                 page_held.set(&what, || page_bytes(page))?;
-                let mut batch = self
-                    .storage
-                    .read_pax_batch(schema, page, &plan.needed, false)?;
-                let sel = plan.prepare(&mut batch, &page.deleted_slots)?;
+                let (batch, sel) = load(&mut reader, page)?;
                 groups.ingest(&batch, &sel);
+                plan.give(batch, sel);
                 groups_held.set(&what, || groups.mem_bytes())?;
             }
         } else if rounds {

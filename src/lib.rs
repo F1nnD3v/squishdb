@@ -4349,14 +4349,14 @@ impl Database {
                 groups_held.absorb(held);
             }
         } else {
+            let mut reader = PageReader::new(&self.path, &self.cache);
             for &p_i in &candidate_indices {
                 let page_meta = &pages[p_i];
                 let mut page_held = self.memory.hold();
                 page_held.add(&what, || batch_bytes(p_i))?;
-                let batch = self
-                    .storage
-                    .read_pax_batch(&schema, page_meta, needed_cols, false)?;
+                let batch = reader.batch(&schema, page_meta, needed_cols, false)?;
                 group_table.ingest_batch(&batch, &page_meta.deleted_slots, vec_filter)?;
+                self.cache.buffers.give_columns(batch.columns);
                 if is_full(&group_table) {
                     return Ok(None);
                 }

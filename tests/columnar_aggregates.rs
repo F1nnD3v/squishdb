@@ -1459,3 +1459,35 @@ fn workers_without_values_of_a_key_keep_the_order() {
         }
     }
 }
+
+/// A table of one page takes the branch for one worker, which reads through the cache.
+#[test]
+fn small_tables_show_every_change() {
+    let file = TempDb::new("small_cached");
+    let mut db = file.open(1000, 4);
+    db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER, v INTEGER)").unwrap();
+    db.bulk_insert("t", (0..900).map(|id| vec![Value::Integer(id), Value::Integer(id % 7), Value::Integer(id)]).collect()).unwrap();
+    for change in [
+        "DELETE FROM t WHERE id < 0",
+        "UPDATE t SET v = v + 1000 WHERE id < 100",
+        "VACUUM",
+        "DELETE FROM t WHERE g = 3",
+        "VACUUM",
+        "BEGIN; UPDATE t SET v = 0; ROLLBACK",
+        "DROP TABLE t; CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER, v INTEGER); INSERT INTO t VALUES (1, 2, 3)",
+        "VACUUM",
+    ] {
+        db.execute(change).unwrap();
+        for sql in [
+            "SELECT COUNT(*), SUM(v), MAX(v) FROM t",
+            "SELECT SUM(v), COUNT(*) FROM t WHERE v BETWEEN 50 AND 1050",
+            "SELECT g, COUNT(*), SUM(v) FROM t GROUP BY g ORDER BY g",
+            "SELECT g + 1, COUNT(DISTINCT v) FROM t GROUP BY g + 1 ORDER BY 1",
+        ] {
+            let want = rows(&mut db, &sql.replace("FROM t", "FROM (SELECT * FROM t) AS t"));
+            for _ in 0..2 {
+                assert!(same(&rows(&mut db, sql), &want), "after {change}: {sql}");
+            }
+        }
+    }
+}
