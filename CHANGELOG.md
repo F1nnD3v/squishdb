@@ -4,6 +4,32 @@ All notable changes to SquishDB are listed here. The format follows Keep a Chang
 
 ## [Unreleased]
 
+## [0.6.0-alpha.3] - 2026-12-27
+
+This release makes queries faster and use less memory. It writes format 5 (`SQSHDB05`), as every release since `v0.5.0-alpha.1` does, and those releases can open its files. It upgrades `SQSHDB04` files when it opens them for writing. That upgrade cannot be reversed, so copy such a file first.
+
+Two changes can affect existing queries. `GROUP BY` without `ORDER BY` can return its groups in another order. `HAVING` and `ORDER BY` in a grouped query now read a `GROUP BY` column before an alias with the same name. See "Changed" and "Fixed".
+
+### Changed
+
+- `GROUP BY` without `ORDER BY` can return its groups in another order than before.
+- Aggregates over inner joins, and over one `LEFT JOIN` with integer keys, run on columns. TPC-H Q3 takes 8.5 ms instead of 21.9 ms and Q13 17.7 ms instead of 111.5 ms.
+- `SUM(CASE WHEN ... THEN real ELSE 0 END)` runs on columns. TPC-H Q14 takes 3.8 ms instead of 17.6 ms.
+- `GROUP BY` with many groups merges, filters and sorts them on all workers. The memory peak of ClickBench Q40 went from 285 to 167 MiB and that of Q34 from 273 to 182 MiB.
+- `GROUP BY` with REAL keys, many different texts, `AVG` of integers, `CASE` with text results and keys such as `k, k - 1` take less time.
+- `GROUP BY` a time bucket or a column plus a constant with `WHERE` takes about a quarter less time, and much less with many groups.
+- `COUNT(DISTINCT)` counts values on all workers without copying them. `GROUP BY` and `COUNT(DISTINCT)` look up a repeated key once.
+- Aggregates with a filter and no `GROUP BY` test and add whole columns instead of single rows. A time range over the taxi data takes a third of the time.
+- Filters take less time in aggregates and in `ORDER BY` with `LIMIT`, above all on text with a dictionary and when `WHERE` compares two numeric columns.
+- `ORDER BY` an integer or dictionary text column with `LIMIT` compares a page at once. For an integer column without a filter that takes a third of the time.
+- Aggregates on small tables and with one worker read their pages from the cache.
+- The README, guide and site have benchmark results measured at commit 37627c0. SquishDB beats SQLite on all 74 real workload queries that ran and DuckDB on 28 of them.
+
+### Fixed
+
+- `ORDER BY` with a name that several result columns have no longer fails. It takes the same column as SQLite.
+- In grouped queries, `HAVING` and `ORDER BY` expressions read a `GROUP BY` column before an alias with its name. `HAVING` could return wrong rows.
+
 ## [0.6.0-alpha.2] - 2026-12-26
 
 This release writes format 5 (`SQSHDB05`), as every release since `v0.5.0-alpha.1` does, and those releases can open its files. It upgrades `SQSHDB04` files when it opens them for writing. That upgrade cannot be reversed, so copy such a file first.
