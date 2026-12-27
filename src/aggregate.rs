@@ -17,8 +17,9 @@ use crate::scan::{column_bytes, pages_to_scan, READ_AHEAD_BYTES};
 use crate::shared::Shared;
 use crate::sql::{
     alias_matches, cmp_matches, collect_expr_columns, default_expr_label, eval_expr_ctx,
-    extract_column_predicates, item_names, named_column, numbered_column, sql_like,
-    substitute_select_aliases, value_to_bool, AggFunc, BinOp, EvalSchema, Expr, SelectItem, SelectStmt,
+    extract_column_predicates, item_names, items_over_groups, named_column, numbered_column,
+    sql_like, substitute_select_aliases, value_to_bool, AggFunc, BinOp, EvalSchema, Expr,
+    SelectItem, SelectStmt,
 };
 use crate::storage::{PageMeta, PageReader};
 use crate::types::{ColumnType, Error, Result, TableSchema, Value};
@@ -2011,8 +2012,9 @@ fn compile(
         };
         items.push(expr);
     }
+    let alias_items = items_over_groups(&sel.items, &sel.group_by, names)?;
     let mut over_groups = |expr: &Expr| -> Result<Option<Expr>> {
-        let resolved = substitute_select_aliases(expr, &sel.items, names, true)?;
+        let resolved = substitute_select_aliases(expr, &alias_items, names, true)?;
         Ok(plan.over_groups(&resolved, alias))
     };
     let having = match &sel.having {

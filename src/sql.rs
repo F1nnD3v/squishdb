@@ -3199,6 +3199,25 @@ impl EvalSchema {
     }
 }
 
+/// The SELECT list without the aliases that have the name of a GROUP BY column. In HAVING and in
+/// ORDER BY expressions such a name is the column, as in SQLite.
+/// shortcut: a column that is no key stays hidden by its alias, change it if the row that SQLite picks
+/// from a group has to match.
+pub(crate) fn items_over_groups(
+    items: &[SelectItem],
+    group_by: &[Expr],
+    schema: &EvalSchema,
+) -> Result<Vec<SelectItem>> {
+    let mut kept = items.to_vec();
+    for key in group_by {
+        if let Expr::Column { name, .. } = &substitute_select_aliases(key, items, schema, false)? {
+            let hidden = |item: &SelectItem| matches!(item, SelectItem::Expr { alias: Some(a), .. } if a.eq_ignore_ascii_case(name));
+            kept.retain(|item| !hidden(item));
+        }
+    }
+    Ok(kept)
+}
+
 pub(crate) fn substitute_select_aliases(
     expr: &Expr,
     items: &[SelectItem],
@@ -4997,6 +5016,7 @@ fn try_vectorized_group_by(
     }
 
     // If HAVING is present, allow `COUNT(*) op lit`, `agg_alias op lit`, or `group_key op lit`
+    let alias_items = items_over_groups(&sel.items, &sel.group_by, &eval_schema)?;
     let having_check: Option<(VecSelectItem, BinOp, Value)> = if let Some(ref h) = sel.having {
         if let Expr::Binary { left, op, right } = h {
             if !matches!(
@@ -5013,23 +5033,18 @@ fn try_vectorized_group_by(
                         Some((VecSelectItem::Agg(ai), *op, lit.clone()))
                     }
                     Expr::Column { table: None, name } => {
-                        if let Some(pos) = find_explicit_select_alias(&sel.items, name)? {
-                            Some((item_plan[pos], *op, lit.clone()))
-                        } else if let Some(gk) =
-                            compile_vec_group_key(left, base_schema, base_alias)
-                        {
-                            let gpos = match group_keys.iter().position(|&g| g == gk) {
-                                Some(p) => p,
-                                None => return Ok(None),
-                            };
+                        let key = compile_vec_group_key(left, base_schema, base_alias);
+                        if let Some(gpos) = group_keys.iter().position(|&g| Some(g) == key) {
                             Some((VecSelectItem::GroupCol(gpos), *op, lit.clone()))
+                        } else if let Some(pos) = find_explicit_select_alias(&sel.items, name)? {
+                            Some((item_plan[pos], *op, lit.clone()))
                         } else {
                             return Ok(None);
                         }
                     }
                     other => {
                         let resolved =
-                            substitute_select_aliases(other, &sel.items, &eval_schema, true)?;
+                            substitute_select_aliases(other, &alias_items, &eval_schema, true)?;
                         let gk = match compile_vec_group_key(&resolved, base_schema, base_alias) {
                             Some(k) => k,
                             None => return Ok(None),
@@ -5058,7 +5073,7 @@ fn try_vectorized_group_by(
             order_plan.push((item_plan[pos], *asc));
             continue;
         }
-        let resolved = substitute_select_aliases(oexpr, &sel.items, &eval_schema, true)?;
+        let resolved = substitute_select_aliases(oexpr, &alias_items, &eval_schema, true)?;
         if let Some(gk) = compile_vec_group_key(&resolved, base_schema, base_alias) {
             if let Some(gpos) = group_keys.iter().position(|&g| g == gk) {
                 order_plan.push((VecSelectItem::GroupCol(gpos), *asc));
@@ -7527,13 +7542,13 @@ fn execute_select_with_ctes(
         Expr(Expr),
     }
     // Fails for unknown and ambiguous columns, even if no row matches.
-    let order_keys = |prefer_alias| -> Result<Vec<OrderKey>> {
+    let order_keys = |items: &[SelectItem], prefer_alias| -> Result<Vec<OrderKey>> {
         let key = |(term, _): &(Expr, bool)| {
             let named = || named_column(term, out_names.iter().copied());
             if let Some(column) = numbered_column(term).or_else(named) {
                 return Ok(OrderKey::Output(column));
             }
-            let expr = substitute_select_aliases(term, &sel_eff.items, &eval_schema, prefer_alias)?;
+            let expr = substitute_select_aliases(term, items, &eval_schema, prefer_alias)?;
             validate_where_columns(&expr, &eval_schema)?;
             Ok(OrderKey::Expr(expr))
         };
@@ -7611,10 +7626,11 @@ fn execute_select_with_ctes(
             groups.iter().map(Vec::len).max().unwrap_or(0) * HASH_ENTRY_BYTES
         })?;
 
+        let alias_items = items_over_groups(&sel_eff.items, &sel_eff.group_by, &eval_schema)?;
         let having_resolved = sel_eff
             .having
             .as_ref()
-            .map(|h| substitute_select_aliases(h, &sel_eff.items, &eval_schema, true))
+            .map(|h| substitute_select_aliases(h, &alias_items, &eval_schema, true))
             .transpose()?;
         // Validate SELECT, GROUP BY, HAVING, and ORDER BY column references even when 0 rows match.
         for item in &sel_eff.items {
@@ -7628,7 +7644,7 @@ fn execute_select_with_ctes(
         if let Some(ref h) = having_resolved {
             validate_where_columns(h, &eval_schema)?;
         }
-        let order_keys = order_keys(true)?;
+        let order_keys = order_keys(&alias_items, true)?;
 
         for g_rows in &groups {
             let rep_row = g_rows.first().map(|v| v.as_slice());
@@ -7694,7 +7710,7 @@ fn execute_select_with_ctes(
                 validate_where_columns(expr, &eval_schema)?;
             }
         }
-        let order_keys = order_keys(false)?;
+        let order_keys = order_keys(&sel_eff.items, false)?;
 
         // Pre-compute any Window Function columns across `rows`
         let mut win_cols: HashMap<usize, Vec<Value>> = HashMap::new();
