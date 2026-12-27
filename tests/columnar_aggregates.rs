@@ -838,23 +838,13 @@ fn many_groups_with_several_keys_leave_the_typed_path() {
             .unwrap();
         db.execute("INSERT INTO t (id, k, few, d) VALUES (90000, 1, 1, 'a'), (90001, NULL, NULL, NULL), (90002, 1, 1, 'a')")
             .unwrap();
-        // The keys, and whether `try_aggregate` runs them.
-        let keys = [
-            ("k, few", true),
-            ("u, k", true),
-            ("d, u", true),
-            ("few, later, u", true),
-            ("few, d", false),
-            ("later, few, d", false),
-            ("k, r", true),
-            ("r, u", true),
-        ];
+        let keys = ["k, few", "u, k", "d, u", "few, later, u", "few, d", "later, few, d", "k, r", "r, u"];
         for step in [
             "",
             "BEGIN; DELETE FROM t WHERE few = 1; UPDATE t SET k = 5 WHERE id > 29990",
         ] {
             db.execute(step).unwrap();
-            for (keys, columnar) in keys {
+            for keys in keys {
                 let base = format!(
                     "SELECT {keys}, COUNT(*) AS c, SUM(few), AVG(few), MIN(d), MAX(id) FROM t"
                 );
@@ -868,7 +858,7 @@ fn many_groups_with_several_keys_leave_the_typed_path() {
                     assert!(check_ordered(&mut db, &sql).unwrap() > 0, "{sql}");
                 }
                 let sql = format!("{base} GROUP BY {keys} ORDER BY {keys}");
-                assert_eq!(is_columnar(&mut db, &sql), columnar, "{sql}");
+                assert!(is_columnar(&mut db, &sql), "{sql}");
             }
         }
         db.execute("ROLLBACK").unwrap();
@@ -915,8 +905,20 @@ fn groups_of_all_workers_merge_in_the_order_of_the_rows() {
                      FROM t GROUP BY {keys} {rest}"
                 );
                 assert!(check(&mut db, &sql), "{sql}");
+                // Without DISTINCT, the workers divide the groups.
+                let sql = format!(
+                    "SELECT {keys}, few + 1, COUNT(few) AS c, SUM(few), AVG(k), MIN(r), MAX(u) AS most, MIN(k) AS least, FIRST(u, id), LAST(r, id) \
+                     FROM t GROUP BY {keys}, few {rest}"
+                );
+                assert!(check(&mut db, &sql), "{sql}");
             }
         }
+    }
+    // One group fails in HAVING, and it is not among the first ones.
+    assert!(!check(&mut db, "SELECT id, k, COUNT(*) FROM t GROUP BY id, k HAVING SUM(big) + 6 > 0 ORDER BY id LIMIT 3"));
+    for limit in ["LIMIT 0", "LIMIT 3 OFFSET 50000", "LIMIT 100 OFFSET 11000"] {
+        assert!(check(&mut db, &format!("SELECT id, k, COUNT(*) FROM t GROUP BY id, k ORDER BY k DESC, id {limit}")));
+        assert!(check(&mut db, &format!("SELECT id, k, COUNT(*) FROM t GROUP BY id, k {limit}")));
     }
     // The total of one group fits, and the total of the other does not.
     assert!(check(&mut db, "SELECT id, SUM(big) FROM t GROUP BY id"));
@@ -1116,7 +1118,7 @@ fn one_key_picks_its_groups_like_the_row_path() {
             for key in ["k", "d", "u", "r"] {
                 for having in ["", "HAVING c > 3", "HAVING COUNT(*) <= 2", "HAVING s <> 0", "HAVING s >= 1000000", "HAVING {k} < 'd3'", "HAVING {k} > 17", "HAVING c = NULL"] {
                     for order in ["ORDER BY {k}", "ORDER BY {k} DESC LIMIT 7", "ORDER BY s DESC, {k} LIMIT 5 OFFSET 3", "ORDER BY m, c DESC, {k}", "ORDER BY few, {k} LIMIT 9 OFFSET 100000", "ORDER BY {k} LIMIT 0"] {
-                        let sql = format!("SELECT COUNT(*) AS c, {{k}}, SUM(v) AS s, MIN(few) AS few, MAX(v) AS m, AVG(v), {{k}} AS again FROM t GROUP BY {{k}} {having} {order}").replace("{k}", key);
+                        let sql = format!("SELECT COUNT(*) AS c, {{k}}, SUM(v) AS s, MIN(few) AS few, MAX(v) AS m, AVG(r), {{k}} AS again FROM t GROUP BY {{k}} {having} {order}").replace("{k}", key);
                         assert!(!filled || plan(db, &sql).contains("VECTORIZED COLUMNAR SCAN"), "{sql}");
                         check_ordered(db, &sql);
                     }
@@ -1171,6 +1173,11 @@ fn many_groups_of_one_integer_key_leave_the_typed_path() {
         db.execute("DELETE FROM t WHERE id BETWEEN 100 AND 900; UPDATE t SET mixed = 77 WHERE id > 39900").unwrap();
         db.execute("INSERT INTO t VALUES (90000, 1, 1, 1, 0.5, 'late'), (90001, NULL, NULL, 1, NULL, NULL), (90002, 1000000, 1000000, 1, 1.0, 'a')")
             .unwrap();
+        // Integers add up exactly below 2^53. Above that, the digits depend on the order as well.
+        for (column, columnar) in [("few", true), ("mixed", false)] {
+            let sql = format!("SELECT sorted, AVG({column}) FROM t GROUP BY sorted");
+            assert_eq!(is_columnar(&mut db, &sql), columnar, "{sql}");
+        }
         for (key, many) in [("sorted", true), ("mixed", true), ("few", false)] {
             for (sum, columnar) in [("SUM(few)", many), ("SUM(r)", false)] {
                 let base = format!("SELECT {key}, COUNT(*) AS c, {sum}, MIN(d), MAX(id) FROM t");
@@ -1243,7 +1250,8 @@ fn few_groups_with_several_keys_use_the_pair_maps_if_nothing_rounds() {
             ("d, a", "COUNT(*), SUM(a)", true),
             ("d, e", "COUNT(*), SUM(a)", false),
             ("a, b", "SUM(r)", false),
-            ("a, b", "AVG(a)", false),
+            ("a, b", "AVG(a)", true),
+            ("a, b", "AVG(r)", false),
             ("a, b", "MIN(r)", false),
             ("a, r", "COUNT(*)", true),
             ("TIME_BUCKET(5, a), b", "COUNT(*)", false),
@@ -1370,6 +1378,84 @@ fn shifted_keys_group_like_the_row_path() {
             "SELECT t.k, s.k + 1, COUNT(*) AS c FROM t JOIN s ON s.id = t.id GROUP BY t.k, s.k + 1 ORDER BY c DESC, t.k, s.k + 1",
         ] {
             assert!(check(&mut db, sql), "{sql}");
+        }
+    }
+}
+
+/// A CASE whose values are text columns and literals reads its dictionaries, not one row at a time.
+#[test]
+fn text_cases_match_the_row_path() {
+    for workers in [1, 4] {
+        let file = TempDb::new("text_case");
+        let mut db = file.open(256, workers);
+        db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, k INTEGER, few TEXT, many TEXT)").unwrap();
+        let row = |id: i64| {
+            let n = id * 7919 % 10_007;
+            let null = |every: i64, v: Value| if n % every == 0 { Value::Null } else { v };
+            vec![
+                Value::Integer(id),
+                null(11, Value::Integer(n % 4)),
+                null(7, Value::Text(["", "a", "\u{e9}"][n as usize % 3].into())),
+                null(13, Value::Text(format!("text {n}"))),
+            ]
+        };
+        db.bulk_insert("t", (0..5000).map(row).collect()).unwrap();
+        db.execute("DELETE FROM t WHERE id BETWEEN 300 AND 700; INSERT INTO t VALUES (9000, 1, 'a', 'late'), (9001, NULL, NULL, NULL)").unwrap();
+        for case in [
+            "CASE WHEN k = 0 THEN few ELSE '' END",
+            "CASE WHEN k = 0 THEN many WHEN k > 1 THEN few END",
+            "CASE WHEN few = 'a' THEN many WHEN many LIKE '%7' THEN NULL WHEN k IS NULL THEN 'a' ELSE few END",
+            "CASE WHEN k = 9 THEN 'none' ELSE many END",
+            "CASE WHEN k = 9 THEN few END",
+            "CASE WHEN k = 1 THEN 'x' ELSE CASE WHEN k = 2 THEN few ELSE many END END",
+        ] {
+            for sql in [
+                format!("SELECT {case} AS c, COUNT(*) FROM t GROUP BY {case} ORDER BY c"),
+                format!("SELECT k, {case} AS c, COUNT(*) FROM t WHERE id > 100 AND k <> 3 GROUP BY k, c ORDER BY k, c"),
+                format!("SELECT k, COUNT({case}), COUNT(DISTINCT {case}), MIN({case}), MAX({case}) FROM t GROUP BY k ORDER BY k"),
+            ] {
+                assert!(check(&mut db, &sql), "{sql}");
+                assert!(is_columnar(&mut db, &sql), "{sql}");
+            }
+        }
+        // The first row that fails gives the error.
+        assert!(!check(&mut db, "SELECT CASE WHEN id + 9223372036854775807 > 0 THEN few ELSE many END, COUNT(*) FROM t GROUP BY 1"));
+    }
+}
+
+/// The first workers find no row, or only NULLs in a key. Their maps do not know the type of the key.
+#[test]
+fn workers_without_values_of_a_key_keep_the_order() {
+    let file = TempDb::new("empty_parts");
+    let mut db = file.open(256, 4);
+    db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, s TEXT, r REAL, i INTEGER, few TEXT)").unwrap();
+    let row = |id: i64| {
+        let n = id * 7919 % 10_007;
+        let late = |v: Value| if id < 3000 { Value::Null } else { v };
+        vec![
+            Value::Integer(id),
+            late(Value::Text(format!("t{n}"))),
+            late(Value::Real((n - 5000) as f64 / 4.0)),
+            late(Value::Integer(n - 5000)),
+            Value::Text(["b", "a", ""][n as usize % 3].into()),
+        ]
+    };
+    db.bulk_insert("t", (0..8000).map(row).collect()).unwrap();
+    let keys = ["s", "r", "i", "CASE WHEN i < 0 THEN s ELSE few END", "few, s", "r, few", "s, r", "id, s", "r, s, i"];
+    // Zone maps skip no page. The last two leave no rows, and only rows of the last worker.
+    for filter in ["id >= 0", "id + 0 > 2500", "id + 0 > 4000", "id + 0 < 3500", "id + 0 < 0", "id + 0 > 7900"] {
+        for key in keys {
+            for order in ["ASC", "DESC"] {
+                for limit in ["", " LIMIT 7", " LIMIT 5 OFFSET 40"] {
+                    let by = key.split(", ").map(|k| format!("{k} {order}")).collect::<Vec<_>>().join(", ");
+                    let sql = format!("SELECT {key}, COUNT(*), SUM(i), MIN(s), MAX(r) FROM t WHERE {filter} GROUP BY {key} ORDER BY {by}{limit}");
+                    assert!(check_ordered(&mut db, &sql).is_some(), "{sql}");
+                }
+            }
+        }
+        for sql in ["SELECT COUNT(DISTINCT s), COUNT(DISTINCT r) FROM t", "SELECT few, COUNT(DISTINCT s), COUNT(DISTINCT r) FROM t"] {
+            let group = if sql.contains("few") { " GROUP BY few ORDER BY few" } else { "" };
+            assert!(check_ordered(&mut db, &format!("{sql} WHERE {filter}{group}")).is_some());
         }
     }
 }

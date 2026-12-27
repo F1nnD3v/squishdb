@@ -3,7 +3,7 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
 use crate::index::{hash_value, splitmix64, BloomFilter, IndexKind, RangeBound};
-use crate::aggregate::{canonical, columns_after_join, may_fail, try_aggregate};
+use crate::aggregate::{adds_exactly, canonical, columns_after_join, may_fail, try_aggregate};
 use crate::join_columns::{joined_schema, try_join_aggregate, Input, Side, Step};
 use crate::join_scan::{JoinScan, Partners};
 use crate::join_stats::distinct_keys;
@@ -4779,7 +4779,7 @@ fn find_explicit_select_alias(items: &[SelectItem], name: &str) -> Result<Option
     Ok(found)
 }
 
-/// Groups with one INTEGER key or several keys that a worker of the typed path may hold.
+/// Groups that a worker of the typed path may hold, or a quarter of them with one TEXT key.
 /// `try_aggregate` is faster with more groups.
 pub(crate) const MAX_TYPED_GROUPS: usize = 4096;
 
@@ -5105,6 +5105,7 @@ fn try_vectorized_group_by(
     let same_digits = |kind: &VecAggKind| match *kind {
         VecAggKind::CountStar | VecAggKind::Count(_) => true,
         VecAggKind::Sum(c) | VecAggKind::Min(c) | VecAggKind::Max(c) => !is_real(c),
+        VecAggKind::Avg(c) => !is_real(c) && adds_exactly(db, base_schema, c),
         _ => false,
     };
     let other_path = !group_keys.iter().any(|key| matches!(key, VecGroupKey::TimeBucket { .. }))
