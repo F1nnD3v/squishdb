@@ -1381,3 +1381,44 @@ fn shifted_keys_group_like_the_row_path() {
         }
     }
 }
+
+/// A CASE whose values are text columns and literals reads its dictionaries, not one row at a time.
+#[test]
+fn text_cases_match_the_row_path() {
+    for workers in [1, 4] {
+        let file = TempDb::new("text_case");
+        let mut db = file.open(256, workers);
+        db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, k INTEGER, few TEXT, many TEXT)").unwrap();
+        let row = |id: i64| {
+            let n = id * 7919 % 10_007;
+            let null = |every: i64, v: Value| if n % every == 0 { Value::Null } else { v };
+            vec![
+                Value::Integer(id),
+                null(11, Value::Integer(n % 4)),
+                null(7, Value::Text(["", "a", "\u{e9}"][n as usize % 3].into())),
+                null(13, Value::Text(format!("text {n}"))),
+            ]
+        };
+        db.bulk_insert("t", (0..5000).map(row).collect()).unwrap();
+        db.execute("DELETE FROM t WHERE id BETWEEN 300 AND 700; INSERT INTO t VALUES (9000, 1, 'a', 'late'), (9001, NULL, NULL, NULL)").unwrap();
+        for case in [
+            "CASE WHEN k = 0 THEN few ELSE '' END",
+            "CASE WHEN k = 0 THEN many WHEN k > 1 THEN few END",
+            "CASE WHEN few = 'a' THEN many WHEN many LIKE '%7' THEN NULL WHEN k IS NULL THEN 'a' ELSE few END",
+            "CASE WHEN k = 9 THEN 'none' ELSE many END",
+            "CASE WHEN k = 9 THEN few END",
+            "CASE WHEN k = 1 THEN 'x' ELSE CASE WHEN k = 2 THEN few ELSE many END END",
+        ] {
+            for sql in [
+                format!("SELECT {case} AS c, COUNT(*) FROM t GROUP BY {case} ORDER BY c"),
+                format!("SELECT k, {case} AS c, COUNT(*) FROM t WHERE id > 100 AND k <> 3 GROUP BY k, c ORDER BY k, c"),
+                format!("SELECT k, COUNT({case}), COUNT(DISTINCT {case}), MIN({case}), MAX({case}) FROM t GROUP BY k ORDER BY k"),
+            ] {
+                assert!(check(&mut db, &sql), "{sql}");
+                assert!(is_columnar(&mut db, &sql), "{sql}");
+            }
+        }
+        // The first row that fails gives the error.
+        assert!(!check(&mut db, "SELECT CASE WHEN id + 9223372036854775807 > 0 THEN few ELSE many END, COUNT(*) FROM t GROUP BY 1"));
+    }
+}

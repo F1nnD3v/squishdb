@@ -23,7 +23,7 @@ use crate::sql::{
 };
 use crate::storage::{PageMeta, PageReader};
 use crate::types::{ColumnType, Error, Result, TableSchema, Value};
-use crate::vector::{integer_overflow, ColumnBatch, ColumnVector, StrGroupMap, VecAggCol, VecAggKind};
+use crate::vector::{integer_overflow, ColumnBatch, ColumnVector, StrGroupMap, TextBuffer, VecAggCol, VecAggKind};
 use crate::{Database, ScanMetrics};
 
 /// Integers up to this size convert to `f64` and add up without rounding.
@@ -1043,19 +1043,76 @@ impl Plan<'_> {
         Ok(ColumnVector::from_values(t, values))
     }
 
-    /// `compute` for a CASE with numbers. `None` for other expressions, and if one may fail, because
+    /// The branches of a CASE that have rows, each with its rows. Rows without a branch are NULL.
+    fn branches<'e>(
+        &self,
+        whens: &'e [(Expr, Expr)],
+        else_expr: Option<&'e Expr>,
+        batch: &ColumnBatch,
+        sel: &[usize],
+    ) -> Result<Vec<(&'e Expr, Vec<usize>)>> {
+        let (mut branches, mut rest) = (Vec::new(), sel.to_vec());
+        for (condition, value) in whens {
+            let taken = self.filter(condition, batch, rest.clone())?;
+            let mut next = taken.iter().peekable();
+            rest.retain(|row| next.next_if_eq(&row).is_none());
+            branches.push((value, taken));
+        }
+        branches.extend(else_expr.map(|value| (value, rest)));
+        branches.retain(|(value, rows)| !rows.is_empty() && !matches!(value, Expr::Literal(Value::Null)));
+        Ok(branches)
+    }
+
+    /// `compute` for a CASE whose values are text columns and literals. The dictionaries of the
+    /// columns follow each other in a new one, so that no row copies a text.
+    /// shortcut: other values take a row at a time, compute them first if a query needs it.
+    fn text_cases(&self, expr: &Expr, batch: &ColumnBatch, sel: &[usize]) -> Result<Option<ColumnVector>> {
+        let Expr::Case { whens, else_expr } = expr else { return Ok(None) };
+        let mut values = whens.iter().map(|(_, value)| value).chain(else_expr.as_deref());
+        if !values.all(|value| matches!(value, Expr::Column { .. } | Expr::Literal(_))) || may_fail(expr, self.schema) {
+            return Ok(None);
+        }
+        let mut dict = TextBuffer::empty();
+        let (mut codes, mut valid) = (vec![0; batch.row_count], vec![false; batch.row_count]);
+        for (value, rows) in self.branches(whens, else_expr.as_deref(), batch, sel)? {
+            let first = dict.len() as u32;
+            let column = match value {
+                Expr::Column { name, .. } => self.schema.col_index(name).and_then(|c| batch.columns[c].as_ref()),
+                _ => None,
+            };
+            match (value, column) {
+                (Expr::Literal(Value::Text(text)), _) => {
+                    dict.push(text);
+                    rows.iter().for_each(|&row| (codes[row], valid[row]) = (first, true));
+                }
+                (_, Some(column @ ColumnVector::DictText { dict: texts, codes: from, .. })) => {
+                    dict.append(texts);
+                    let known = |row| column.is_valid(row) && (from[row] as usize) < texts.len();
+                    rows.iter().for_each(|&row| (codes[row], valid[row]) = (first.wrapping_add(from[row]), known(row)));
+                }
+                (_, Some(column @ ColumnVector::Text { data, .. })) => {
+                    dict.append(data);
+                    rows.iter().for_each(|&row| (codes[row], valid[row]) = (first + row as u32, column.is_valid(row)));
+                }
+                _ => return Ok(None),
+            }
+        }
+        Ok(Some(ColumnVector::DictText { dict, codes, valid: Some(valid) }))
+    }
+
+    /// `compute` for a CASE. `None` for other expressions, and if one may fail, because
     /// the first row that fails has to give the error.
     fn cases(&self, expr: &Expr, t: ColumnType, batch: &ColumnBatch, sel: &[usize]) -> Result<Option<ColumnVector>> {
         let Expr::Case { whens, else_expr } = expr else { return Ok(None) };
+        if t == ColumnType::Text {
+            return self.text_cases(expr, batch, sel);
+        }
         if !matches!(t, ColumnType::Integer | ColumnType::Real) || may_fail(expr, self.schema) {
             return Ok(None);
         }
         let mut out = ColumnVector::filled(t, None, batch.row_count);
-        let mut fill = |value: &Expr, rows: &[usize]| -> Result<()> {
-            if rows.is_empty() || matches!(value, Expr::Literal(Value::Null)) {
-                return Ok(());
-            }
-            let values = self.compute(value, t, batch, rows)?;
+        for (value, rows) in self.branches(whens, else_expr.as_deref(), batch, sel)? {
+            let values = self.compute(value, t, batch, &rows)?;
             match (&mut out, &values) {
                 (ColumnVector::Int64 { data, valid: Some(valid) }, ColumnVector::Int64 { data: from, .. }) => {
                     rows.iter().for_each(|&row| (data[row], valid[row]) = (from[row], values.is_valid(row)));
@@ -1065,17 +1122,6 @@ impl Plan<'_> {
                 }
                 _ => return Err(Error::Sql("CASE has values of another type".into())),
             }
-            Ok(())
-        };
-        let mut rest = sel.to_vec();
-        for (condition, value) in whens {
-            let taken = self.filter(condition, batch, rest.clone())?;
-            let mut next = taken.iter().peekable();
-            rest.retain(|row| next.next_if_eq(&row).is_none());
-            fill(value, &taken)?;
-        }
-        if let Some(value) = else_expr {
-            fill(value, &rest)?;
         }
         Ok(Some(out))
     }

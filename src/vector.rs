@@ -133,6 +133,13 @@ impl TextBuffer {
         self.offsets.push(self.data.len());
     }
 
+    /// Adds all texts of `other`.
+    pub(crate) fn append(&mut self, other: &TextBuffer) {
+        let start = self.data.len();
+        self.data.push_str(&other.data);
+        self.offsets.extend(other.offsets[1..].iter().map(|end| start + end));
+    }
+
     #[inline]
     pub fn push_empty(&mut self) {
         self.offsets.push(self.data.len());
