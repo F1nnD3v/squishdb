@@ -1716,6 +1716,30 @@ impl AggState {
     }
 }
 
+/// The position of each row of `sel` among all combinations of the dictionary codes of its keys, and
+/// the number of combinations. `None` if a key has no dictionary, or if there are more combinations
+/// than an eighth of the rows.
+fn combined_codes(keys: &[ValueMap], batch: &ColumnBatch, sel: &[usize]) -> Option<(Vec<u32>, usize)> {
+    let mut count = 1usize;
+    for key in keys {
+        let Some(ColumnVector::DictText { dict, .. }) = &batch.columns[key.slot] else { return None };
+        count = count.checked_mul(dict.len() + 1).filter(|&count| count <= sel.len() / 8)?;
+    }
+    let mut combined = vec![0u32; sel.len()];
+    for key in keys {
+        let Some(ColumnVector::DictText { dict, codes, valid }) = &batch.columns[key.slot] else { return None };
+        let null = dict.len() as u32;
+        let rows = combined.iter_mut().zip(sel);
+        match valid {
+            None => rows.for_each(|(at, &row)| *at = *at * (null + 1) + (codes[row] as u32).min(null)),
+            Some(valid) => rows.for_each(|(at, &row)| {
+                *at = *at * (null + 1) + if valid[row] { (codes[row] as u32).min(null) } else { null };
+            }),
+        }
+    }
+    Some((combined, count))
+}
+
 /// Adds the keys of the rows in `sel` to `keys` and sets `gids` to the group of each row.
 fn number_groups(keys: &mut [ValueMap], batch: &ColumnBatch, sel: &[usize], gids: &mut Vec<u32>) {
     gids.clear();
@@ -1724,6 +1748,30 @@ fn number_groups(keys: &mut [ValueMap], batch: &ColumnBatch, sel: &[usize], gids
         // Such a batch has no computed columns.
         return;
     }
+    if keys.len() > 1 {
+        if let Some((combined, count)) = combined_codes(keys, batch, sel) {
+            // Only the first row with each combination needs its keys looked up.
+            let mut numbers = vec![EMPTY; count];
+            let mut firsts = Vec::new();
+            for (&at, &row) in combined.iter().zip(sel) {
+                if numbers[at as usize] == EMPTY {
+                    numbers[at as usize] = firsts.len() as u32;
+                    firsts.push(row);
+                }
+            }
+            let mut ids = Vec::new();
+            number_rows(keys, batch, &firsts, &mut ids);
+            gids.iter_mut().zip(&combined).for_each(|(gid, &at)| *gid = ids[numbers[at as usize] as usize]);
+            return;
+        }
+    }
+    number_rows(keys, batch, sel, gids);
+}
+
+/// `number_groups` with a lookup for each row.
+fn number_rows(keys: &mut [ValueMap], batch: &ColumnBatch, sel: &[usize], gids: &mut Vec<u32>) {
+    gids.clear();
+    gids.resize(sel.len(), 0);
     let mut next = keys.last().map_or(0, |key| key.map.pairs.len() as u32);
     for key in keys.iter_mut() {
         // Neighbouring rows often have the same key.

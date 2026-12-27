@@ -1657,3 +1657,42 @@ fn filtered_buckets_match_the_row_path() {
         compare(&mut db);
     }
 }
+
+/// Two and three texts with few values each. The dictionaries differ between the pages, and a filter
+/// leaves some pages too few rows for a table of all combinations.
+#[test]
+fn combinations_of_dictionaries_group_like_the_row_path() {
+    for workers in [1, 4] {
+        let file = TempDb::new("combinations");
+        let mut db = file.open(512, workers);
+        db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT, b TEXT, c TEXT, v INTEGER, h REAL)").unwrap();
+        let row = |id: i64| {
+            let n = id * 7919 % 10_007;
+            let page = id / 512;
+            // Pages 5 and 6 have no NULL.
+            let text = |null: i64, name: &str, k: i64| if n % null == 0 && !(5..7).contains(&page) { Value::Null } else { Value::Text(format!("{name}{k}")) };
+            vec![
+                Value::Integer(id),
+                text(11, "a", n % 3 + page % 2),
+                text(7, "b", n / 3 % 2),
+                text(if page == 3 { 1 } else { 13 }, "", n / 6 % 2),
+                Value::Integer(n % 100),
+                Value::Real(n as f64 / 2.0),
+            ]
+        };
+        db.bulk_insert("t", (0..5000).map(row).collect()).unwrap();
+        let queries = |db: &mut Database| {
+            for keys in ["a, b", "b, a", "c, b, a", "a, c", "a, v"] {
+                for filter in ["", "WHERE v < 60", "WHERE v = 5", "WHERE b = 'b1'", "WHERE a IS NULL", "WHERE id > 4990"] {
+                    let sql = format!("SELECT {keys}, COUNT(*), SUM(v * 2), SUM(h), MIN(id), COUNT(DISTINCT v) FROM t {filter} GROUP BY {keys}");
+                    assert!(is_columnar(db, &sql), "{sql}");
+                    assert!(check(db, &sql), "{sql}");
+                }
+            }
+        };
+        queries(&mut db);
+        db.execute("DELETE FROM t WHERE id BETWEEN 600 AND 900 OR id IN (0, 511, 512)").unwrap();
+        db.execute("INSERT INTO t VALUES (9000, 'new', 'b1', NULL, 5, 0.5), (9001, NULL, NULL, '0', 5, 0.5)").unwrap();
+        queries(&mut db);
+    }
+}
