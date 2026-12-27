@@ -4205,7 +4205,7 @@ impl Database {
     }
 
     /// `vectorized_group_by` that stops with `None` if a worker holds more than `limit` groups with
-    /// several keys. Keys that are all texts with small dictionaries have a limit of at least
+    /// one INTEGER key or several keys. Keys that are all texts with small dictionaries have a limit of at least
     /// `MAX_TYPED_GROUPS`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn group_by_up_to(
@@ -4263,7 +4263,22 @@ impl Database {
             table.max_groups = limit;
             table
         };
-        let is_full = |t: &VectorGroupTable| t.is_full || t.multi_len() > limit.max(sql::MAX_TYPED_GROUPS);
+        let is_full = |t: &VectorGroupTable| t.is_full || t.group_count() > limit.max(sql::MAX_TYPED_GROUPS);
+        // About 920 different keys in 1,024 rows are what 4,600 keys in random order give.
+        // A page has no dictionary if its texts hardly repeat.
+        let many_keys = |batch: &ColumnBatch| match group_keys {
+            [VecGroupKey::Column(c)] => match &batch.columns[*c] {
+                Some(ColumnVector::Int64 { data, .. }) => {
+                    let mut sample: Vec<i64> = data.iter().take(1024).copied().collect();
+                    sample.sort_unstable();
+                    sample.dedup();
+                    sample.len() > 920
+                }
+                Some(ColumnVector::Text { .. }) => true,
+                _ => false,
+            },
+            _ => false,
+        };
         let mut group_table = new_table();
         let what = format!("GROUP BY on '{}'", schema.name);
         let batch_bytes = |p_i: usize| scan::decoded_bytes(&pages[p_i], &schema, Some(needed_cols));
@@ -4307,6 +4322,10 @@ impl Database {
                         let page_meta = &pages_ref[p_i];
                         page_held.set(&what, || batch_bytes(p_i))?;
                         let batch = reader.batch(schema_ref, page_meta, needed_cols, false)?;
+                        if limit == sql::MAX_TYPED_GROUPS && p_i == cand_ref[start] && where_expr.is_none() && many_keys(&batch) {
+                            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                            break;
+                        }
                         local.ingest_batch(&batch, &page_meta.deleted_slots, vec_filter)?;
                         cache.buffers.give_columns(batch.columns);
                         if is_full(&local) {

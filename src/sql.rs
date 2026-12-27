@@ -4719,8 +4719,8 @@ fn find_explicit_select_alias(items: &[SelectItem], name: &str) -> Result<Option
     Ok(found)
 }
 
-/// Groups with several keys that a worker of the typed path may hold. It allocates two vectors for
-/// each, so `try_aggregate` is faster with more groups.
+/// Groups with one INTEGER key or several keys that a worker of the typed path may hold.
+/// `try_aggregate` is faster with more groups.
 pub(crate) const MAX_TYPED_GROUPS: usize = 4096;
 
 /// The rows that `ORDER BY`, `OFFSET` and `LIMIT` leave, in order. Equal rows keep their order.
@@ -5057,13 +5057,14 @@ fn try_vectorized_group_by(
         VecAggKind::Sum(c) | VecAggKind::Min(c) | VecAggKind::Max(c) => !is_real(c),
         _ => false,
     };
-    let limit = if group_keys.len() > 1
-        && !group_keys.iter().any(|key| matches!(key, VecGroupKey::TimeBucket { .. }))
-        && agg_kinds.iter().all(same_digits)
-    {
-        0
-    } else {
-        MAX_TYPED_GROUPS
+    let other_path = !group_keys.iter().any(|key| matches!(key, VecGroupKey::TimeBucket { .. }))
+        && agg_kinds.iter().all(same_digits);
+    let limit = match group_keys.len() {
+        // With few groups of one key, this path is the faster one.
+        0 | 1 if !other_path => usize::MAX,
+        0 | 1 => MAX_TYPED_GROUPS,
+        _ if other_path => 0,
+        _ => MAX_TYPED_GROUPS,
     };
     // Only texts have dictionaries.
     let is_text = |key: &VecGroupKey| matches!(*key, VecGroupKey::Column(c) if base_schema.columns[c].col_type == ColumnType::Text);

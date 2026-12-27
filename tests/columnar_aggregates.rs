@@ -303,6 +303,23 @@ const FILTERS: &[&str] = &[
     "id > 5000 AND i <> 9",
     "t.i <> t.later",
     "i = later",
+    "i < later",
+    "i <= later",
+    "later < i",
+    "i >= later",
+    "n = i",
+    "i < n",
+    "i < r",
+    "big = r",
+    "r >= big",
+    "big = 9007199254740992.0 + 0",
+    "r = r",
+    "r <= r * 2",
+    "r - r = 0",
+    "r - r <> i",
+    "i / later > 0",
+    "i + 1 <> later * 2",
+    "big + 1 > i",
     "b IS NOT NULL",
     "CASE WHEN i > 0 THEN d = 'a' ELSE i END",
     "CAST(d AS INTEGER) = 3",
@@ -324,6 +341,8 @@ const KEYS: &[&str] = &[
     "gap",
     "id",
     "i + 1",
+    "i - 2",
+    "big + 1",
     "i * 2 - 1",
     "-i",
     "i / 3",
@@ -421,6 +440,14 @@ const HAVING: &[&str] = &[
     "NOT MAX(i) > 3",
     "a0 <> 4",
     "SUM(big / -1) > 0 OR COUNT(*) > 1",
+    "3 < COUNT(*)",
+    "SUM(i) > 3",
+    "SUM(i) <= 2.5",
+    "MAX(r) >= 0",
+    "MIN(r) <> 0",
+    "SUM(n) <> 1",
+    "MIN(d) > 1",
+    "COUNT(*) = NULL",
     "1 = 0",
 ];
 
@@ -1116,6 +1143,95 @@ fn one_key_picks_its_groups_like_the_row_path() {
 
 /// Sums of reals keep the typed path, whose digits depend on the pages of each worker.
 #[test]
+fn many_groups_of_one_integer_key_leave_the_typed_path() {
+    for workers in [1, 4] {
+        let file = TempDb::new(&format!("one_integer{workers}"));
+        let mut db = file.open(2048, workers);
+        // `sorted` repeats in neighboring rows, `mixed` does not. `few` has few values.
+        db.execute("CREATE TABLE t (id INTEGER, sorted INTEGER, mixed INTEGER, few INTEGER, r REAL, d TEXT)").unwrap();
+        let row = |id: i64| {
+            let n = id * 7919 % 40_009;
+            let null = |every: i64, v: Value| if n % every == 0 { Value::Null } else { v };
+            let mixed = match n % 5000 {
+                1 => i64::MIN,
+                2 => i64::MAX,
+                _ => n / 2,
+            };
+            vec![
+                Value::Integer(id),
+                null(31, Value::Integer(id / 2 - 9000)),
+                null(37, Value::Integer(mixed)),
+                null(7, Value::Integer(n % 5)),
+                // These add up without rounding, in any order.
+                Value::Real(n as f64 / 8.0),
+                Value::Text(format!("d{}", n % 3)),
+            ]
+        };
+        db.bulk_insert("t", (0..40_000).map(row).collect()).unwrap();
+        db.execute("DELETE FROM t WHERE id BETWEEN 100 AND 900; UPDATE t SET mixed = 77 WHERE id > 39900").unwrap();
+        db.execute("INSERT INTO t VALUES (90000, 1, 1, 1, 0.5, 'late'), (90001, NULL, NULL, 1, NULL, NULL), (90002, 1000000, 1000000, 1, 1.0, 'a')")
+            .unwrap();
+        for (key, many) in [("sorted", true), ("mixed", true), ("few", false)] {
+            for (sum, columnar) in [("SUM(few)", many), ("SUM(r)", false)] {
+                let base = format!("SELECT {key}, COUNT(*) AS c, {sum}, MIN(d), MAX(id) FROM t");
+                for rest in ["", "ORDER BY c DESC, {k} LIMIT 9", "WHERE id > 20000 {g} ORDER BY {k}", "WHERE few = 1 {g} ORDER BY {k} DESC", "{g} HAVING c > 1 ORDER BY {k}"] {
+                    let group = format!("GROUP BY {key}");
+                    let rest = if rest.contains("{g}") { rest.to_string() } else { format!("{{g}} {rest}") };
+                    let rest = if rest.contains("ORDER BY") { rest } else { rest + " ORDER BY {k}" };
+                    let sql = format!("{base} {rest}").replace("{g}", &group).replace("{k}", key);
+                    assert!(check_ordered(&mut db, &sql).unwrap() > 0, "{sql}");
+                }
+                let sql = format!("{base} GROUP BY {key} ORDER BY {key}");
+                assert_eq!(is_columnar(&mut db, &sql), columnar, "{sql}");
+            }
+        }
+    }
+}
+
+#[test]
+fn many_different_texts_merge_in_the_order_of_the_rows() {
+    for workers in [1, 4] {
+        let file = TempDb::new(&format!("texts{workers}"));
+        let mut db = file.open(512, workers);
+        // `u` hardly repeats in a page, but it does between pages. `few` has a dictionary.
+        db.execute("CREATE TABLE t (id INTEGER, u TEXT, few TEXT, k INTEGER, r REAL)").unwrap();
+        let row = |id: i64| {
+            let n = id * 7919 % 10_007;
+            let null = |every: i64, v: Value| if n % every == 0 { Value::Null } else { v };
+            let text = match n % 700 {
+                0 => String::new(),
+                1 => "\u{e9}t\u{e9}".into(),
+                _ => format!("{:x}/text {}", n * n, n / 2),
+            };
+            let real = Value::Real([0.0, -0.0, f64::NAN, 1.5][n as usize % 4] + (n % 300) as f64);
+            vec![Value::Integer(id), null(90, Value::Text(text)), Value::Text(format!("f{}", n % 5)), null(8, Value::Integer(n % 6)), real]
+        };
+        db.bulk_insert("t", (0..12_000).map(row).collect()).unwrap();
+        db.execute("DELETE FROM t WHERE id BETWEEN 100 AND 900; UPDATE t SET u = 'mine' WHERE id > 11900").unwrap();
+        db.execute("INSERT INTO t VALUES (90000, 'late', 'late', 1, 0.5), (90001, NULL, NULL, 1, NULL), (90002, 'mine', 'f1', 1, 1.0)").unwrap();
+        for sql in [
+            "SELECT u, COUNT(*) AS c, SUM(k), MAX(few) FROM t GROUP BY u ORDER BY u",
+            "SELECT u, COUNT(*) AS c, MIN(id) FROM t GROUP BY u ORDER BY c DESC, u LIMIT 9",
+            "SELECT u, COUNT(*) AS c FROM t WHERE u <> 'mine' GROUP BY u ORDER BY c DESC, u LIMIT 9",
+            "SELECT few, COUNT(*) AS c FROM t GROUP BY few ORDER BY few",
+            "SELECT COUNT(DISTINCT u), COUNT(DISTINCT id), COUNT(DISTINCT few), SUM(k) FROM t",
+            "SELECT COUNT(DISTINCT r), COUNT(DISTINCT u) FROM t WHERE k > 2",
+            "SELECT k, COUNT(DISTINCT u), COUNT(DISTINCT id), COUNT(*) FROM t GROUP BY k ORDER BY k",
+            "SELECT u, k, COUNT(DISTINCT few), COUNT(DISTINCT u) FROM t GROUP BY u, k ORDER BY u, k",
+            "SELECT r, u, COUNT(*) FROM t GROUP BY r, u ORDER BY u, r LIMIT 3000",
+        ] {
+            assert!(check_ordered(&mut db, sql).unwrap() > 0, "{sql}");
+        }
+        // Without ORDER BY, the groups come in the order of their first rows.
+        assert!(check(&mut db, "SELECT u, COUNT(DISTINCT id), MIN(few) FROM t GROUP BY u"));
+        for (key, columnar) in [("u", true), ("few", false)] {
+            let sql = format!("SELECT {key}, COUNT(*) FROM t GROUP BY {key}");
+            assert_eq!(is_columnar(&mut db, &sql), columnar && workers > 1, "{sql}");
+        }
+    }
+}
+
+#[test]
 fn few_groups_with_several_keys_use_the_pair_maps_if_nothing_rounds() {
     for workers in [1, 4] {
         let file = TempDb::new(&format!("few{workers}"));
@@ -1202,4 +1318,58 @@ fn a_sum_with_zeros_keeps_its_type() {
     // Another integer keeps the row path.
     let sql = "SELECT SUM(CASE WHEN i = 1 THEN r ELSE 1 END) FROM t";
     assert!(!is_columnar(&mut db, sql) && check(&mut db, sql));
+}
+
+/// Keys that add a number to another key split no group, but their overflow is still an error.
+#[test]
+fn shifted_keys_group_like_the_row_path() {
+    let (min, max) = (i64::MIN, i64::MAX);
+    for workers in [1, 4] {
+        let file = TempDb::new(&format!("shifted{workers}"));
+        let mut db = file.open(64, workers);
+        db.execute("CREATE TABLE t (id INTEGER, k INTEGER, r REAL, d TEXT)").unwrap();
+        let row = |id: i64| {
+            let k = if id % 9 == 0 { Value::Null } else { Value::Integer(id * 7919 % 300 - 150) };
+            vec![Value::Integer(id), k, Value::Real([-0.0, 0.0, 0.5][id as usize % 3]), Value::Text(format!("{}", id % 4))]
+        };
+        db.bulk_insert("t", (0..3000).map(row).collect()).unwrap();
+        let queries = [
+            "SELECT k, k - 1, k - 2, k + 3, COUNT(*) AS c FROM t GROUP BY k, k - 1, k - 2, k + 3 ORDER BY c DESC, k LIMIT 10",
+            "SELECT k - 1, COUNT(*) FROM t GROUP BY k - 1, k ORDER BY k - 1 DESC LIMIT 7 OFFSET 2",
+            "SELECT k + 1 AS a, d, t.k AS b, SUM(id) FROM t WHERE id > 40 GROUP BY a, d, b HAVING k + 1 > 5 ORDER BY a, d",
+            "SELECT COUNT(*) FROM t GROUP BY k, k + 1",
+            "SELECT k + 1, d, COUNT(*) FROM t GROUP BY k + 1, d",
+            "SELECT k, COUNT(*) FROM t GROUP BY k, k + 1 HAVING k + 1",
+            "SELECT k + 1 + 1, (k + 1) * 2, COUNT(*) + 1, SUM(id) - 1, AVG(id) + 1, MIN(d) FROM t GROUP BY k, k + 1 ORDER BY COUNT(*) + 1, k",
+            "SELECT r, r + 1, d, COUNT(*) FROM t GROUP BY r, r + 1, d",
+        ];
+        for sql in queries {
+            assert!(check(&mut db, sql) && is_columnar(&mut db, sql), "{sql}");
+        }
+        db.execute(&format!("INSERT INTO t VALUES (5000, {max}, 1.0, 'x'), (5001, {min}, 1.0, 'x')")).unwrap();
+        for sql in queries {
+            check(&mut db, sql);
+        }
+        for (sql, works) in [
+            ("SELECT k, COUNT(*) FROM t GROUP BY k, k + 1", false),
+            ("SELECT k, COUNT(*) FROM t GROUP BY k, k - 1", false),
+            ("SELECT k, COUNT(*) FROM t GROUP BY k, k + 1 HAVING k < 9 LIMIT 1", false),
+            ("SELECT k, k + 0, COUNT(*) FROM t GROUP BY k, k + 0 ORDER BY k", true),
+            ("SELECT k, k + 1, COUNT(*) FROM t WHERE id <> 5000 GROUP BY k, k + 1 ORDER BY k", true),
+            ("SELECT k, k - 1, COUNT(*) FROM t WHERE k > -900 GROUP BY k, k - 1 ORDER BY k DESC", true),
+            ("SELECT k, COUNT(*) FROM t GROUP BY k, k - 9223372036854775807", false),
+            ("SELECT k, COUNT(*) FROM t WHERE id < 0 GROUP BY k, k + 1", true),
+        ] {
+            assert_eq!(check(&mut db, sql), works, "{sql}");
+        }
+        // Over a join, the two tables have a column of the same name.
+        db.execute("DELETE FROM t WHERE id >= 5000; CREATE TABLE s (id INTEGER PRIMARY KEY, k INTEGER)").unwrap();
+        db.execute("INSERT INTO s SELECT id, id - id / 5 * 5 FROM t WHERE id < 200").unwrap();
+        for sql in [
+            "SELECT s.k, s.k + 1, t.k - 1, COUNT(*) AS c FROM t JOIN s ON s.id = t.id GROUP BY s.k, s.k + 1, t.k, t.k - 1 ORDER BY c DESC, s.k, t.k LIMIT 50",
+            "SELECT t.k, s.k + 1, COUNT(*) AS c FROM t JOIN s ON s.id = t.id GROUP BY t.k, s.k + 1 ORDER BY c DESC, t.k, s.k + 1",
+        ] {
+            assert!(check(&mut db, sql), "{sql}");
+        }
+    }
 }

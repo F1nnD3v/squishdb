@@ -73,6 +73,8 @@ pub(crate) struct Plan<'a> {
     pub(crate) filter: Option<Expr>,
     computed: Vec<(Expr, ColumnType)>,
     keys: Vec<usize>,
+    /// Keys `k<n> + number` over another key, which split no group.
+    shifted: Vec<Expr>,
     aggs: Vec<AggPlan>,
     /// Debug text of the expressions behind `keys` and `aggs`, to find equal ones.
     key_names: Vec<String>,
@@ -230,6 +232,7 @@ impl<'a> Plan<'a> {
             filter: None,
             computed: Vec::new(),
             keys: Vec::new(),
+            shifted: Vec::new(),
             aggs: Vec::new(),
             key_names: Vec::new(),
             agg_names: Vec::new(),
@@ -519,6 +522,13 @@ impl<T: Reuse> Operand<'_, T> {
         }
     }
 
+    fn at(&self, row: usize) -> T {
+        match self {
+            Operand::Rows(v) => v[row],
+            Operand::Const(x) => *x,
+        }
+    }
+
     fn give(self, buffers: &Buffers) {
         if let Operand::Rows(Cow::Owned(v)) = self {
             buffers.give(v);
@@ -553,6 +563,15 @@ impl<T: Reuse> Operand<'_, T> {
 enum Numbers<'a> {
     Int(Operand<'a, i64>),
     Real(Operand<'a, f64>),
+}
+
+impl Numbers<'_> {
+    fn value(&self, row: usize) -> Value {
+        match self {
+            Numbers::Int(v) => Value::Integer(v.at(row)),
+            Numbers::Real(v) => Value::Real(v.at(row)),
+        }
+    }
 }
 
 /// One flag per row, or `None` if every row has a value.
@@ -765,7 +784,49 @@ impl Plan<'_> {
                 _ => {}
             }
         }
+        if let Expr::Binary { left, op, right } = expr {
+            if is_comparison(*op) && self.compare(left, *op, right, batch, &mut sel)? {
+                return Ok(sel);
+            }
+        }
         self.filter_rows(expr, batch, sel)
+    }
+
+    /// Keeps the rows of `sel` for which the comparison of two numbers is true. False, with `sel` as
+    /// it was, if `numbers` cannot compute one of them.
+    fn compare(
+        &self,
+        left: &Expr,
+        op: BinOp,
+        right: &Expr,
+        batch: &ColumnBatch,
+        sel: &mut Vec<usize>,
+    ) -> Result<bool> {
+        let Some((a, a_valid)) = self.numbers(left, batch)? else { return Ok(false) };
+        let Some((b, b_valid)) = self.numbers(right, batch)? else { return Ok(false) };
+        let has_value = |row: usize| {
+            a_valid.as_ref().map_or(true, |valid| valid[row]) && b_valid.as_ref().map_or(true, |valid| valid[row])
+        };
+        if let (Numbers::Int(a), Numbers::Int(b)) = (&a, &b) {
+            let mut keep = |test: fn(&i64, &i64) -> bool| sel.retain(|&row| has_value(row) && test(&a.at(row), &b.at(row)));
+            match op {
+                BinOp::Eq => keep(i64::eq),
+                BinOp::Ne => keep(i64::ne),
+                BinOp::Lt => keep(i64::lt),
+                BinOp::Le => keep(i64::le),
+                BinOp::Gt => keep(i64::gt),
+                _ => keep(i64::ge),
+            }
+        } else {
+            sel.retain(|&row| has_value(row) && cmp_matches(op, &a.value(row), &b.value(row)));
+        }
+        for numbers in [a, b] {
+            match numbers {
+                Numbers::Int(v) => v.give(&self.buffers),
+                Numbers::Real(v) => v.give(&self.buffers),
+            }
+        }
+        Ok(true)
     }
 
     fn filter_rows(
@@ -1032,6 +1093,9 @@ impl Plan<'_> {
 struct PairMap {
     pairs: Vec<Pair>,
     slots: Vec<u32>,
+    /// The code of the first slot, if the codes are close enough to have a slot each. Every `prev`
+    /// is 0 then, and the last slot is the one of NULL.
+    first_code: Option<i64>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1067,9 +1131,65 @@ impl PairMap {
         vec![EMPTY; (pairs.next_power_of_two() * 2).max(64)]
     }
 
+    /// The slot of a pair if each code has one, and `None` if this pair has none.
+    #[inline]
+    fn direct_slot(&self, first_code: i64, pair: Pair) -> Option<usize> {
+        let null = self.slots.len() - 1;
+        let at = pair.code.wrapping_sub(first_code) as u64;
+        match pair.null {
+            _ if pair.prev != 0 => None,
+            true => Some(null),
+            false => (pair.code >= first_code && at < null as u64).then_some(at as usize),
+        }
+    }
+
+    /// Gives each code a slot of its own before `more` pairs with these codes come, if that takes at
+    /// most 8 slots per pair. All `prev` numbers must be 0. Returns whether each code has a slot.
+    fn index_codes(&mut self, more: usize, low: i64, high: i64) -> bool {
+        let covers = |first: i64, slots: usize| low >= first && high.abs_diff(first) < slots as u64 - 1;
+        if self.first_code.is_some_and(|first| covers(first, self.slots.len())) {
+            return true;
+        }
+        // Another visit of the old pairs must pay off.
+        if self.first_code.is_none() && self.pairs.len() > 4 * more {
+            return false;
+        }
+        let codes = self.pairs.iter().filter(|pair| !pair.null).map(|pair| pair.code);
+        let (low, high) = codes.fold((low, high), |(low, high), code| (low.min(code), high.max(code)));
+        let most = 8 * (self.pairs.len() + more) as u64;
+        let span = high.abs_diff(low);
+        if span >= most {
+            return false;
+        }
+        // Sorted keys keep growing, so the free slots are above.
+        let slots = (2 * (span + 1)).min(most) as usize + 1;
+        self.slots = vec![EMPTY; slots];
+        self.pairs.reserve(more);
+        self.first_code = Some(low);
+        for (id, &pair) in self.pairs.iter().enumerate() {
+            if let Some(slot) = self.direct_slot(low, pair) {
+                self.slots[slot] = id as u32;
+            }
+        }
+        true
+    }
+
     /// Returns the number of the pair and whether it is new.
     #[inline]
     fn insert(&mut self, pair: Pair) -> (u32, bool) {
+        if let Some(first_code) = self.first_code {
+            if let Some(i) = self.direct_slot(first_code, pair) {
+                if self.slots[i] != EMPTY {
+                    return (self.slots[i], false);
+                }
+                self.slots[i] = self.pairs.len() as u32;
+                self.pairs.push(pair);
+                return (self.slots[i], true);
+            }
+            // Back to hashing.
+            self.first_code = None;
+            self.slots.clear();
+        }
         if (self.pairs.len() + 1) * 3 > self.slots.len() * 2 {
             // `merge_all` leaves pairs without slots.
             self.slots = PairMap::slots_for(self.pairs.len() + 1);
@@ -1091,6 +1211,90 @@ impl PairMap {
     fn mem_bytes(&self) -> usize {
         self.pairs.len() * std::mem::size_of::<Pair>() + self.slots.len() * 4
     }
+}
+
+/// Numbers the different entries of all parts in the order of the parts, and of the entries in each,
+/// on all workers. `lens` has the number of entries of each part, and an entry is `(part, id)`.
+/// Returns the numbers of the entries of each part, and the first entry with each number.
+fn number_all(
+    pool: &ParallelPool,
+    lens: &[usize],
+    hash: impl Fn((usize, usize)) -> u64 + Sync,
+    same: impl Fn((usize, usize), (usize, usize)) -> bool + Sync,
+) -> (Vec<Vec<u32>>, Vec<(usize, usize)>) {
+    let shares = pool.worker_count().next_power_of_two();
+    let parts: Vec<usize> = (0..lens.len()).collect();
+
+    // Each worker divides the entries of one part by their hash. The low bits choose the slot, so
+    // the high ones choose the share.
+    let split = pool.execute_each(&parts, |&part| {
+        let mut by_share = vec![Vec::with_capacity(lens[part] / shares * 5 / 4); shares];
+        for id in 0..lens[part] {
+            let h = hash((part, id));
+            by_share[(h >> 32) as usize % shares].push((h, id as u32));
+        }
+        by_share
+    });
+
+    // Each worker numbers the entries of one share, and keeps the first place of each.
+    let all_shares: Vec<usize> = (0..shares).collect();
+    let numbered = pool.execute_each(&all_shares, |&share| {
+        let most: usize = split.iter().map(|by_share| by_share[share].len()).sum();
+        let mut slots = PairMap::slots_for(most);
+        let mask = slots.len() - 1;
+        let mut first: Vec<(u64, usize, u32)> = Vec::with_capacity(most);
+        let locals = split.iter().enumerate().map(|(part, by_share)| {
+            let ids = by_share[share].iter().map(|&(h, id)| {
+                let mut i = h as usize & mask;
+                loop {
+                    if slots[i] == EMPTY {
+                        slots[i] = first.len() as u32;
+                        first.push((h, part, id));
+                        return slots[i];
+                    }
+                    let (other, other_part, other_id) = first[slots[i] as usize];
+                    if other == h && same((other_part, other_id as usize), (part, id as usize)) {
+                        return slots[i];
+                    }
+                    i = (i + 1) & mask;
+                }
+            });
+            ids.collect::<Vec<u32>>()
+        });
+        (locals.collect::<Vec<_>>(), first)
+    });
+
+    // New entries get their numbers in the order of the parts, and of the entries in each.
+    let mut ids: Vec<Vec<u32>> = pool.execute_each(&parts, |&part| {
+        let mut ids = vec![EMPTY; lens[part]];
+        for (_, first) in &numbered {
+            let from = first.partition_point(|&(_, p, _)| p < part);
+            for &(_, _, id) in first[from..].iter().take_while(|&&(_, p, _)| p == part) {
+                ids[id as usize] = 0;
+            }
+        }
+        ids
+    });
+    let mut firsts = Vec::with_capacity(numbered.iter().map(|(_, first)| first.len()).sum());
+    for (part, ids) in ids.iter_mut().enumerate() {
+        for (id, number) in ids.iter_mut().enumerate().filter(|(_, number)| **number != EMPTY) {
+            *number = firsts.len() as u32;
+            firsts.push((part, id));
+        }
+    }
+    let numbers = pool.execute_each(&numbered, |(_, first)| {
+        first.iter().map(|&(_, part, id)| ids[part][id as usize]).collect::<Vec<u32>>()
+    });
+    let ids = pool.execute_each(&parts, |&part| {
+        let mut out = vec![0; lens[part]];
+        for (share, (locals, _)) in numbered.iter().enumerate() {
+            for (&(_, id), &local) in split[part][share].iter().zip(&locals[part]) {
+                out[id as usize] = numbers[share][local as usize];
+            }
+        }
+        out
+    });
+    (ids, firsts)
 }
 
 /// A set of `(prev, value)` pairs over one column.
@@ -1180,88 +1384,90 @@ impl ValueMap {
     }
 
     /// Adds the texts of `other` and returns their new numbers.
-    fn merge_texts(&mut self, other: &ValueMap) -> Vec<i64> {
+    fn merge_texts(&mut self, other: &ValueMap) -> Vec<u32> {
         self.is_text |= other.is_text;
         self.is_real |= other.is_real;
         let new = |id| self.texts.get_or_insert_with_hash(other.texts.key(id), other.texts.hash(id)).0;
-        (0..other.texts.len()).map(new).map(|id| id as i64).collect()
+        (0..other.texts.len()).map(new).map(|id| id as u32).collect()
+    }
+
+    /// `merge_texts` of one after another, on all workers.
+    fn merge_all_texts(&mut self, pool: &ParallelPool, others: &[&ValueMap]) -> Vec<Vec<u32>> {
+        if others.iter().map(|other| other.texts.len()).sum::<usize>() < MERGE_TOGETHER {
+            return others.iter().map(|other| self.merge_texts(other)).collect();
+        }
+        self.is_text = true;
+        // The old texts come first, so they keep their numbers.
+        let old = std::mem::replace(&mut self.texts, StrGroupMap::new());
+        let maps: Vec<&StrGroupMap> = std::iter::once(&old).chain(others.iter().map(|other| &other.texts)).collect();
+        let lens: Vec<usize> = maps.iter().map(|map| map.len()).collect();
+        let same = |a: (usize, usize), b: (usize, usize)| maps[a.0].key(a.1) == maps[b.0].key(b.1);
+        let (mut ids, firsts) = number_all(pool, &lens, |(map, id)| maps[map].hash(id), same);
+        self.texts = StrGroupMap::from_distinct(firsts.iter().map(|&(map, id)| (maps[map].key(id), maps[map].hash(id))));
+        ids.remove(0);
+        ids
     }
 
     /// Adds the pairs of `others` to an empty map, with the `prev` numbers of each translated by its
     /// `prevs`. Returns the new numbers of their pairs, which are those that one `merge` after
     /// another gives.
     fn merge_all(&mut self, pool: &ParallelPool, others: &[&ValueMap], prevs: &[Vec<u32>]) -> Vec<Vec<u32>> {
-        let texts: Vec<Vec<i64>> = others.iter().map(|other| self.merge_texts(other)).collect();
-        let shares = pool.worker_count().next_power_of_two();
+        let texts = self.merge_all_texts(pool, others);
+        others.iter().for_each(|other| self.is_real |= other.is_real);
         let parts: Vec<usize> = (0..others.len()).collect();
-
-        // Each worker translates the pairs of one map and divides them by their hash. The low bits
-        // choose the slot, so the high ones choose the share.
-        let split = pool.execute_each(&parts, |&part| {
-            let translate = |p: &Pair| Pair {
-                prev: prevs[part][p.prev as usize],
-                null: p.null,
-                code: if others[part].is_text && !p.null { texts[part][p.code as usize] } else { p.code },
-            };
-            let pairs: Vec<Pair> = others[part].map.pairs.iter().map(translate).collect();
-            let mut by_share = vec![Vec::with_capacity(pairs.len() / shares * 5 / 4); shares];
-            for (id, pair) in pairs.iter().enumerate() {
-                by_share[(pair.hash() >> 32) as usize % shares].push(id as u32);
-            }
-            (pairs, by_share)
+        let pairs: Vec<Vec<Pair>> = pool.execute_each(&parts, |&part| {
+            let translate = |p: &Pair| others[part].translate(p, &prevs[part], &texts[part]);
+            others[part].map.pairs.iter().map(translate).collect()
         });
-
-        // Each worker numbers the pairs of one share, and keeps the first place of each.
-        let all_shares: Vec<usize> = (0..shares).collect();
-        let numbered = pool.execute_each(&all_shares, |&share| {
-            let most = split.iter().map(|(_, by_share)| by_share[share].len()).sum();
-            let mut map = PairMap { pairs: Vec::with_capacity(most), slots: PairMap::slots_for(most) };
-            let mut first = Vec::with_capacity(most);
-            let locals = split.iter().enumerate().map(|(part, (pairs, by_share))| {
-                let ids = by_share[share].iter().map(|&id| {
-                    let (local, new) = map.insert(pairs[id as usize]);
-                    if new {
-                        first.push((part, id));
-                    }
-                    local
-                });
-                ids.collect::<Vec<u32>>()
-            });
-            (locals.collect::<Vec<_>>(), first)
-        });
-
-        // New pairs get their numbers in the order of the maps, and of the pairs in each.
-        let mut ids: Vec<Vec<u32>> = pool.execute_each(&parts, |&part| {
-            let mut ids = vec![EMPTY; split[part].0.len()];
-            for (_, first) in &numbered {
-                let from = first.partition_point(|&(p, _)| p < part);
-                for &(_, id) in first[from..].iter().take_while(|&&(p, _)| p == part) {
-                    ids[id as usize] = 0;
-                }
-            }
-            ids
-        });
-        self.map.pairs.reserve_exact(numbered.iter().map(|(_, first)| first.len()).sum());
-        for ((ids, (pairs, _)), other) in ids.iter_mut().zip(&split).zip(others) {
-            for (id, pair) in ids.iter_mut().zip(pairs).filter(|(id, _)| **id != EMPTY) {
-                *id = self.map.pairs.len() as u32;
-                self.map.pairs.push(*pair);
-            }
-            let zeros = other.negative_zeros.iter().map(|&(zero, key)| (ids[zero as usize], key));
-            self.negative_zeros.extend(zeros.filter(|&(id, _)| id != EMPTY));
+        let lens: Vec<usize> = pairs.iter().map(Vec::len).collect();
+        let same = |a: (usize, usize), b: (usize, usize)| pairs[a.0][a.1] == pairs[b.0][b.1];
+        let (ids, firsts) = number_all(pool, &lens, |(part, id)| pairs[part][id].hash(), same);
+        self.map.pairs = firsts.iter().map(|&(part, id)| pairs[part][id]).collect();
+        for (part, other) in others.iter().enumerate() {
+            let zeros = other.negative_zeros.iter().map(|&(zero, key)| (ids[part][zero as usize], (part, zero as usize), key));
+            // Only the first row of a group counts.
+            self.negative_zeros.extend(zeros.filter(|&(id, at, _)| firsts[id as usize] == at).map(|(id, _, key)| (id, key)));
         }
-        let firsts = pool.execute_each(&numbered, |(_, first)| {
-            first.iter().map(|&(part, id)| ids[part][id as usize]).collect::<Vec<u32>>()
+        ids
+    }
+
+    /// `merge` of one after another if each code gets a slot, which is faster than `merge_all`. The
+    /// `prev` numbers of all pairs must be 0. `None` if the codes lie too far apart.
+    fn merge_all_codes(&mut self, pool: &ParallelPool, others: &[&ValueMap]) -> Option<Vec<Vec<u32>>> {
+        if !self.index_codes(others.iter().copied()) {
+            return None;
+        }
+        let texts = self.merge_all_texts(pool, others);
+        let ids = others.iter().zip(texts).map(|(other, texts)| {
+            self.is_real |= other.is_real;
+            self.merge_pairs(other, &[0], texts).map(|(id, _)| id).collect()
         });
-        pool.execute_each(&parts, |&part| {
-            let mut out = vec![0; split[part].0.len()];
-            for (share, (locals, _)) in numbered.iter().enumerate() {
-                for (&id, &local) in split[part].1[share].iter().zip(&locals[part]) {
-                    out[id as usize] = firsts[share][local as usize];
-                }
+        Some(ids.collect())
+    }
+
+    /// A pair of this map with `prev` and the number of its text translated.
+    fn translate(&self, pair: &Pair, prevs: &[u32], texts: &[u32]) -> Pair {
+        Pair {
+            prev: prevs[pair.prev as usize],
+            null: pair.null,
+            code: if self.is_text && !pair.null { texts[pair.code as usize] as i64 } else { pair.code },
+        }
+    }
+
+    /// `PairMap::index_codes` for the pairs of `others`, whose `prev` numbers must all be 0.
+    fn index_codes<'m>(&mut self, others: impl Iterator<Item = &'m ValueMap>) -> bool {
+        let (mut more, mut texts, mut low, mut high) = (0, self.texts.len(), i64::MAX, i64::MIN);
+        for other in others {
+            more += other.map.pairs.len();
+            texts += other.texts.len();
+            for pair in other.map.pairs.iter().filter(|pair| !pair.null && !other.is_text) {
+                (low, high) = (low.min(pair.code), high.max(pair.code));
             }
-            out
-        })
+        }
+        if texts > 0 {
+            (low, high) = (0, texts as i64);
+        }
+        low <= high && self.map.index_codes(more, low, high)
     }
 
     /// Adds the pairs of `other`, with `prev` translated by `prevs`. Returns the new number of each
@@ -1272,18 +1478,19 @@ impl ValueMap {
         prevs: &'m [u32],
     ) -> impl Iterator<Item = (u32, bool)> + 'm {
         let texts = self.merge_texts(other);
+        self.merge_pairs(other, prevs, texts)
+    }
+
+    /// `merge` after `merge_texts`, which returned `texts`.
+    fn merge_pairs<'m>(
+        &'m mut self,
+        other: &'m ValueMap,
+        prevs: &'m [u32],
+        texts: Vec<u32>,
+    ) -> impl Iterator<Item = (u32, bool)> + 'm {
         let mut negative_zeros = other.negative_zeros.iter().peekable();
         other.map.pairs.iter().enumerate().map(move |(from, p)| {
-            let code = if other.is_text && !p.null {
-                texts[p.code as usize]
-            } else {
-                p.code
-            };
-            let (id, new) = self.map.insert(Pair {
-                prev: prevs[p.prev as usize],
-                null: p.null,
-                code,
-            });
+            let (id, new) = self.map.insert(other.translate(p, prevs, &texts));
             while let Some(&(_, key)) = negative_zeros.next_if(|&&(zero, _)| zero as usize == from) {
                 if new {
                     self.negative_zeros.push((id, key));
@@ -1325,6 +1532,9 @@ impl AggState {
         match (self, other) {
             (AggState::Plain(_, col), AggState::Plain(_, other_col)) => col.merge_from_mapped(other_col, gids),
             (AggState::Distinct(values, counts), AggState::Distinct(other_values, _)) => {
+                if counts.len() == 1 {
+                    values.index_codes(std::iter::once(other_values));
+                }
                 let owners = other_values.map.pairs.iter().map(|p| gids[p.prev as usize]);
                 for (gid, (_, new)) in owners.zip(values.merge(other_values, gids)) {
                     counts[gid as usize] += new as i64;
@@ -1461,7 +1671,10 @@ impl Groups {
     /// Adds the groups of later rows. Returns the new number of each of them.
     fn merge_keys(&mut self, keys: &[ValueMap]) -> Vec<u32> {
         let mut gids = vec![0u32];
-        for (key, other_key) in self.keys.iter_mut().zip(keys) {
+        for (k, (key, other_key)) in self.keys.iter_mut().zip(keys).enumerate() {
+            if k == 0 {
+                key.index_codes(std::iter::once(other_key));
+            }
             gids = key.merge(other_key, &gids).map(|(id, _)| id).collect();
         }
         gids
@@ -1484,6 +1697,14 @@ impl Groups {
     fn merge_all_keys(&mut self, pool: &ParallelPool, parts: &[&[ValueMap]]) -> Vec<Vec<u32>> {
         let mut gids = vec![vec![0u32]; parts.len() + 1];
         for (k, key) in self.keys.iter_mut().enumerate() {
+            if k == 0 {
+                let old = key.map.pairs.len() as u32;
+                let others: Vec<&ValueMap> = parts.iter().map(|part| &part[0]).collect();
+                if let Some(ids) = key.merge_all_codes(pool, &others) {
+                    gids = std::iter::once((0..old).collect()).chain(ids).collect();
+                    continue;
+                }
+            }
             // The old groups come first, so they keep their numbers.
             let old = std::mem::replace(key, ValueMap::new(key.slot));
             let others: Vec<&ValueMap> = std::iter::once(&old).chain(parts.iter().map(|part| &part[k])).collect();
@@ -1498,7 +1719,21 @@ impl Groups {
         let keys: Vec<&[ValueMap]> = parts.iter().map(|part| &part.keys[..]).collect();
         let gids = self.merge_all_keys(pool, &keys);
         self.resize();
-        let aggs: Vec<_> = self.aggs.iter_mut().enumerate().map(|(a, agg)| (a, Mutex::new(agg))).collect();
+        // The values of one DISTINCT keep all workers busy. The other aggregates get a worker each.
+        let mut aggs = Vec::new();
+        for (a, agg) in self.aggs.iter_mut().enumerate() {
+            let AggState::Distinct(values, counts) = agg else {
+                aggs.push((a, Mutex::new(agg)));
+                continue;
+            };
+            let others: Vec<&ValueMap> = (parts.iter())
+                .filter_map(|part| if let AggState::Distinct(values, _) = &part.aggs[a] { Some(values) } else { None })
+                .collect();
+            if counts.len() > 1 || values.merge_all_codes(pool, &others).is_none() {
+                values.merge_all(pool, &others, &gids);
+            }
+            values.map.pairs.iter().for_each(|pair| counts[pair.prev as usize] += 1);
+        }
         pool.execute_each(&aggs, |(a, agg)| {
             let mut agg = agg.lock().unwrap_or_else(|e| e.into_inner());
             for (part, gids) in parts.iter().zip(&gids) {
@@ -1690,7 +1925,9 @@ impl Database {
                     Ok((part, held))
                 });
             let parts = parts.into_iter().collect::<Result<Vec<_>>>()?;
-            let entries = key_entries(parts.iter().map(|(part, _)| &part.keys[..]));
+            let distinct = |agg: &AggState| if let AggState::Distinct(values, _) = agg { values.map.pairs.len() } else { 0 };
+            let entries = key_entries(parts.iter().map(|(part, _)| &part.keys[..]))
+                + parts.iter().flat_map(|(part, _)| &part.aggs).map(distinct).sum::<usize>();
             let mut merge_held = memory.hold();
             let fits = merge_held.add(&what, || entries * MERGE_ENTRY_BYTES).is_ok();
             if entries >= MERGE_TOGETHER && fits {
@@ -1733,7 +1970,32 @@ fn key_entries<'k>(parts: impl IntoIterator<Item = &'k [ValueMap]>) -> usize {
 /// An output or sort column: a value of the group, or an expression over them for every group.
 enum Output {
     Slot(usize),
+    /// An INTEGER value of the group plus a number, in range for every group.
+    Shifted(usize, i64),
     Values(Vec<Value>),
+}
+
+impl Output {
+    fn value(&self, groups: &Groups, gid: usize) -> Value {
+        match self {
+            Output::Slot(slot) => groups.value(*slot, gid),
+            Output::Shifted(slot, n) => match groups.value(*slot, gid) {
+                Value::Integer(v) => Value::Integer(v + n),
+                other => other,
+            },
+            Output::Values(values) => values[gid].clone(),
+        }
+    }
+}
+
+/// `column + n` or `column - n` with an integer `n`.
+fn column_plus(expr: &Expr) -> Option<(&Expr, i64)> {
+    let Expr::Binary { left, op, right } = expr else { return None };
+    match (&**left, op, &**right) {
+        (Expr::Column { .. }, BinOp::Add, Expr::Literal(Value::Integer(n))) => Some((left, *n)),
+        (Expr::Column { .. }, BinOp::Sub, Expr::Literal(Value::Integer(n))) => Some((left, n.checked_neg()?)),
+        _ => None,
+    }
 }
 
 /// Runs a single-table aggregate, or returns `None` if the row path has to.
@@ -1852,6 +2114,17 @@ fn output(
                 return Ok(Output::Slot(slot));
             }
         }
+        if let Some((Expr::Column { name, .. }, n)) = column_plus(expr) {
+            if let Some(slot) = names.iter().position(|c| c == name) {
+                let fits = |gid| match groups.value(slot, gid) {
+                    Value::Integer(v) => v.checked_add(n).is_some(),
+                    v => v.is_null(),
+                };
+                if (0..groups.len()).all(fits) {
+                    return Ok(Output::Shifted(slot, n));
+                }
+            }
+        }
         let mut used = vec![false; slots];
         mark_slots(expr, &names, &mut used);
         let evaluate = |gids: std::ops::Range<usize>| -> Result<Vec<Value>> {
@@ -1877,22 +2150,32 @@ fn output(
     let mut output = |expr: &Expr| -> Result<Output> {
         let out = output(expr)?;
         held.add("The GROUP BY result", || match &out {
-            Output::Slot(_) => 0,
+            Output::Slot(_) | Output::Shifted(..) => 0,
             Output::Values(values) => values_bytes(values),
         })?;
         Ok(out)
     };
 
+    // Fails if one of them is out of range, as its key would.
+    plan.shifted.iter().try_for_each(|key| output(key).map(drop))?;
+
     let mut gids: Vec<usize> = (0..groups.len()).collect();
-    if let Some(having) = &having {
+    let number = |expr| match column_and_literal(expr) {
+        Some((name, op, literal @ (Value::Integer(_) | Value::Real(_)))) if is_comparison(op) => {
+            Some((names.iter().position(|n| n == name)?, op, literal))
+        }
+        _ => None,
+    };
+    if let Some((slot, op, literal)) = having.as_ref().and_then(number) {
+        gids.retain(|&gid| {
+            let v = groups.value(slot, gid);
+            !v.is_null() && cmp_matches(op, &v, literal)
+        });
+    } else if let Some(having) = &having {
         let having = output(having)?;
         let mut kept = Vec::new();
         for gid in gids {
-            let v = match &having {
-                Output::Slot(slot) => groups.value(*slot, gid),
-                Output::Values(values) => values[gid].clone(),
-            };
-            if value_to_bool(v)? == Some(true) {
+            if value_to_bool(having.value(groups, gid))? == Some(true) {
                 kept.push(gid);
             }
         }
@@ -1913,7 +2196,7 @@ fn output(
         let by_order = |&a: &usize, &b: &usize| {
             for (key, asc) in &order {
                 let ord = match key {
-                    Output::Slot(slot) => groups.cmp(*slot, a, b),
+                    Output::Slot(slot) | Output::Shifted(slot, _) => groups.cmp(*slot, a, b),
                     Output::Values(values) => values[a].sql_cmp(&values[b]),
                 };
                 if ord.is_ne() {
@@ -1941,13 +2224,7 @@ fn output(
     }
     let mut rows = Vec::with_capacity(end - start);
     for &gid in &gids[start..end] {
-        let row: Vec<Value> = items
-            .iter()
-            .map(|item| match item {
-                Output::Slot(slot) => groups.value(*slot, gid),
-                Output::Values(values) => values[gid].clone(),
-            })
-            .collect();
+        let row: Vec<Value> = items.iter().map(|item| item.value(groups, gid)).collect();
         held.add("The GROUP BY result", || values_bytes(&row) + ALLOC_BYTES)?;
         rows.push(row);
     }
@@ -1986,17 +2263,36 @@ fn compile(
     if sel.distinct {
         return Ok(None);
     }
+    let mut keys = Vec::with_capacity(sel.group_by.len());
     for expr in &sel.group_by {
         let resolved = substitute_select_aliases(expr, &sel.items, names, false)?;
-        let key = plan.canonical(&resolved, alias).and_then(|key| {
-            let (slot, t) = plan.slot(&key)?;
-            (t != ColumnType::Blob).then_some((slot, key))
-        });
-        let Some((slot, key)) = key else {
+        let Some(key) = plan.canonical(&resolved, alias) else { return Ok(None) };
+        keys.push(key);
+    }
+    let names_of_keys: Vec<String> = keys.iter().map(|key| format!("{:?}", key)).collect();
+    let is_shifted = |key: &Expr| {
+        let is_int = |col| static_type(col, plan.schema) == Some(ColumnType::Integer);
+        column_plus(key).is_some_and(|(col, _)| is_int(col) && names_of_keys.contains(&format!("{:?}", col)))
+    };
+    let (shifted, keys): (Vec<Expr>, Vec<Expr>) = keys.into_iter().partition(is_shifted);
+    for key in keys {
+        let Some((slot, t)) = plan.slot(&key) else { return Ok(None) };
+        if t == ColumnType::Blob {
             return Ok(None);
-        };
+        }
         plan.keys.push(slot);
         plan.key_names.push(format!("{:?}", key));
+    }
+    for key in &shifted {
+        let of_group = |e: &Expr| match e {
+            Expr::Column { .. } => {
+                let name = format!("{:?}", e);
+                Some(column(format!("k{}", plan.key_names.iter().position(|k| *k == name)?)))
+            }
+            _ => Some(e.clone()),
+        };
+        let Some(key) = map_children(key, &mut |e| of_group(e)) else { return Ok(None) };
+        plan.shifted.push(key);
     }
 
     let mut items = Vec::with_capacity(sel.items.len());
@@ -2059,6 +2355,16 @@ mod tests {
     use crate::DbOptions;
 
     #[test]
+    fn entries_with_one_hash_keep_their_own_numbers() {
+        let parts = [vec![7, 3, 9], vec![], vec![3, 8, 7]];
+        let lens = parts.each_ref().map(Vec::len);
+        let same = |(p, i): (usize, usize), (q, j): (usize, usize)| parts[p][i] == parts[q][j];
+        let (ids, firsts) = number_all(&ParallelPool::new(4), &lens, |_| 5, same);
+        assert_eq!(ids, [vec![0, 1, 2], vec![], vec![1, 3, 0]]);
+        assert_eq!(firsts, [(0, 0), (0, 1), (0, 2), (2, 1)]);
+    }
+
+    #[test]
     fn maps_merge_together_like_one_after_another() {
         for (workers, count, values) in [(1, 3, 50), (4, 1, 700), (4, 5, 700), (3, 9, 40), (8, 8, 5000)] {
             let pool = ParallelPool::new(workers);
@@ -2088,10 +2394,62 @@ mod tests {
                 assert_eq!(ids, want);
                 assert!(together[level].map.pairs == serial[level].map.pairs);
                 assert_eq!(together[level].texts.len(), serial[level].texts.len());
-                // A later insert finds the merged pairs.
+                // A later insert finds the merged texts and pairs.
+                for id in 0..serial[level].texts.len() {
+                    let text = serial[level].texts.key(id).to_owned();
+                    assert_eq!(together[level].texts.get_or_insert(&text), (id, false));
+                }
+                let new = serial[level].texts.len();
+                assert_eq!(together[level].texts.get_or_insert("new"), (new, true));
                 for (id, &pair) in serial[level].map.pairs.iter().enumerate() {
                     assert_eq!(together[level].map.insert(pair), (id as u32, false));
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn a_slot_per_code_numbers_pairs_like_hashing() {
+        // The start of the codes, the step between them, and whether each gets a slot.
+        let cases = [
+            (0, 1, true),
+            (-300, 3, true),
+            (i64::MIN, 1, true),
+            (i64::MAX - 250, 1, true),
+            (5, 1 << 40, false),
+        ];
+        for (start, step, direct) in cases {
+            let (mut map, mut want) = (PairMap::default(), PairMap::default());
+            for round in 0..40u64 {
+                // The codes move up, and every fourth round goes back to the first ones.
+                let from = if round % 4 == 3 { 0 } else { round % 10 * 20 };
+                let code = |i: u64| start + (from + splitmix64(i + round * 100) % 60) as i64 * step;
+                let codes: Vec<i64> = (0..100).map(code).collect();
+                let (low, high) = (*codes.iter().min().unwrap(), *codes.iter().max().unwrap());
+                assert_eq!(map.index_codes(codes.len(), low, high), direct, "{start} {step} {round}");
+                for (i, code) in codes.into_iter().enumerate() {
+                    let null = i % 9 == 0;
+                    let pair = Pair { prev: 0, null, code: if null { 0 } else { code } };
+                    assert_eq!(map.insert(pair), want.insert(pair));
+                }
+                assert_eq!(map.first_code.is_some(), direct);
+                if round % 10 != 9 {
+                    continue;
+                }
+                // A code without a slot, or another `prev`, turns the slots into a hash table.
+                let end = map.first_code.map_or(0, |first| first.wrapping_add(map.slots.len() as i64 - 1));
+                let pair = match round / 10 {
+                    0 => Pair { prev: 0, null: false, code: end },
+                    1 => Pair { prev: 0, null: false, code: start.wrapping_sub(1) },
+                    2 => Pair { prev: 0, null: false, code: if start < 0 { i64::MAX } else { i64::MIN } },
+                    _ => Pair { prev: 3, null: false, code: start },
+                };
+                assert_eq!(map.insert(pair), want.insert(pair));
+                assert!(map.first_code.is_none());
+                for (id, &pair) in want.pairs.iter().enumerate() {
+                    assert_eq!(map.insert(pair), (id as u32, false));
+                }
+                (map, want) = (PairMap::default(), PairMap::default());
             }
         }
     }
