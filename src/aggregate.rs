@@ -17,8 +17,8 @@ use crate::scan::{column_bytes, pages_to_scan, READ_AHEAD_BYTES};
 use crate::shared::Shared;
 use crate::sql::{
     alias_matches, cmp_matches, collect_expr_columns, default_expr_label, eval_expr_ctx,
-    extract_column_predicates, numbered_column, sql_like, substitute_select_aliases,
-    value_to_bool, AggFunc, BinOp, EvalSchema, Expr, SelectItem, SelectStmt,
+    extract_column_predicates, item_names, named_column, numbered_column, sql_like,
+    substitute_select_aliases, value_to_bool, AggFunc, BinOp, EvalSchema, Expr, SelectItem, SelectStmt,
 };
 use crate::storage::{PageMeta, PageReader};
 use crate::types::{ColumnType, Error, Result, TableSchema, Value};
@@ -2024,23 +2024,7 @@ fn compile(
     };
     let mut order = Vec::with_capacity(sel.order_by.len());
     for (expr, asc) in &sel.order_by {
-        let mut item = numbered_column(expr);
-        // A bare name is an alias of the SELECT list first and one of its columns second.
-        if let Expr::Column { table: None, name } = expr {
-            let is_alias = |i: &SelectItem| matches!(i, SelectItem::Expr { alias: Some(a), .. } if a.eq_ignore_ascii_case(name));
-            let is_column = |i: &SelectItem| {
-                matches!(i, SelectItem::Expr { alias: None, expr: Expr::Column { name: c, .. } }
-                    if c.eq_ignore_ascii_case(name))
-            };
-            item = sel.items.iter().position(is_alias);
-            if item.is_none() {
-                let mut columns = (0..items.len()).filter(|&i| is_column(&sel.items[i]));
-                item = columns.next();
-                if columns.next().is_some() {
-                    return Ok(None);
-                }
-            }
-        }
+        let item = numbered_column(expr).or_else(|| named_column(expr, item_names(&sel.items)));
         let resolved = match item {
             Some(pos) => items[pos].clone(),
             None => match over_groups(expr)? {

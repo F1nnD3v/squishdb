@@ -11,7 +11,8 @@ use crate::memory::{values_bytes, Held, ALLOC_BYTES};
 use crate::scan::{decoded_bytes, pages_to_scan};
 use crate::sql::{
     alias_matches, check_column_numbers, collect_expr_columns, default_expr_label, eval_expr_ctx,
-    numbered_column, substitute_select_aliases, EvalSchema, Expr, SelectItem, SelectStmt,
+    item_name, named_column, numbered_column, substitute_select_aliases, EvalSchema, Expr,
+    SelectItem, SelectStmt,
 };
 use crate::shared::Shared;
 use crate::storage::{PageMeta, PageReader};
@@ -158,7 +159,7 @@ fn run(
 
     // The row path computes every item for every row, so an item that may fail stays there.
     let safe = |expr: &Expr| canonical(expr, schema, alias).filter(|e| !may_fail(e, schema));
-    let mut labels = Vec::new();
+    let (mut labels, mut item_names) = (Vec::new(), Vec::new());
     let mut items = Vec::new();
     for item in &sel.items {
         match item {
@@ -168,6 +169,7 @@ fn run(
                 }
                 for column in &schema.columns {
                     labels.push(column.name.clone());
+                    item_names.push(Some((column.name.as_str(), true)));
                     items.push(Expr::Column { table: None, name: column.name.clone() });
                 }
             }
@@ -175,6 +177,7 @@ fn run(
                 let Some(safe) = safe(expr) else {
                     return Ok(None);
                 };
+                item_names.push(item_name(expr, label));
                 labels.push(label.clone().unwrap_or_else(|| default_expr_label(expr)));
                 items.push(safe);
             }
@@ -189,15 +192,7 @@ fn run(
     let names = EvalSchema::from_single(alias, schema);
     let mut order = Vec::with_capacity(sel.order_by.len());
     for (expr, asc) in &sel.order_by {
-        let mut item = numbered_column(expr);
-        // A bare name is a column of the result first.
-        if let Expr::Column { table: None, name } = expr {
-            let mut same = (0..labels.len()).filter(|&i| labels[i].eq_ignore_ascii_case(name));
-            item = same.next();
-            if same.next().is_some() {
-                return Ok(None);
-            }
-        }
+        let item = numbered_column(expr).or_else(|| named_column(expr, item_names.iter().copied()));
         let key = match item {
             Some(item) => Some(items[item].clone()),
             None => safe(&substitute_select_aliases(expr, &sel.items, &names, false)?),
