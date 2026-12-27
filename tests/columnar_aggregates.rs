@@ -1555,3 +1555,59 @@ fn filters_without_group_by_match_the_row_path() {
         compare(&mut db);
     }
 }
+
+/// The values of all types come in runs and also far apart, on pages with and without a dictionary.
+#[test]
+fn distinct_values_of_all_workers_count_once() {
+    for workers in [1, 4] {
+        let file = TempDb::new("distinct");
+        let mut db = file.open(256, workers);
+        db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER, i INTEGER, r REAL, few TEXT, many TEXT)").unwrap();
+        let row = |id: i64| {
+            let n = id * 7919 % 10_007;
+            let null = |every: i64, v: Value| if n % every == 0 { Value::Null } else { v };
+            vec![
+                Value::Integer(id),
+                Value::Integer(id / 40 % 9),
+                null(11, Value::Integer(if id % 3 == 0 { id / 5 } else { n * 1_000_003 })),
+                null(9, Value::Real([0.0, -0.0, f64::NAN, n as f64 / 4.0][n as usize % 4])),
+                null(5, Value::Text(["", "a", "\u{e9}", "b"][(id / 7) as usize % 4].into())),
+                null(13, Value::Text(format!("text {}", n % 3000))),
+            ]
+        };
+        db.bulk_insert("t", (0..6000).map(row).collect()).unwrap();
+        let compare = |db: &mut Database| {
+            for filter in ["", " WHERE id + 0 > 3000", " WHERE id + 0 < 2000", " WHERE i > 0 AND few <> 'a'", " WHERE id + 0 < 0"] {
+                for sql in [
+                    "SELECT COUNT(DISTINCT i) FROM t",
+                    "SELECT COUNT(DISTINCT few), COUNT(few) FROM t",
+                    "SELECT COUNT(DISTINCT many), COUNT(DISTINCT r), SUM(i), MIN(many) FROM t",
+                    "SELECT COUNT(DISTINCT few), COUNT(DISTINCT g), COUNT(DISTINCT i + g) FROM t",
+                ] {
+                    assert!(check_ordered(db, &format!("{sql}{filter}")).is_some());
+                }
+                for key in ["g", "few", "few, g", "r", "i, few", "id"] {
+                    let sql = format!("SELECT {key}, COUNT(DISTINCT many), COUNT(DISTINCT i), COUNT(DISTINCT r), MAX(id), COUNT(DISTINCT few) FROM t{filter} GROUP BY {key} ORDER BY {key}");
+                    assert!(check_ordered(db, &sql).is_some());
+                }
+            }
+        };
+        compare(&mut db);
+        // Rows that no page has yet repeat old values and bring new ones.
+        db.execute("DELETE FROM t WHERE id BETWEEN 500 AND 900; INSERT INTO t VALUES (9000, 1, 77, 0.0, 'new', 'text 1'), (9001, 1, 77, 2.5, 'a', 'late'), (9002, 99, NULL, NULL, NULL, NULL)").unwrap();
+        compare(&mut db);
+    }
+}
+
+/// A NULL has the code of some text, which must still count if all its rows come later.
+#[test]
+fn a_null_does_not_hide_a_distinct_text() {
+    for texts in [["", "a"], ["a", ""], ["b", "a"], ["a", "b"]] {
+        let file = TempDb::new("distinct_null");
+        let mut db = file.open(256, 1);
+        db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, s TEXT)").unwrap();
+        let text = |id: i64| if id < 50 { Value::Null } else { Value::Text(texts[(id >= 150) as usize].into()) };
+        db.bulk_insert("t", (0..256).map(|id| vec![Value::Integer(id), text(id)]).collect()).unwrap();
+        assert_eq!(rows(&mut db, "SELECT COUNT(DISTINCT s) FROM t")[0][0].to_string(), "2", "{texts:?}");
+    }
+}

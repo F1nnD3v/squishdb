@@ -1445,6 +1445,17 @@ impl ValueMap {
         }
     }
 
+    /// The first row of `sel` with each text of the dictionary, if the column has one.
+    fn first_rows(&self, batch: &ColumnBatch, sel: &[usize]) -> Option<Vec<usize>> {
+        let Some(ColumnVector::DictText { dict, codes, valid }) = &batch.columns[self.slot] else { return None };
+        let mut seen = vec![false; dict.len()];
+        let mut is_first = |row: usize| {
+            valid.as_ref().map_or(true, |v| v[row])
+                && seen.get_mut(codes[row] as usize).is_some_and(|seen| !std::mem::replace(seen, true))
+        };
+        Some(sel.iter().copied().filter(|&row| is_first(row)).collect())
+    }
+
     /// Adds the texts of `other` and returns their new numbers.
     fn merge_texts(&mut self, other: &ValueMap) -> Vec<u32> {
         self.is_text |= other.is_text;
@@ -1580,12 +1591,21 @@ impl AggState {
                 let rows = (sel.len() < batch.row_count).then_some(sel);
                 col.update_rows(*kind, batch, rows, gids, false, None)
             }
-            AggState::Distinct(values, counts) => values.each_code(batch, sel, |map, i, code| {
-                if let Some(code) = code {
-                    let pair = Pair { prev: gids[i], null: false, code };
-                    counts[gids[i] as usize] += map.insert(pair).1 as i64;
-                }
-            }),
+            AggState::Distinct(values, counts) => {
+                let firsts = if counts.len() == 1 { values.first_rows(batch, sel) } else { None };
+                // Neighbouring rows often have the same value.
+                let mut last = None;
+                values.each_code(batch, firsts.as_deref().unwrap_or(sel), |map, i, code| {
+                    let pair = code.map(|code| Pair { prev: gids[i], null: false, code });
+                    if pair == last {
+                        return;
+                    }
+                    last = pair;
+                    if let Some(pair) = pair {
+                        counts[pair.prev as usize] += map.insert(pair).1 as i64;
+                    }
+                })
+            }
         }
     }
 
@@ -1634,9 +1654,14 @@ fn number_groups(keys: &mut [ValueMap], batch: &ColumnBatch, sel: &[usize], gids
     }
     let mut next = keys.last().map_or(0, |key| key.map.pairs.len() as u32);
     for key in keys.iter_mut() {
+        // Neighbouring rows often have the same key.
+        let mut last = (Pair { prev: EMPTY, null: false, code: 0 }, 0);
         key.each_code(batch, sel, |map, i, code| {
             let pair = Pair { prev: gids[i], null: code.is_none(), code: code.unwrap_or(0) };
-            gids[i] = map.insert(pair).0;
+            if pair != last.0 {
+                last = (pair, map.insert(pair).0);
+            }
+            gids[i] = last.1;
         });
     }
     let columns = keys.iter().enumerate().map(|(k, key)| (k, &batch.columns[key.slot]));
