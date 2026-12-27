@@ -1,15 +1,15 @@
 {
   "run": {
     "mode": "full",
-    "started_utc": "2026-12-26T18:47:14+00:00",
-    "commit": "923fb1f0f57635b3d9a876e94d2edfa668d08063",
+    "started_utc": "2026-12-27T20:50:02+00:00",
+    "commit": "37627c01fd63a355b9a1889d034dcb5d2c9997d5",
     "uncommitted_changes": false,
     "hardware": {
-      "cpu": "AMD EPYC 9V74 80-Core Processor",
+      "cpu": "Intel(R) Xeon(R) 6975P-C",
       "logical_cores": 4,
-      "ram_bytes": 16759402496
+      "ram_bytes": 16463368192
     },
-    "os": "Linux-7.0.0-1024-azure-x86_64-with-glibc2.43",
+    "os": "Linux-7.0.0-1021-aws-x86_64-with-glibc2.43",
     "versions": {
       "python": "3.12.16",
       "rustc": "rustc 1.101.0 (4fe83d837 2026-12-22)"
@@ -43,36 +43,36 @@
   },
   "samples": {
     "single_row_fsync_rps": [
-      5254,
-      5295,
-      5333,
-      6476,
-      5886
+      8706,
+      7779,
+      8778,
+      8648,
+      10321
     ],
     "single_row_buffered_rps": [
-      416458,
-      418125,
-      413061,
-      417596,
-      416177
+      982964,
+      984977,
+      986781,
+      986840,
+      995754
     ],
     "batched_1k_fsync_rps": [
-      1641679,
-      1617080,
-      1646393,
-      1720863,
-      1755479
+      1969362,
+      2047654,
+      1881351,
+      2148442,
+      2242159
     ],
     "bulk_pax_checkpoint_rps": [
-      3122835,
-      3161404,
-      3161380,
-      3153486,
-      3110139
+      3038215,
+      3129640,
+      3101669,
+      3125031,
+      3275347
     ]
   },
-  "single_row_fsync_rps": 5333,
-  "single_row_buffered_rps": 416458,
-  "batched_1k_fsync_rps": 1646393,
-  "bulk_pax_checkpoint_rps": 3153486
+  "single_row_fsync_rps": 8706,
+  "single_row_buffered_rps": 986781,
+  "batched_1k_fsync_rps": 2047654,
+  "bulk_pax_checkpoint_rps": 3125031
 }
