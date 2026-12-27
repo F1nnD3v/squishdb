@@ -1952,6 +1952,12 @@ impl Merged {
             part.aggs.clear();
             part.keys.iter_mut().for_each(|key| key.map.slots = Vec::new());
         }
+        // A part without rows, or with only NULLs in a key, does not know the type of the key.
+        for k in 0..plan.keys.len() {
+            let is_text = parts.iter().any(|part| part.keys[k].is_text);
+            let is_real = parts.iter().any(|part| part.keys[k].is_real);
+            parts.iter_mut().for_each(|part| (part.keys[k].is_text, part.keys[k].is_real) = (is_text, is_real));
+        }
         Merged { parts, shares }
     }
 

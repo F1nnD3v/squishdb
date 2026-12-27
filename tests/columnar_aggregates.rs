@@ -1422,3 +1422,40 @@ fn text_cases_match_the_row_path() {
         assert!(!check(&mut db, "SELECT CASE WHEN id + 9223372036854775807 > 0 THEN few ELSE many END, COUNT(*) FROM t GROUP BY 1"));
     }
 }
+
+/// The first workers find no row, or only NULLs in a key. Their maps do not know the type of the key.
+#[test]
+fn workers_without_values_of_a_key_keep_the_order() {
+    let file = TempDb::new("empty_parts");
+    let mut db = file.open(256, 4);
+    db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, s TEXT, r REAL, i INTEGER, few TEXT)").unwrap();
+    let row = |id: i64| {
+        let n = id * 7919 % 10_007;
+        let late = |v: Value| if id < 3000 { Value::Null } else { v };
+        vec![
+            Value::Integer(id),
+            late(Value::Text(format!("t{n}"))),
+            late(Value::Real((n - 5000) as f64 / 4.0)),
+            late(Value::Integer(n - 5000)),
+            Value::Text(["b", "a", ""][n as usize % 3].into()),
+        ]
+    };
+    db.bulk_insert("t", (0..8000).map(row).collect()).unwrap();
+    let keys = ["s", "r", "i", "CASE WHEN i < 0 THEN s ELSE few END", "few, s", "r, few", "s, r", "id, s", "r, s, i"];
+    // Zone maps skip no page. The last two leave no rows, and only rows of the last worker.
+    for filter in ["id >= 0", "id + 0 > 2500", "id + 0 > 4000", "id + 0 < 3500", "id + 0 < 0", "id + 0 > 7900"] {
+        for key in keys {
+            for order in ["ASC", "DESC"] {
+                for limit in ["", " LIMIT 7", " LIMIT 5 OFFSET 40"] {
+                    let by = key.split(", ").map(|k| format!("{k} {order}")).collect::<Vec<_>>().join(", ");
+                    let sql = format!("SELECT {key}, COUNT(*), SUM(i), MIN(s), MAX(r) FROM t WHERE {filter} GROUP BY {key} ORDER BY {by}{limit}");
+                    assert!(check_ordered(&mut db, &sql).is_some(), "{sql}");
+                }
+            }
+        }
+        for sql in ["SELECT COUNT(DISTINCT s), COUNT(DISTINCT r) FROM t", "SELECT few, COUNT(DISTINCT s), COUNT(DISTINCT r) FROM t"] {
+            let group = if sql.contains("few") { " GROUP BY few ORDER BY few" } else { "" };
+            assert!(check_ordered(&mut db, &format!("{sql} WHERE {filter}{group}")).is_some());
+        }
+    }
+}
