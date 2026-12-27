@@ -1611,3 +1611,49 @@ fn a_null_does_not_hide_a_distinct_text() {
         assert_eq!(rows(&mut db, "SELECT COUNT(DISTINCT s) FROM t")[0][0].to_string(), "2", "{texts:?}");
     }
 }
+
+/// Computed keys come from the chosen rows alone. They include NULL, and the texts and FIRST and LAST
+/// take the other code of the typed path.
+#[test]
+fn filtered_buckets_match_the_row_path() {
+    for workers in [1, 4] {
+        let file = TempDb::new("buckets");
+        let mut db = file.open(256, workers);
+        db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, ts INTEGER, v INTEGER, big INTEGER, h REAL, s TEXT)").unwrap();
+        let row = |id: i64| {
+            let n = id * 7919 % 10_007;
+            let null = |every: i64, v: Value| if n % every == 0 { Value::Null } else { v };
+            vec![
+                Value::Integer(id),
+                null(13, Value::Integer(id * 7 - 20_000 + n % 90)),
+                null(7, Value::Integer(n % 100 - 50)),
+                Value::Integer(if n % 50 == 1 { i64::MAX } else { n }),
+                null(9, Value::Real(n as f64 / 2.0)),
+                null(8, Value::Text(format!("t{}", n % 30))),
+            ]
+        };
+        db.bulk_insert("t", (0..6000).map(row).collect()).unwrap();
+        let keys = ["TIME_BUCKET(60, ts)", "TIME_BUCKET(7, ts)", "TIME_BUCKET(100000, ts)", "ts / 60", "ts - 5", "ts * 3"];
+        let aggregates = ["COUNT(*), COUNT(v), SUM(v), AVG(v)", "SUM(h), AVG(h), MIN(h), MAX(v), MIN(s)", "FIRST(v, id), LAST(h, id), COUNT(*)"];
+        let filters = ["v > 0", "id < 1", "ts BETWEEN -300 AND 9000 AND v <= 20", "s >= 't2'", "v < -100"];
+        let compare = |db: &mut Database| {
+            for key in keys {
+                for list in aggregates {
+                    for filter in filters {
+                        let sql = format!("SELECT {key} AS k, {list} FROM t WHERE {filter} GROUP BY {key} ORDER BY k");
+                        check_ordered(db, &sql);
+                    }
+                }
+            }
+        };
+        compare(&mut db);
+        assert!(plan(&mut db, "SELECT TIME_BUCKET(60, ts), COUNT(*) FROM t WHERE v > 0 GROUP BY TIME_BUCKET(60, ts)").contains("VECTORIZED COLUMNAR SCAN"));
+        // The key overflows in rows that the filter leaves out, and then in chosen ones.
+        let sql = "SELECT big + 1 AS k, COUNT(*) FROM t WHERE big < 10007 GROUP BY big + 1 ORDER BY k";
+        check_ordered(&mut db, sql);
+        assert!(run(&mut db, &sql.replace("big < 10007", "big > 0")).is_err());
+        db.execute("DELETE FROM t WHERE id IN (0, 255, 256, 5999) OR id BETWEEN 700 AND 1100").unwrap();
+        db.execute("UPDATE t SET v = 77, ts = NULL WHERE id BETWEEN 3000 AND 3010; INSERT INTO t VALUES (9000, 1200, 5, 7, 0.5, 'z')").unwrap();
+        compare(&mut db);
+    }
+}

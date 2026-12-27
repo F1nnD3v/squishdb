@@ -3305,12 +3305,12 @@ impl VectorGroupTable {
         } else {
             None
         };
-        let str_aggs = if matches!(group_keys.as_slice(), [VecGroupKey::Column(_)]) {
+        let str_aggs = if group_keys.len() == 1 {
             agg_kinds.iter().map(|&k| VecAggCol::new(k)).collect()
         } else {
             Vec::new()
         };
-        let int_aggs = if matches!(group_keys.as_slice(), [VecGroupKey::Column(_)]) {
+        let int_aggs = if group_keys.len() == 1 {
             agg_kinds.iter().map(|&k| VecAggCol::new(k)).collect()
         } else {
             Vec::new()
@@ -3795,7 +3795,24 @@ impl VectorGroupTable {
 
         if let [key] = self.group_keys[..] {
             let gc = key.col_idx();
+            let is_timed = |k: &VecAggKind| matches!(k, VecAggKind::First { .. } | VecAggKind::Last { .. });
+            // The keys of the chosen rows. Pages without a filter add up runs of equal keys instead,
+            // which decides the last digits of a REAL sum, and one query must not do both.
+            let mut computed = None;
             match &batch.columns[gc] {
+                Some(ColumnVector::Int64 { data, valid })
+                    if filter.is_some() && !matches!(key, VecGroupKey::Column(_)) && !self.agg_kinds.iter().any(is_timed) =>
+                {
+                    let mut keys = vec![0; batch.row_count];
+                    for &row in self.scratch_sel.iter().filter(|&&row| valid.as_ref().map_or(true, |v| v[row])) {
+                        keys[row] = match key {
+                            VecGroupKey::TimeBucket { width, .. } => eval_time_bucket_i64(data[row], width)?,
+                            VecGroupKey::IntArith { op, rhs, .. } => eval_int_arith_i64(data[row], op, rhs)?,
+                            VecGroupKey::Column(_) => data[row],
+                        };
+                    }
+                    computed = Some(keys);
+                }
                 Some(ColumnVector::Int64 { data, valid }) => {
                     let valid = valid.as_deref();
                     match key {
@@ -3817,9 +3834,7 @@ impl VectorGroupTable {
                         }
                         VecGroupKey::Column(_) => {
                             // FIRST and LAST can compare timestamps across an entire run.
-                            if self.agg_kinds.iter().any(|k| {
-                                matches!(k, VecAggKind::First { .. } | VecAggKind::Last { .. })
-                            }) {
+                            if self.agg_kinds.iter().any(is_timed) {
                                 if use_sel {
                                     self.ingest_single_int_sel(batch, data, valid);
                                 } else {
@@ -4100,6 +4115,7 @@ impl VectorGroupTable {
                     return Ok(());
                 }
                 Some(ColumnVector::Int64 { data, valid }) => {
+                    let data = computed.as_ref().unwrap_or(data);
                     let row_n = if use_sel {
                         self.scratch_sel.len()
                     } else {
@@ -4536,8 +4552,7 @@ pub(crate) enum TypedGroups {
 
 impl TypedGroups {
     pub(crate) fn new(table: VectorGroupTable) -> Self {
-        let one_column = matches!(table.group_keys[..], [VecGroupKey::Column(_)]);
-        if one_column && table.multi_groups.is_empty() && table.int_groups.is_empty() {
+        if table.group_keys.len() == 1 && table.multi_groups.is_empty() && table.int_groups.is_empty() {
             TypedGroups::Columns(table)
         } else {
             TypedGroups::Rows(table.into_groups())
