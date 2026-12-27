@@ -1491,3 +1491,67 @@ fn small_tables_show_every_change() {
         }
     }
 }
+
+
+/// Global aggregates of plain columns with simple filters stay on the typed path, which `check`
+/// does not compare. The REAL values are halves, so every order of adding gives the same sum.
+#[test]
+fn filters_without_group_by_match_the_row_path() {
+    let numbers = "COUNT(*), COUNT(v), MIN(v), MAX(v), MIN(r), MAX(r), AVG(h), SUM(h), MIN(big), MAX(big), AVG(v), SUM(v), MIN(s), MAX(s)";
+    for workers in [1, 4] {
+        let file = TempDb::new("typed_filter");
+        let mut db = file.open(200, workers);
+        db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, ts INTEGER, v INTEGER, big INTEGER, r REAL, h REAL, s TEXT)").unwrap();
+        let row = |id: i64| {
+            let n = id * 7919 % 10_007;
+            let null = |every: i64, v: Value| if n % every == 0 { Value::Null } else { v };
+            vec![
+                Value::Integer(id),
+                Value::Integer(id * 3),
+                null(7, Value::Integer(n % 100 - 50)),
+                Value::Integer([i64::MIN, i64::MIN + 1, n, i64::MAX - 1, i64::MAX][n as usize % 5]),
+                null(5, Value::Real([1.5, f64::NAN, n as f64, f64::INFINITY, -2.5][n as usize % 5])),
+                null(9, Value::Real(n as f64 / 2.0)),
+                null(8, Value::Text(format!("t{}", n % 30))),
+            ]
+        };
+        db.bulk_insert("t", (0..3000).map(row).collect()).unwrap();
+        let mut filters: Vec<String> = [
+            "ts BETWEEN 600 AND 4000",
+            "ts >= 191 AND ts <= 192",
+            "ts > 192 AND ts < 384",
+            "ts > 4000 AND ts < 600",
+            "ts = 1200",
+            "ts BETWEEN 0 AND 9000 AND v > 0",
+            "v >= -10 AND v < 10",
+            "v BETWEEN -50 AND 49",
+            "r > 100.0",
+            "r <= 1.5",
+            "ts > 300 AND r >= 0.0",
+            "s >= 't2' AND ts < 5000",
+        ]
+        .map(String::from)
+        .to_vec();
+        for edge in [i64::MIN + 1, i64::MAX - 1, i64::MAX] {
+            filters.extend(["<", "<=", "=", ">=", ">"].map(|op| format!("big {op} {edge}")));
+        }
+        filters.push("big > 9223372036854775806 AND big <= 9223372036854775807".into());
+        let compare = |db: &mut Database| {
+            for filter in &filters {
+                let sql = format!("SELECT {numbers} FROM t WHERE {filter}");
+                assert!(plan(db, &sql).contains("VECTORIZED COLUMNAR SCAN"), "{sql}");
+                let want = rows(db, &sql.replace("FROM t", "FROM (SELECT * FROM t) AS t"));
+                // Twice, because the second run finds the pages in the cache.
+                for _ in 0..2 {
+                    let got = rows(db, &sql);
+                    assert!(same(&got, &want), "{workers} workers, {sql}\n  got {got:?}\n want {want:?}");
+                }
+            }
+        };
+        compare(&mut db);
+        db.execute("DELETE FROM t WHERE id IN (0, 63, 64, 65, 199, 200, 400, 1333, 2999) OR id BETWEEN 500 AND 710").unwrap();
+        compare(&mut db);
+        db.execute("UPDATE t SET v = 77, h = 0.5 WHERE id BETWEEN 300 AND 900; INSERT INTO t VALUES (9000, 1200, 5, 7, 0.5, 1.5, 'z')").unwrap();
+        compare(&mut db);
+    }
+}

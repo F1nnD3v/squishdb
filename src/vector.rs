@@ -1409,11 +1409,49 @@ impl VecAggAcc {
                     self.update_batch(kind, batch, row);
                 }
             }
+            VecAggKind::Avg(ci) | VecAggKind::Min(ci) | VecAggKind::Max(ci) => match &batch.columns[ci] {
+                Some(ColumnVector::Int64 { data, valid }) => {
+                    self.update_numbers(kind, batch, data, valid, rows, |v| v as f64, |a, b| a < b)
+                }
+                // NaN is the largest number.
+                Some(ColumnVector::Float64 { data, valid }) => {
+                    self.update_numbers(kind, batch, data, valid, rows, |v| v, |a, b| a < b || (b.is_nan() && !a.is_nan()))
+                }
+                _ => rows.iter().for_each(|&row| self.update_batch(kind, batch, row)),
+            },
             _ => {
                 for &row in rows {
                     self.update_batch(kind, batch, row);
                 }
             }
+        }
+    }
+
+    /// AVG, MIN or MAX of the chosen rows of a column of numbers.
+    #[allow(clippy::too_many_arguments)]
+    fn update_numbers<T: Copy>(
+        &mut self,
+        kind: VecAggKind,
+        batch: &ColumnBatch,
+        data: &[T],
+        valid: &Option<Vec<bool>>,
+        rows: &[usize],
+        real: impl Fn(T) -> f64,
+        less: impl Fn(T, T) -> bool,
+    ) {
+        let rows = rows.iter().copied().filter(|&row| valid.as_ref().map_or(true, |v| v[row]));
+        if let VecAggAcc::Avg { cnt, sum } = self {
+            // In the order of the rows, which decides the last digits.
+            (*cnt, *sum) = rows.fold((*cnt, *sum), |(cnt, sum), row| (cnt + 1, sum + real(data[row])));
+            return;
+        }
+        let is_min = matches!(kind, VecAggKind::Min(_));
+        let best = rows.reduce(|a, b| {
+            let better = if is_min { less(data[b], data[a]) } else { less(data[a], data[b]) };
+            if better { b } else { a }
+        });
+        if let Some(row) = best {
+            self.update_batch(kind, batch, row);
         }
     }
 
@@ -3013,11 +3051,8 @@ enum BoundFilter<'a> {
     EqStrRaw(usize, &'a str),
     GeStrRaw(usize, &'a str),
     LeStrRaw(usize, &'a str),
-    EqInt(usize, i64),
-    GtInt(usize, i64),
-    GeInt(usize, i64),
-    LtInt(usize, i64),
-    LeInt(usize, i64),
+    /// From the first to the second number, both included.
+    IntRange(usize, i64, i64),
     GtReal(usize, f64),
     GeReal(usize, f64),
     LtReal(usize, f64),
@@ -3061,11 +3096,17 @@ impl VecFilter {
                 }
                 _ => BoundFilter::LeStrRaw(*ci, target.as_str()),
             },
-            VecFilter::EqInt(ci, v) => BoundFilter::EqInt(*ci, *v),
-            VecFilter::GtInt(ci, v) => BoundFilter::GtInt(*ci, *v),
-            VecFilter::GeInt(ci, v) => BoundFilter::GeInt(*ci, *v),
-            VecFilter::LtInt(ci, v) => BoundFilter::LtInt(*ci, *v),
-            VecFilter::LeInt(ci, v) => BoundFilter::LeInt(*ci, *v),
+            VecFilter::EqInt(ci, v) => BoundFilter::IntRange(*ci, *v, *v),
+            VecFilter::GtInt(ci, v) => match v.checked_add(1) {
+                Some(low) => BoundFilter::IntRange(*ci, low, i64::MAX),
+                None => BoundFilter::AlwaysFalse,
+            },
+            VecFilter::GeInt(ci, v) => BoundFilter::IntRange(*ci, *v, i64::MAX),
+            VecFilter::LtInt(ci, v) => match v.checked_sub(1) {
+                Some(high) => BoundFilter::IntRange(*ci, i64::MIN, high),
+                None => BoundFilter::AlwaysFalse,
+            },
+            VecFilter::LeInt(ci, v) => BoundFilter::IntRange(*ci, i64::MIN, *v),
             VecFilter::GtReal(ci, v) => BoundFilter::GtReal(*ci, *v),
             VecFilter::GeReal(ci, v) => BoundFilter::GeReal(*ci, *v),
             VecFilter::LtReal(ci, v) => BoundFilter::LtReal(*ci, *v),
@@ -3094,6 +3135,9 @@ impl VecFilter {
                             BoundFilter::AlwaysFalse
                         }
                     }
+                    (BoundFilter::IntRange(ci1, low1, high1), BoundFilter::IntRange(ci2, low2, high2)) if ci1 == ci2 => {
+                        BoundFilter::IntRange(ci1, low1.max(low2), high1.min(high2))
+                    }
                     (ba, bb) => BoundFilter::And(Box::new(ba), Box::new(bb)),
                 }
             }
@@ -3102,6 +3146,26 @@ impl VecFilter {
 }
 
 impl<'a> BoundFilter<'a> {
+    /// Puts the rows that pass into `sel`, which is empty.
+    fn select(&self, batch: &ColumnBatch, sel: &mut Vec<usize>) {
+        if let BoundFilter::IntRange(ci, low, high) = self {
+            if let Some(ColumnVector::Int64 { data, valid: None }) = &batch.columns[*ci] {
+                let passes = |v: &i64| *low <= *v && *v <= *high;
+                for (c, chunk) in data[..batch.row_count].chunks(64).enumerate() {
+                    let start = c * 64;
+                    // Tables are often sorted by time, so most chunks have all rows or none.
+                    match chunk.iter().map(|v| passes(v) as u64).sum::<u64>() as usize {
+                        0 => {}
+                        n if n == chunk.len() => sel.extend(start..start + n),
+                        _ => sel.extend((start..).zip(chunk).filter(|(_, v)| passes(v)).map(|(row, _)| row)),
+                    }
+                }
+                return;
+            }
+        }
+        sel.extend((0..batch.row_count).filter(|&row| self.eval_row(batch, row)));
+    }
+
     #[inline]
     fn eval_row(&self, batch: &ColumnBatch, row: usize) -> bool {
         match self {
@@ -3150,44 +3214,10 @@ impl<'a> BoundFilter<'a> {
                 }
                 _ => false,
             },
-            BoundFilter::EqInt(ci, target) => match &batch.columns[*ci] {
-                Some(ColumnVector::Int64 { data, valid: None }) => data[row] == *target,
-                Some(ColumnVector::Int64 {
-                    data,
-                    valid: Some(bm),
-                }) => bm[row] && data[row] == *target,
-                _ => false,
-            },
-            BoundFilter::GtInt(ci, target) => match &batch.columns[*ci] {
-                Some(ColumnVector::Int64 { data, valid: None }) => data[row] > *target,
-                Some(ColumnVector::Int64 {
-                    data,
-                    valid: Some(bm),
-                }) => bm[row] && data[row] > *target,
-                _ => false,
-            },
-            BoundFilter::GeInt(ci, target) => match &batch.columns[*ci] {
-                Some(ColumnVector::Int64 { data, valid: None }) => data[row] >= *target,
-                Some(ColumnVector::Int64 {
-                    data,
-                    valid: Some(bm),
-                }) => bm[row] && data[row] >= *target,
-                _ => false,
-            },
-            BoundFilter::LtInt(ci, target) => match &batch.columns[*ci] {
-                Some(ColumnVector::Int64 { data, valid: None }) => data[row] < *target,
-                Some(ColumnVector::Int64 {
-                    data,
-                    valid: Some(bm),
-                }) => bm[row] && data[row] < *target,
-                _ => false,
-            },
-            BoundFilter::LeInt(ci, target) => match &batch.columns[*ci] {
-                Some(ColumnVector::Int64 { data, valid: None }) => data[row] <= *target,
-                Some(ColumnVector::Int64 {
-                    data,
-                    valid: Some(bm),
-                }) => bm[row] && data[row] <= *target,
+            BoundFilter::IntRange(ci, low, high) => match &batch.columns[*ci] {
+                Some(ColumnVector::Int64 { data, valid }) => {
+                    valid.as_ref().map_or(true, |v| v[row]) && (*low..=*high).contains(&data[row])
+                }
                 _ => false,
             },
             BoundFilter::GtReal(ci, target) => match &batch.columns[*ci] {
@@ -3738,28 +3768,16 @@ impl VectorGroupTable {
         let use_sel = !unfiltered;
         if use_sel {
             self.scratch_sel.clear();
-            let mut del_idx = 0usize;
             match &bound_filter {
-                Some(bf) => {
-                    for row in 0..batch.row_count {
-                        if del_idx < deleted_slots.len() && deleted_slots[del_idx] == row as u32 {
-                            del_idx += 1;
-                            continue;
-                        }
-                        if bf.eval_row(batch, row) {
-                            self.scratch_sel.push(row);
-                        }
-                    }
-                }
-                None => {
-                    for row in 0..batch.row_count {
-                        if del_idx < deleted_slots.len() && deleted_slots[del_idx] == row as u32 {
-                            del_idx += 1;
-                            continue;
-                        }
-                        self.scratch_sel.push(row);
-                    }
-                }
+                Some(filter) => filter.select(batch, &mut self.scratch_sel),
+                None => self.scratch_sel.extend(0..batch.row_count),
+            }
+            if !deleted_slots.is_empty() {
+                let mut deleted = deleted_slots.iter().map(|&slot| slot as usize).peekable();
+                self.scratch_sel.retain(|&row| {
+                    while deleted.next_if(|&slot| slot < row).is_some() {}
+                    deleted.peek() != Some(&row)
+                });
             }
             if self.scratch_sel.is_empty() {
                 return Ok(());
