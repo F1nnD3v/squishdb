@@ -1696,3 +1696,59 @@ fn combinations_of_dictionaries_group_like_the_row_path() {
         queries(&mut db);
     }
 }
+
+/// Conditions joined with AND, on the typed path and on the one in `src/aggregate.rs`. Some pages
+/// have no NULL, and some pass all rows, none or every second one.
+#[test]
+fn joined_conditions_keep_the_rows_of_the_row_path() {
+    for workers in [1, 4] {
+        let file = TempDb::new("conditions");
+        let mut db = file.open(300, workers);
+        db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, r REAL, s TEXT, u TEXT)").unwrap();
+        let row = |id: i64| {
+            let n = id * 7919 % 10_007;
+            let or_null = |null: i64, v: Value| if n % null == 0 && id / 300 % 3 != 1 { Value::Null } else { v };
+            vec![
+                Value::Integer(id),
+                or_null(11, Value::Integer(if id < 900 { id / 64 % 2 * 50 } else { n % 100 })),
+                or_null(7, Value::Integer(n / 100)),
+                or_null(5, Value::Real(if n % 17 == 0 { f64::NAN } else { (n % 40) as f64 / 4.0 })),
+                or_null(13, Value::Text(format!("s{}", n % 4))),
+                or_null(3, Value::Text(format!("text {n}"))),
+            ]
+        };
+        db.bulk_insert("t", (0..4000).map(row).collect()).unwrap();
+        db.execute("DELETE FROM t WHERE id BETWEEN 600 AND 700 OR id IN (0, 299, 300, 3999)").unwrap();
+        db.execute("INSERT INTO t VALUES (9000, 50, 51, 2.5, 's1', 'text 5'), (9001, NULL, 1, NULL, NULL, NULL)").unwrap();
+
+        // The first ones can take the typed path.
+        let typed = ["a = 50", "a > 49", "a >= 50", "a < 50", "b <= 50", "a BETWEEN 20 AND 60", "r > 2.5", "r >= 2.5", "r < 2.5", "r <= 2.5",
+            "s = 's1'", "s >= 's2'", "s <= 's1'", "u = 'text 5'", "u >= 'text 5'", "u <= 'text 5'", "s = 'none'", "id > 3000"];
+        let others = ["a < b", "a <= b", "a > b", "a >= b", "a = b", "a <> b", "50 > a", "50 = a", "a <> 50", "a NOT BETWEEN 20 AND 60", "b BETWEEN a AND 60",
+            "b BETWEEN 20 AND a", "s <> 's1'", "s IN ('s1', 's3')", "s NOT IN ('s1', 's3')", "s NOT IN ('s1', NULL)", "s IN ('s1', 2)", "u IN ('text 5', 'text 7')",
+            "u NOT IN ('text 5')", "s LIKE '%1'", "s NOT LIKE '%1'", "u LIKE '%5%'", "a IN (0, 50)", "a IS NULL", "a + 1 < b", "a < r", "(a = 50 OR s = 's2')", "1 < 2", "2 < 1", "a > NULL"];
+        let all: Vec<&str> = typed.iter().chain(&others).copied().collect();
+        let mut rng = Rng(7919);
+        let mut paths = [0, 0];
+        for i in 0..600 {
+            let count = 1 + i % 4;
+            let from = if i % 2 == 0 { &typed[..] } else { &all[..] };
+            let filter = (0..count).map(|_| rng.pick(from)).collect::<Vec<_>>().join(" AND ");
+            let sql = format!("SELECT COUNT(*), SUM(id), MIN(id), MAX(id) FROM t WHERE {filter}");
+            paths[is_columnar(&mut db, &sql) as usize] += 1;
+            let want = rows(&mut db, &sql.replace("FROM t", "FROM (SELECT * FROM t) AS t"));
+            let found = rows(&mut db, &sql);
+            assert!(same(&found, &want), "{sql}\n{found:?}\n{want:?}");
+        }
+        assert!(paths[0] > 100 && paths[1] > 100, "{paths:?}");
+
+        // A condition hides the error of another one in either order, if it removes the row.
+        let sum = |filter: &str| format!("SELECT COUNT(*), SUM(id + 1) FROM t WHERE {filter}");
+        let fails = "(a - b) * 4611686018427387904 * 4 < 5";
+        assert!(check(&mut db, &sum(&format!("a = b AND {fails}"))));
+        assert!(check(&mut db, &sum(&format!("a >= b AND a <= b AND {fails} AND b > 3"))));
+        assert!(check(&mut db, &sum(&format!("{fails} AND a = b"))));
+        assert!(check(&mut db, &sum(&format!("b <> 3 AND {fails} AND a = b"))));
+        assert!(!check(&mut db, &sum(&format!("a <= b AND {fails}"))));
+    }
+}

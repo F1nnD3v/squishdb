@@ -23,7 +23,10 @@ use crate::sql::{
 };
 use crate::storage::{PageMeta, PageReader};
 use crate::types::{ColumnType, Error, Result, TableSchema, Value};
-use crate::vector::{integer_overflow, ColumnBatch, ColumnVector, StrGroupMap, TextBuffer, VecAggCol, VecAggKind};
+use crate::vector::{
+    flagged_rows, integer_overflow, keep_flags, ColumnBatch, ColumnVector, StrGroupMap, TextBuffer, VecAggCol,
+    VecAggKind,
+};
 use crate::{Database, ScanMetrics};
 
 /// Integers up to this size convert to `f64` and add up without rounding.
@@ -637,6 +640,16 @@ fn text_test(expr: &Expr) -> Option<(&str, Box<dyn Fn(&str) -> bool + '_>)> {
         };
         return Some((name, Box::new(move |s| !sql_like(s, pattern))));
     }
+    if let Expr::InList { expr, list, negated } = expr {
+        let Expr::Column { name, .. } = expr.as_ref() else { return None };
+        let text = |e: &Expr| matches!(e, Expr::Literal(Value::Text(_)));
+        // `x NOT IN ()` is true for NULL.
+        if list.is_empty() || !list.iter().all(text) {
+            return None;
+        }
+        let is = |e: &Expr, s: &str| matches!(e, Expr::Literal(Value::Text(text)) if text.as_str() == s);
+        return Some((name, Box::new(move |s| list.iter().any(|e| is(e, s)) != *negated)));
+    }
     let (name, op, Value::Text(text)) = column_and_literal(expr)? else {
         return None;
     };
@@ -682,7 +695,74 @@ fn retain(sel: &mut Vec<usize>, mut keep: impl FnMut(usize) -> bool) {
     sel.truncate(kept);
 }
 
+/// The parts of an AND, from left to right.
+fn conjuncts<'e>(expr: &'e Expr, out: &mut Vec<&'e Expr>) {
+    match expr {
+        Expr::Binary { left, op: BinOp::And, right } => {
+            conjuncts(left, out);
+            conjuncts(right, out);
+        }
+        _ => out.push(expr),
+    }
+}
+
+/// `keep_flags` for a test on two operands.
+fn keep_pairs(mask: &mut [bool], a: &Operand<i64>, b: &Operand<i64>, test: impl Fn(i64, i64) -> bool) {
+    match (a, b) {
+        (Operand::Rows(a), Operand::Rows(b)) => {
+            mask.iter_mut().zip(a.iter().zip(b.iter())).for_each(|(m, (&x, &y))| *m &= test(x, y));
+        }
+        (Operand::Rows(a), &Operand::Const(y)) => keep_flags(mask, a, None, |&x| test(x, y)),
+        (&Operand::Const(x), Operand::Rows(b)) => keep_flags(mask, b, None, |&y| test(x, y)),
+        (&Operand::Const(x), &Operand::Const(y)) => mask.iter_mut().for_each(|m| *m &= test(x, y)),
+    }
+}
+
 impl Plan<'_> {
+    /// Clears the flags of the rows for which `expr` is not true. False, with `mask` as it was, if
+    /// `expr` is not a simple test.
+    fn mask(&self, expr: &Expr, batch: &ColumnBatch, mask: &mut [bool]) -> Result<bool> {
+        if let Some((name, test)) = text_test(expr) {
+            let column = self.schema.col_index(name).and_then(|c| batch.columns[c].as_ref());
+            let Some(ColumnVector::DictText { dict, codes, valid }) = column else { return Ok(false) };
+            // A few rows left need fewer tests than all texts.
+            if dict.len() > mask.iter().filter(|&&m| m).count() {
+                return Ok(false);
+            }
+            let passes: Vec<bool> = (0..dict.len()).map(|code| dict.get(code).is_some_and(&test)).collect();
+            keep_flags(mask, codes, valid.as_deref(), |&code| passes.get(code as usize) == Some(&true));
+            return Ok(true);
+        }
+        let simple = |e: &Expr| matches!(e, Expr::Column { .. } | Expr::Literal(_));
+        let (left, tests) = match expr {
+            Expr::Binary { left, op, right } if is_comparison(*op) => (left, vec![(*op, right)]),
+            Expr::Between { expr, low, high, negated: false } => (expr, vec![(BinOp::Ge, low), (BinOp::Le, high)]),
+            _ => return Ok(false),
+        };
+        if !simple(left) || !tests.iter().all(|(_, right)| simple(right)) {
+            return Ok(false);
+        }
+        let Some((Numbers::Int(a), a_valid)) = self.numbers(left, batch)? else { return Ok(false) };
+        let mut others = Vec::new();
+        for (op, right) in tests {
+            let Some((Numbers::Int(b), b_valid)) = self.numbers(right, batch)? else { return Ok(false) };
+            others.push((op, b, b_valid));
+        }
+        a_valid.iter().for_each(|valid| keep_flags(mask, valid, None, |&ok| ok));
+        for (op, b, b_valid) in others {
+            b_valid.iter().for_each(|valid| keep_flags(mask, valid, None, |&ok| ok));
+            match op {
+                BinOp::Eq => keep_pairs(mask, &a, &b, |x, y| x == y),
+                BinOp::Ne => keep_pairs(mask, &a, &b, |x, y| x != y),
+                BinOp::Lt => keep_pairs(mask, &a, &b, |x, y| x < y),
+                BinOp::Le => keep_pairs(mask, &a, &b, |x, y| x <= y),
+                BinOp::Gt => keep_pairs(mask, &a, &b, |x, y| x > y),
+                _ => keep_pairs(mask, &a, &b, |x, y| x >= y),
+            }
+        }
+        Ok(true)
+    }
+
     /// Keeps the rows of `sel` for which `expr` is true.
     fn filter(&self, expr: &Expr, batch: &ColumnBatch, mut sel: Vec<usize>) -> Result<Vec<usize>> {
         if sel.is_empty() {
@@ -1144,12 +1224,24 @@ impl Plan<'_> {
 
     /// Filters a batch and adds the computed columns to it. Returns the rows to aggregate.
     pub(crate) fn prepare(&self, batch: &mut ColumnBatch, deleted: &[u32]) -> Result<Vec<usize>> {
-        let mut sel = self.buffers.collect(0..batch.row_count);
-        if !deleted.is_empty() {
-            sel.retain(|&row| deleted.binary_search(&(row as u32)).is_err());
+        let mut mask = vec![true; batch.row_count];
+        for &slot in deleted {
+            mask[slot as usize] = false;
         }
-        if let Some(filter) = &self.filter {
-            sel = self.filter(filter, batch, sel)?;
+        let mut parts = Vec::new();
+        self.filter.iter().for_each(|filter| conjuncts(filter, &mut parts));
+        // Simple tests look at whole columns first. The order of the parts does not matter, because one
+        // that fails has no effect on a row that another one removes.
+        let mut rest = Vec::new();
+        for part in parts {
+            if !self.mask(part, batch, &mut mask)? {
+                rest.push(part);
+            }
+        }
+        let mut sel = self.buffers.take(batch.row_count);
+        flagged_rows(&mask, &mut sel);
+        for part in rest {
+            sel = self.filter(part, batch, sel)?;
         }
         if !sel.is_empty() {
             for (expr, t) in &self.computed {
