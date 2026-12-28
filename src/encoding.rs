@@ -418,6 +418,43 @@ pub fn encode_i64_stream(vals: &[i64], out: &mut Vec<u8>) -> IntCodec {
     best_codec
 }
 
+/// Where the varints of one or two bytes are in eight bytes, up to the first longer one. Unused
+/// entries read as zero.
+#[derive(Clone, Copy)]
+struct ShortVarints {
+    count: u8,
+    bytes: u8,
+    shift: [u8; 8],
+    /// The bits of the value in its first byte, and in its second one a place to the right.
+    low: [u8; 8],
+    high: [u16; 8],
+}
+
+/// One entry for each set of bytes with a continuation bit.
+static SHORT_VARINTS: [ShortVarints; 256] = {
+    let mut table = [ShortVarints { count: 0, bytes: 0, shift: [0; 8], low: [0; 8], high: [0; 8] }; 256];
+    let mut set = 0;
+    while set < 256 {
+        let entry = &mut table[set];
+        let mut at = 0;
+        while at < 8 {
+            let long = set >> at & 1;
+            if long == 1 && (at == 7 || set >> (at + 1) & 1 == 1) {
+                break;
+            }
+            let i = entry.count as usize;
+            entry.shift[i] = 8 * at as u8;
+            entry.low[i] = 0x7f;
+            entry.high[i] = 0x3f80 * long as u16;
+            entry.count += 1;
+            at += 1 + long;
+        }
+        entry.bytes = at as u8;
+        set += 1;
+    }
+    table
+};
+
 pub fn decode_i64_stream(buf: &[u8], pos: &mut usize, count: usize) -> Result<Vec<i64>> {
     decode_ints(buf, pos, count, &NO_BUFFERS, false, |v| v)
 }
@@ -471,15 +508,40 @@ fn decode_ints<T: Reuse>(
         3 => {
             // DeltaVarint
             let first = read_zigzag_varint(buf, pos)?;
-            let mut out = buffers.take(count);
-            out.push(map(first));
-            let mut cur = first as u64;
-            for _ in 1..count {
-                let z = read_uvarint(buf, pos)?;
-                let d = zigzag_decode(z);
-                cur = cur.wrapping_add(d as u64);
-                out.push(map(cur as i64));
+            if count - 1 > buf.len() - *pos {
+                return Err(Error::Corruption("Unexpected EOF reading varint".into()));
             }
+            let mut out = buffers.take(count);
+            out.resize(count, map(first));
+            let mut cur = first as u64;
+            let mut next = |z: u64| {
+                cur = cur.wrapping_add(zigzag_decode(z) as u64);
+                map(cur as i64)
+            };
+            let (mut done, mut at) = (1, *pos);
+            while done < count {
+                // All short values of eight bytes at a time, without a branch on their length.
+                if let (Some(slots), Some(&word)) =
+                    (out[done..].first_chunk_mut::<8>(), buf.get(at..).and_then(|rest| rest.first_chunk()))
+                {
+                    let word = u64::from_le_bytes(word);
+                    let set = (word >> 7 & 0x0101_0101_0101_0101).wrapping_mul(0x0102_0408_1020_4080) >> 56;
+                    let short = &SHORT_VARINTS[set as usize];
+                    for (i, slot) in slots.iter_mut().enumerate() {
+                        let bytes = word >> (short.shift[i] & 63);
+                        *slot = next(bytes & short.low[i] as u64 | bytes >> 1 & short.high[i] as u64);
+                    }
+                    done += short.count as usize;
+                    at += short.bytes as usize;
+                    if short.bytes >= 7 {
+                        continue;
+                    }
+                    // A longer value follows.
+                }
+                out[done] = next(read_uvarint(buf, &mut at)?);
+                done += 1;
+            }
+            *pos = at;
             Ok(out)
         }
         4 => {
@@ -1423,6 +1485,7 @@ pub(crate) fn decode_column_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::index::splitmix64;
 
     /// A scaled stream maps its integers while it reads them. It must give the bits that a division
     /// of the decoded integers gives, end at the same byte and fail in the same cases.
@@ -1487,6 +1550,83 @@ mod tests {
             }
         }
         assert!(failed > 1000, "{failed}");
+    }
+
+    /// Differences of 1 to 10 bytes in any order, streams that end too early and damaged bytes.
+    #[test]
+    fn differences_of_any_length_keep_their_values() {
+        let mut seed = 7u64;
+        let mut random = |below: u64| {
+            seed = splitmix64(seed);
+            seed % below
+        };
+        let reference = |buf: &[u8], pos: &mut usize, count: usize| -> Result<Vec<i64>> {
+            let mut values = vec![read_zigzag_varint(buf, pos)?];
+            while values.len() < count {
+                values.push(values[values.len() - 1].wrapping_add(read_zigzag_varint(buf, pos)?));
+            }
+            Ok(values)
+        };
+        let mut failed = 0;
+        for case in 0..3000 {
+            let count = 1 + random(if case % 10 == 0 { 700 } else { 30 }) as usize;
+            // From no longer values to only longer ones.
+            let long = [0, 1, 10, 50, 100][case % 5];
+            let mut stream = vec![IntCodec::DeltaVarint as u8];
+            for _ in 0..count {
+                let bytes = if random(100) < long { 1 + random(10) } else { 1 + random(2) };
+                let bits = (7 * bytes).min(64) as u32;
+                write_uvarint(splitmix64(random(u64::MAX)) >> (64 - bits), &mut stream);
+            }
+            let end = stream.len();
+            stream.extend((0..random(12)).map(|i| 0x80 | i as u8));
+            let whole = stream.len();
+            for (cut, damage) in [(whole, 0), (end, 0), (end - 1, 0), (end - random(end as u64 - 1) as usize, 0), (end, 1), (end, 255)] {
+                if damage > 0 {
+                    stream[1 + random(end as u64 - 1) as usize] ^= 1 + random(damage) as u8;
+                }
+                let (mut at, mut want_at) = (0, 1);
+                match (decode_i64_stream(&stream[..cut], &mut at, count), reference(&stream[..cut], &mut want_at, count)) {
+                    (Ok(found), Ok(want)) => assert_eq!((found, at), (want, want_at)),
+                    (Err(found), Err(want)) => {
+                        assert_eq!(found.to_string(), want.to_string());
+                        failed += 1;
+                    }
+                    (found, want) => panic!("{found:?} {want:?}"),
+                }
+            }
+        }
+        assert!(failed > 1000, "{failed}");
+    }
+
+    #[test]
+    fn differences_with_nulls_and_extreme_values_round_trip() {
+        for (every, null) in [(0, 0), (0, 3), (50, 0), (50, 3), (17, 1000), (9, 2)] {
+            for rows in [2, 9, 10, 700, 5000] {
+                let value = |i: i64| match i {
+                    _ if null > 0 && i % null == 1 => Value::Null,
+                    _ if every > 0 && i % every == 5 => Value::Integer(if i % 2 == 0 { i64::MIN } else { i64::MAX }),
+                    _ => Value::Integer(i64::MAX / 2 + i * 7919 % 100 + i * 31 % 13 / 12 * 2000),
+                };
+                let values: Vec<Value> = (0..rows).map(value).collect();
+                let mut buf = Vec::new();
+                encode_column(ColumnType::Integer, &values, &mut buf).unwrap();
+                // The encoder may choose another codec, so write the one of this test.
+                let ints: Vec<i64> = values.iter().filter_map(|v| if let Value::Integer(v) = v { Some(*v) } else { None }).collect();
+                buf.truncate(if null > 0 { 1 + (rows as usize).div_ceil(8) } else { 1 });
+                buf.push(IntCodec::DeltaVarint as u8);
+                let mut last = 0i64;
+                for v in ints {
+                    write_zigzag_varint(v.wrapping_sub(last), &mut buf);
+                    last = v;
+                }
+                let mut pos = 0;
+                let column = decode_column_vector(ColumnType::Integer, &buf, &mut pos, rows as usize).unwrap();
+                let found: Vec<Value> = (0..rows as usize).map(|row| column.get_value(row)).collect();
+                assert!(found.iter().zip(&values).all(|(a, b)| a.exact_eq(b)) && pos == buf.len(), "every {every} null {null} rows {rows}");
+                assert!(decode_column_vector(ColumnType::Integer, &buf[..buf.len() - 1], &mut 0, rows as usize).is_err());
+            }
+        }
     }
 
     #[test]
