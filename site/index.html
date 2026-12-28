@@ -84,7 +84,7 @@
         <dd>3.13M</dd>
       </div>
       <div>
-        <dt>Python wheel for Linux x86_64 in v0.6.0-alpha.2, with a 4.6 MB pure-Rust library</dt>
+        <dt>Python wheel for Linux x86_64 in v0.6.0-alpha.3, with a 5.1 MB pure-Rust library</dt>
         <dd>~2 MB</dd>
       </div>
     </dl>
@@ -286,7 +286,7 @@ squishdb stats migrated.sqdb</code></pre></div>
           </thead>
           <tbody>
             <tr><th scope="row">Storage</th><td>Row-oriented B-tree pages, 4 KB by default</td><td>Columnar row groups of 122,880 rows</td><td>Columnar pages of 16,384 rows</td></tr>
-            <tr><th scope="row">Library size</th><td>About 1 MB C library</td><td>About 40 to 60 MB C++ library</td><td>4.0 to 4.6 MB Rust library</td></tr>
+            <tr><th scope="row">Library size</th><td>About 1 MB C library</td><td>About 40 to 60 MB C++ library</td><td>4.4 to 5.1 MB Rust library</td></tr>
             <tr><th scope="row">Reads SQLite files</th><td>Native</td><td>Through an extension</td><td>One-time import with <code>squishdb migrate</code></td></tr>
             <tr><th scope="row">Concurrent writes</th><td>One writer at a time</td><td>Many threads in one process</td><td>Many threads and processes, where the first commit wins a conflict</td></tr>
             <tr><th scope="row">Maturity</th><td>In production since 2000</td><td>Stable since version 1.0 in 2024</td><td>Alpha</td></tr>
