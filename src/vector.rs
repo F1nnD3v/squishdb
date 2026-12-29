@@ -1881,9 +1881,7 @@ impl VecAggCol {
         match (self, kind) {
             (VecAggCol::Count(counts), VecAggKind::CountStar) => {
                 if !has_null {
-                    for &gid in row_gids {
-                        counts[gid as usize] += 1;
-                    }
+                    count_rows(counts, row_gids);
                 } else {
                     let mut nc = 0i64;
                     for &gid in row_gids {
@@ -1910,11 +1908,7 @@ impl VecAggCol {
                     | ColumnVector::Blob { valid, .. } => valid.as_deref(),
                 };
                 match (valid, sel, has_null) {
-                    (None, _, false) => {
-                        for &gid in row_gids {
-                            counts[gid as usize] += 1;
-                        }
-                    }
+                    (None, _, false) => count_rows(counts, row_gids),
                     (None, _, true) => {
                         let mut nc = 0i64;
                         for &gid in row_gids {
@@ -2182,10 +2176,9 @@ impl VecAggCol {
                     ColumnVector::Float64 { data, valid } => match (valid.as_deref(), sel, has_null)
                     {
                         (None, None, false) => {
+                            count_rows(cnt, row_gids);
                             for (&v, &gid) in data.iter().zip(row_gids) {
-                                let g = gid as usize;
-                                cnt[g] += 1;
-                                sum[g] += v;
+                                sum[gid as usize] += v;
                             }
                         }
                         (Some(bm), None, false) => {
@@ -2198,10 +2191,9 @@ impl VecAggCol {
                             }
                         }
                         (None, Some(rows), false) => {
+                            count_rows(cnt, row_gids);
                             for (&row, &gid) in rows.iter().zip(row_gids) {
-                                let g = gid as usize;
-                                cnt[g] += 1;
-                                sum[g] += data[row];
+                                sum[gid as usize] += data[row];
                             }
                         }
                         (Some(bm), Some(rows), false) => {
@@ -2234,10 +2226,9 @@ impl VecAggCol {
                     },
                     ColumnVector::Int64 { data, valid } => match (valid.as_deref(), sel, has_null) {
                         (None, None, false) => {
+                            count_rows(cnt, row_gids);
                             for (&v, &gid) in data.iter().zip(row_gids) {
-                                let g = gid as usize;
-                                cnt[g] += 1;
-                                sum[g] += v as f64;
+                                sum[gid as usize] += v as f64;
                             }
                         }
                         (Some(bm), None, false) => {
@@ -3020,6 +3011,48 @@ impl IntGroupMap {
             }
             idx = (idx + 1) & mask;
         }
+    }
+}
+
+/// Appends the number of each key's group. Keys in a small range look up a table of the page instead
+/// of the hash map, once `keys` has them.
+fn number_ints(keys: impl Iterator<Item = i64> + Clone, rows: usize, map: &mut IntGroupMap, table: &mut Vec<u32>, gids: &mut Vec<u32>) {
+    let (low, high) = keys.clone().fold((i64::MAX, i64::MIN), |(low, high), k| (low.min(k), high.max(k)));
+    let range = high.wrapping_sub(low) as u64;
+    if rows == 0 || range >= rows as u64 / 4 {
+        gids.extend(keys.map(|k| map.get_or_insert(k).0 as u32));
+        return;
+    }
+    table.clear();
+    table.resize(range as usize + 1, EMPTY_SLOT);
+    gids.extend(keys.map(|k| {
+        let gid = &mut table[k.wrapping_sub(low) as usize];
+        if *gid == EMPTY_SLOT {
+            *gid = map.get_or_insert(k).0 as u32;
+        }
+        *gid
+    }));
+}
+
+/// Counts the rows of each group. Neighbours often belong to one group, and each addition to a
+/// counter waits for the one before, so four counters share the rows.
+fn count_rows<T: Copy + std::ops::AddAssign + From<u32>>(counts: &mut [T], gids: &[u32]) {
+    let mut lanes = vec![[0u32; 4]; if gids.len() / 8 >= counts.len() { counts.len() } else { 0 }];
+    let mut rest = gids;
+    if !lanes.is_empty() {
+        let fours = gids.chunks_exact(4);
+        rest = fours.remainder();
+        for four in fours {
+            for (lane, &gid) in four.iter().enumerate() {
+                lanes[gid as usize][lane] += 1;
+            }
+        }
+    }
+    for (count, lanes) in counts.iter_mut().zip(&lanes) {
+        *count += T::from(lanes.iter().sum());
+    }
+    for &gid in rest {
+        counts[gid as usize] += T::from(1);
     }
 }
 
@@ -4094,10 +4127,8 @@ impl VectorGroupTable {
 
                     match (valid.as_deref(), use_sel) {
                         (None, false) => {
-                            for &k in &data[..batch.row_count] {
-                                let (g, _) = int_keys.get_or_insert(k);
-                                row_gids.push(g as u32);
-                            }
+                            let keys = data[..batch.row_count].iter().copied();
+                            number_ints(keys, row_n, int_keys, &mut self.scratch_code_to_gid, row_gids);
                         }
                         (Some(bm), false) => {
                             for (&k, &ok) in
@@ -4113,10 +4144,8 @@ impl VectorGroupTable {
                             }
                         }
                         (None, true) => {
-                            for &row in &self.scratch_sel {
-                                let (g, _) = int_keys.get_or_insert(data[row]);
-                                row_gids.push(g as u32);
-                            }
+                            let keys = self.scratch_sel.iter().map(|&row| data[row]);
+                            number_ints(keys, row_n, int_keys, &mut self.scratch_code_to_gid, row_gids);
                         }
                         (Some(bm), true) => {
                             for &row in &self.scratch_sel {
