@@ -1835,3 +1835,45 @@ fn a_limit_picks_the_groups_of_the_row_path_among_ties() {
         }
     }
 }
+
+/// The workers share the last row of the limit, and which one they see depends on their timing.
+#[test]
+fn a_limit_gives_one_result_whatever_the_workers_do_first() {
+    let file = TempDb::new("timing");
+    let queries: Vec<String> = ["c", "c DESC, few DESC, u", "s, few", "few + 1, u"]
+        .iter()
+        .flat_map(|order| {
+            ["LIMIT 1", "LIMIT 10 OFFSET 95", "LIMIT 300 OFFSET 1000"].map(|limit| {
+                format!("SELECT k, few, u, COUNT(*) AS c, SUM(few) AS s FROM t GROUP BY k, few, u ORDER BY {order} {limit}")
+            })
+        })
+        .collect();
+    let mut want = Vec::new();
+    for workers in [1, 2, 4, 8] {
+        let mut db = file.open(100, workers);
+        if workers == 1 {
+            db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, k INTEGER, few INTEGER, u TEXT)").unwrap();
+            // Few different sort keys, so nearly every cut is between groups that tie.
+            let row = |id: i64| {
+                let n = id * 7919 % 10_007;
+                let null = |every: i64, v: Value| if n % every == 0 { Value::Null } else { v };
+                vec![
+                    Value::Integer(id),
+                    null(503, Value::Integer(n / 2)),
+                    null(5, Value::Integer(n % 3)),
+                    null(7, Value::Text(format!("u{}", n % 4))),
+                ]
+            };
+            db.bulk_insert("t", (0..6000).map(row).collect()).unwrap();
+            want = queries.iter().map(|sql| {
+                assert!(check(&mut db, sql), "{sql}");
+                rows(&mut db, sql)
+            }).collect();
+        }
+        for (sql, want) in queries.iter().zip(&want) {
+            for _ in 0..8 {
+                assert!(same(&rows(&mut db, sql), want), "{workers} workers: {sql}");
+            }
+        }
+    }
+}
