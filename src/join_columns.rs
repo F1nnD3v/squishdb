@@ -31,6 +31,12 @@ const SMALL_DICTIONARY: usize = 1_024;
 /// Joined rows between two looks at `memory_limit`.
 const HELD_ROWS: usize = 65_536;
 
+/// Slots that a table with a slot for each key may have beyond 4 for each row.
+const WIDE_SLOTS: usize = 65_536;
+
+/// Pairs that `single_matches` collects before it adds them to the result.
+const BLOCK: usize = 1_024;
+
 const NONE: u32 = u32::MAX;
 
 pub(crate) enum Input<'a> {
@@ -117,28 +123,33 @@ struct HashTable<'a> {
     next: Vec<u32>,
     /// The smallest key, if every key has a slot of its own.
     lowest: Option<i64>,
+    /// No slot has two rows.
+    single: bool,
 }
 
 impl<'a> HashTable<'a> {
-    fn bytes(rows: usize) -> usize {
-        rows * 5 * std::mem::size_of::<u32>()
+    fn bytes(rows: usize, probed: usize) -> usize {
+        (rows * 5 + probed.min(WIDE_SLOTS)) * std::mem::size_of::<u32>()
     }
 
-    fn new(keys: &'a [Keys<'a>]) -> Self {
+    /// The table for `probed` lookups.
+    fn new(keys: &'a [Keys<'a>], probed: usize) -> Self {
         let rows = keys[0].data.len();
         let mut slots = (rows * 2).next_power_of_two().max(64);
         let mut lowest = None;
         if let ([key], Some(&min), Some(&max)) = (keys, keys[0].data.iter().min(), keys[0].data.iter().max()) {
             // The value of a NULL is only a wider range here.
             debug_assert_eq!(key.data.len(), rows);
-            if let Some(range) = max.checked_sub(min).filter(|&range| range < 4 * rows as i64) {
+            let widest = (4 * rows).max(probed.min(WIDE_SLOTS)) as i64;
+            if let Some(range) = max.checked_sub(min).filter(|&range| range < widest) {
                 (slots, lowest) = (range as usize + 1, Some(min));
             }
         }
-        let mut table = HashTable { keys, first: vec![NONE; slots], next: vec![NONE; rows], lowest };
+        let mut table = HashTable { keys, first: vec![NONE; slots], next: vec![NONE; rows], lowest, single: true };
         for row in (0..rows).rev() {
             if let Some(slot) = table.slot(keys, row) {
                 table.next[row] = std::mem::replace(&mut table.first[slot], row as u32);
+                table.single &= table.next[row] == NONE;
             }
         }
         table
@@ -169,6 +180,38 @@ impl<'a> HashTable<'a> {
             found = self.next[found as usize];
         }
     }
+}
+
+/// The rows of `probe` with a partner, and that partner, if every key has one row in a slot of its
+/// own. With `all`, a row without a partner has `NONE`. Has no branch on whether a row matches.
+fn single_matches(
+    table: &HashTable,
+    lowest: i64,
+    probe: &Keys,
+    rows: Range<usize>,
+    all: bool,
+    out: (&mut Vec<u32>, &mut Vec<u32>),
+) {
+    let (mut probed, mut found) = ([0; BLOCK], [0; BLOCK]);
+    let mut len = 0;
+    for row in rows {
+        // The difference wraps to a slot of the table only for a key in its range.
+        let slot = probe.data[row].wrapping_sub(lowest) as u64 as usize;
+        let mut partner = table.first.get(slot).copied().unwrap_or(NONE);
+        if probe.valid.as_ref().is_some_and(|valid| !valid[row]) {
+            partner = NONE;
+        }
+        probed[len] = row as u32;
+        found[len] = partner;
+        len += usize::from(all || partner != NONE);
+        if len == BLOCK {
+            out.0.extend_from_slice(&probed);
+            out.1.extend_from_slice(&found);
+            len = 0;
+        }
+    }
+    out.0.extend_from_slice(&probed[..len]);
+    out.1.extend_from_slice(&found[..len]);
 }
 
 fn texts<'t>(rows: impl ExactSizeIterator<Item = usize> + Clone, text: impl Fn(usize) -> &'t str) -> TextBuffer {
@@ -360,26 +403,19 @@ pub(crate) fn try_join_aggregate(
         for ((side, rows), keys) in sides.iter().zip(rows).zip(&mut key_columns) {
             let (own, rest) = needed.split_at(side.columns.len());
             needed = rest;
-            let mut number = vec![NONE; side.len()];
-            let mut missing = false;
-            for &row in &rows {
-                match number.get_mut(row as usize) {
-                    Some(number) => *number = 0,
-                    None => missing = true,
-                }
+            if !own.contains(&true) {
+                columns.extend(own.iter().map(|_| None));
+                numbers.push(Vec::new());
+                continue;
             }
-            let mut used = 0;
-            for number in number.iter_mut().filter(|number| **number == 0) {
-                *number = used;
-                used += 1;
-            }
-            let mut own = side_columns(db, side, own, keys, &number, &mut held)?;
+            let (used, number, missing) = number_rows(db, rows, side.len());
+            let mut own = side_columns(db, side, own, keys, &used, &mut held)?;
             if missing {
                 // The rows without a partner share one more row.
                 own.iter_mut().flatten().for_each(ColumnVector::push_null);
             }
             columns.extend(own);
-            numbers.push(collect_in_parts(db, rows.len(), |at| number.get(rows[at] as usize).copied().unwrap_or(used)));
+            numbers.push(number);
         }
         let row_bytes: usize =
             columns.iter().flatten().map(|column| column.mem_bytes() / column.len().max(1) + 1).sum();
@@ -388,14 +424,44 @@ pub(crate) fn try_join_aggregate(
         let places = &places;
         let make = move |rows: &Range<usize>, plan: &Plan| -> ColumnBatch {
             let pick = |(at, column): (usize, &Option<ColumnVector>)| {
-                let numbers = &numbers[places[at].0][rows.clone()];
-                column.as_ref().map(|column| gather(column, numbers.iter().map(|&n| n as usize), &plan.buffers))
+                let numbers = || numbers[places[at].0][rows.clone()].iter().map(|&n| n as usize);
+                column.as_ref().map(|column| gather(column, numbers(), &plan.buffers))
             };
             ColumnBatch { row_count: rows.len(), rowids: Vec::new(), columns: columns.iter().enumerate().map(pick).collect() }
         };
         Ok(Some((batches, row_bytes * len.min(BATCH_ROWS), make)))
     })?;
     Ok(result.map(|(labels, rows)| (labels, rows, notes)))
+}
+
+/// The rows of a side that are in `rows`, and the position among them of each of `rows`. A row
+/// without a partner gets the position after the last one, and sets the third result.
+fn number_rows(db: &Database, mut rows: Vec<u32>, side_len: usize) -> (Vec<usize>, Vec<u32>, bool) {
+    let mut used: Vec<usize> = Vec::new();
+    if rows.is_sorted() && rows.last() != Some(&NONE) {
+        for row in &mut rows {
+            if used.last() != Some(&(*row as usize)) {
+                used.push(*row as usize);
+            }
+            *row = used.len() as u32 - 1;
+        }
+        return (used, rows, false);
+    }
+    let mut number = vec![NONE; side_len];
+    let mut missing = false;
+    for &row in &rows {
+        match number.get_mut(row as usize) {
+            Some(number) => *number = 0,
+            None => missing = true,
+        }
+    }
+    for (row, number) in number.iter_mut().enumerate().filter(|(_, number)| **number == 0) {
+        *number = used.len() as u32;
+        used.push(row);
+    }
+    let after = used.len() as u32;
+    let numbers = collect_in_parts(db, rows.len(), |at| number.get(rows[at] as usize).copied().unwrap_or(after));
+    (used, numbers, missing)
 }
 
 /// A join without a pair of keys compares every row with every row.
@@ -424,7 +490,8 @@ fn join(
         let mut step_held = db.memory.hold();
         let build_right = outer || right_len <= left_len;
         step_held.add("The JOIN hash table", || {
-            HashTable::bytes(if build_right { right_len } else { left_len }) + left_len * 9 * pairs.len()
+            let (build, probe) = if build_right { (right_len, left_len) } else { (left_len, right_len) };
+            HashTable::bytes(build, probe) + left_len * 9 * pairs.len()
         })?;
         let left: Option<Vec<Keys>> = (pairs.iter())
             .map(|&(column, _)| {
@@ -447,11 +514,20 @@ fn join(
         ));
 
         let (build, probe) = if build_right { (&right, &left) } else { (&left, &right) };
-        let table = HashTable::new(build);
+        let table = HashTable::new(build, probe[0].data.len());
         let row_bytes = (joined.len() + 3) * std::mem::size_of::<u32>();
         let parts = in_parts(db, probe[0].data.len(), |rows| -> Result<(Vec<u32>, Vec<u32>, Held)> {
             let (mut probed, mut found, mut held) = (Vec::new(), Vec::new(), db.memory.hold());
             let mut counted = 0;
+            if let (Some(lowest), true) = (table.lowest, table.single) {
+                for start in rows.clone().step_by(HELD_ROWS) {
+                    let rows = start..rows.end.min(start + HELD_ROWS);
+                    single_matches(&table, lowest, &probe[0], rows, outer, (&mut probed, &mut found));
+                    held.add("The JOIN result", || (probed.len() - counted) * row_bytes)?;
+                    counted = probed.len();
+                }
+                return Ok((probed, found, held));
+            }
             for row in rows {
                 let before = probed.len();
                 table.each_match(probe, row, |partner| {
@@ -487,19 +563,17 @@ fn join(
     Ok(Some(joined))
 }
 
-/// The `needed` columns of a side, for the rows that have a number.
+/// The `needed` columns of a side, for the ascending `rows`.
 fn side_columns(
     db: &Database,
     side: &Side,
     needed: &[bool],
     keys: &mut [Option<ColumnVector>],
-    number: &[u32],
+    rows: &[usize],
     held: &mut Held,
 ) -> Result<Vec<Option<ColumnVector>>> {
-    let kept = || (0..number.len()).filter(|&row| number[row] != NONE);
     let mut columns: Vec<Option<ColumnVector>> = side.columns.iter().map(|_| None).collect();
     let mut rest = needed.to_vec();
-    let rows: Vec<usize> = kept().collect();
     for (c, key) in keys.iter_mut().enumerate() {
         if let Some(key) = key.take().filter(|_| needed[c]) {
             rest[c] = false;
@@ -508,7 +582,7 @@ fn side_columns(
     }
     let read = match side.input {
         _ if !rest.contains(&true) => return Ok(columns),
-        Input::Scan(scan) => scan.columns(db, &rest, &rows)?,
+        Input::Scan(scan) => scan.columns(db, &rest, rows)?,
         Input::Rows(values) => (side.columns.iter().enumerate())
             .map(|(c, column)| {
                 let values = || rows.iter().map(|&row| values[row][c].clone()).collect();
