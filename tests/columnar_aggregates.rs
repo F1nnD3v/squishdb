@@ -1796,3 +1796,42 @@ fn integer_keys_of_any_range_group_like_the_row_path() {
         compare(&mut db);
     }
 }
+
+#[test]
+fn a_limit_picks_the_groups_of_the_row_path_among_ties() {
+    for workers in [1, 4] {
+        let file = TempDb::new("ties");
+        let mut db = file.open(200, workers);
+        db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, r REAL, u TEXT)").unwrap();
+        let row = |id: i64| {
+            let n = id * 7919 % 30_011;
+            let null = |every: i64, v: Value| if n % every == 0 { Value::Null } else { v };
+            vec![
+                Value::Integer(id),
+                // Nearly every group has one row. The first groups in the table are the last in order.
+                null(5003, Value::Integer(match n { 1 => i64::MIN, 2 => i64::MAX, _ => 3000 - id + id % 3 })),
+                null(7, Value::Integer(n % 9 - 4)),
+                null(11, Value::Real([0.0, -0.0, f64::NAN, -2.5][n as usize % 4])),
+                null(13, Value::Text(format!("u{}", n / 2))),
+            ]
+        };
+        db.bulk_insert("t", (0..6000).map(row).collect()).unwrap();
+        let change = "DELETE FROM t WHERE id BETWEEN 50 AND 1150 OR b = 2; INSERT INTO t VALUES (90000, 3000, 1, 0.5, 'late'), (90001, NULL, NULL, NULL, NULL), (90002, 3000, 1, 0.5, 'late')";
+        for step in ["", change] {
+            db.execute(step).unwrap();
+            for order in [
+                "c DESC, a, b", "c DESC, a DESC, b DESC", "c, b, a", "c DESC", "c", "b DESC, a", "a, b", "b + 1, a", "b - 1 DESC, a DESC",
+                "s, a DESC", "r DESC, a", "b, r, c DESC", "c + 1 DESC, a DESC", "m DESC, a", "a * 0, a",
+            ] {
+                for (having, limit) in [
+                    ("", "LIMIT 1"), ("", "LIMIT 10"), ("", "LIMIT 40 OFFSET 33"), ("", "LIMIT 700 OFFSET 100"),
+                    ("HAVING s > 0", "LIMIT 10"), ("HAVING b * 2 > 0", "LIMIT 10"),
+                ] {
+                    let sql = format!("SELECT a, b, r, COUNT(*) AS c, SUM(b) AS s, MAX(u) AS m FROM t GROUP BY a, b, r {having} ORDER BY {order} {limit}");
+                    assert!(check(&mut db, &sql), "{sql}");
+                }
+            }
+            assert!(is_columnar(&mut db, "SELECT a, b, r, COUNT(*) AS c FROM t GROUP BY a, b, r ORDER BY c DESC, a LIMIT 10"));
+        }
+    }
+}

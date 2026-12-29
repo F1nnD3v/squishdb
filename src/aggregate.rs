@@ -1265,6 +1265,11 @@ impl Plan<'_> {
 #[derive(Default)]
 struct PairMap {
     pairs: Vec<Pair>,
+    /// The first pair with each `prev` from `FEW_PREVS` on, or `EMPTY`. The other `later` pairs are
+    /// in `slots`. In many chains most keys have one value of the next column, which then needs no
+    /// hashing. Empty if no pair with such a `prev` has come, or if each code has a slot.
+    firsts: Vec<u32>,
+    later: usize,
     slots: Vec<u32>,
     /// The code of the first slot, if the codes are close enough to have a slot each. Every `prev`
     /// is 0 then, and the last slot is the one of NULL.
@@ -1280,6 +1285,9 @@ struct Pair {
 }
 
 const EMPTY: u32 = u32::MAX;
+
+/// Pairs whose `prev` is below this are always in the slots. So few keys mostly have many values each.
+const FEW_PREVS: u32 = 1024;
 
 impl Pair {
     #[inline]
@@ -1337,6 +1345,7 @@ impl PairMap {
         // Sorted keys keep growing, so the free slots are above.
         let slots = (2 * (span + 1)).min(most) as usize + 1;
         self.slots = vec![EMPTY; slots];
+        self.later = 0;
         self.pairs.reserve(more);
         self.first_code = Some(low);
         for (id, &pair) in self.pairs.iter().enumerate() {
@@ -1363,13 +1372,13 @@ impl PairMap {
             self.first_code = None;
             self.slots.clear();
         }
-        if (self.pairs.len() + 1) * 3 > self.slots.len() * 2 {
-            // `merge_all` leaves pairs without slots.
-            self.slots = PairMap::slots_for(self.pairs.len() + 1);
-            for id in 0..self.pairs.len() {
-                let i = self.slot_of(self.pairs[id]);
-                self.slots[i] = id as u32;
+        if pair.prev >= FEW_PREVS {
+            if let Some(found) = self.insert_first(pair) {
+                return found;
             }
+        }
+        if (self.later + 1) * 3 > self.slots.len() * 2 {
+            self.hash_later();
         }
         let i = self.slot_of(pair);
         if self.slots[i] != EMPTY {
@@ -1377,12 +1386,62 @@ impl PairMap {
         }
         let id = self.pairs.len() as u32;
         self.slots[i] = id;
+        self.later += 1;
         self.pairs.push(pair);
         (id, true)
     }
 
+    /// `insert` if the pair is the first one with its `prev`, or becomes that.
+    #[inline(never)]
+    fn insert_first(&mut self, pair: Pair) -> Option<(u32, bool)> {
+        if self.slots.is_empty() {
+            self.hash_later();
+        }
+        let prev = pair.prev as usize;
+        if prev >= self.firsts.len() {
+            self.firsts.resize(prev + 1, EMPTY);
+        }
+        let first = self.firsts[prev];
+        if first == EMPTY {
+            let id = self.pairs.len() as u32;
+            self.firsts[prev] = id;
+            self.pairs.push(pair);
+            return Some((id, true));
+        }
+        (self.pairs[first as usize] == pair).then_some((first, false))
+    }
+
+    /// Puts all pairs but the first ones into new slots, with room for one more.
+    #[cold]
+    #[inline(never)]
+    fn hash_later(&mut self) {
+        // `merge_all` leaves pairs without slots, so the first ones are not known yet.
+        if self.slots.is_empty() {
+            for (id, pair) in self.pairs.iter().enumerate() {
+                let prev = pair.prev as usize;
+                if pair.prev >= FEW_PREVS {
+                    if prev >= self.firsts.len() {
+                        self.firsts.resize(prev + 1, EMPTY);
+                    }
+                    if self.firsts[prev] == EMPTY {
+                        self.firsts[prev] = id as u32;
+                        continue;
+                    }
+                }
+                self.later += 1;
+            }
+        }
+        self.slots = PairMap::slots_for(self.later + 1);
+        for (id, &pair) in self.pairs.iter().enumerate() {
+            if pair.prev < FEW_PREVS || self.firsts[pair.prev as usize] != id as u32 {
+                let i = self.slot_of(pair);
+                self.slots[i] = id as u32;
+            }
+        }
+    }
+
     fn mem_bytes(&self) -> usize {
-        self.pairs.len() * std::mem::size_of::<Pair>() + self.slots.len() * 4
+        self.pairs.len() * std::mem::size_of::<Pair>() + (self.firsts.len() + self.slots.len()) * 4
     }
 }
 
@@ -2194,7 +2253,7 @@ impl Merged {
         // Only the keys are read from now on.
         for part in &mut parts {
             part.aggs.clear();
-            part.keys.iter_mut().for_each(|key| key.map.slots = Vec::new());
+            part.keys.iter_mut().for_each(|key| (key.map.firsts, key.map.slots) = (Vec::new(), Vec::new()));
         }
         // A part without rows, or with only NULLs in a key, does not know the type of the key.
         for k in 0..plan.keys.len() {
@@ -2261,21 +2320,33 @@ impl Merged {
         self.parts[part as usize].value(slot, id as usize)
     }
 
+    fn is_integer_key(&self, slot: usize) -> bool {
+        self.parts[0].keys.get(slot).is_some_and(|key| !key.is_text && !key.is_real)
+    }
+
+    /// The counts of the groups of a share, if value number `slot` is a count.
+    #[inline]
+    fn counts(&self, slot: usize, share: u32) -> Option<&[i64]> {
+        let aggs = self.shares.get(share as usize).map_or(&self.parts[0].aggs, |share| &share.aggs);
+        match aggs.get(slot.wrapping_sub(self.parts[0].keys.len())) {
+            Some(AggState::Plain(_, VecAggCol::Count(counts))) => Some(counts),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn key_code(&self, slot: usize, gid: Gid) -> Option<i64> {
+        let (part, id) = self.first(gid);
+        self.parts[part as usize].key_code(slot, id as usize)
+    }
+
     /// `Value::sql_cmp` of two groups on one value.
     fn cmp(&self, slot: usize, a: Gid, b: Gid) -> Ordering {
-        let code = |gid| {
-            let (part, id) = self.first(gid);
-            let part = &self.parts[part as usize];
-            (&part.keys[slot], part.key_code(slot, id as usize))
-        };
+        let code = |gid| (&self.parts[self.first(gid).0 as usize].keys[slot], self.key_code(slot, gid));
         let keys = &self.parts[0].keys;
-        let agg = |(share, id): Gid| {
-            let aggs = self.shares.get(share as usize).map_or(&self.parts[0].aggs, |share| &share.aggs);
-            (aggs.get(slot.wrapping_sub(keys.len())), id as usize)
-        };
         // Without a `Value` for each count.
-        if let ((Some(AggState::Plain(_, VecAggCol::Count(x))), i), (Some(AggState::Plain(_, VecAggCol::Count(y))), j)) = (agg(a), agg(b)) {
-            return x[i].cmp(&y[j]);
+        if let (Some(x), Some(y)) = (self.counts(slot, a.0), self.counts(slot, b.0)) {
+            return x[a.1 as usize].cmp(&y[b.1 as usize]);
         }
         match keys.get(slot) {
             Some(key) if key.is_text => {
@@ -2285,7 +2356,7 @@ impl Merged {
                 };
                 text(a).cmp(&text(b))
             }
-            Some(key) if !key.is_real => code(a).1.cmp(&code(b).1),
+            Some(key) if !key.is_real => self.key_code(slot, a).cmp(&self.key_code(slot, b)),
             _ => self.value(slot, a).sql_cmp(&self.value(slot, b)),
         }
     }
@@ -2720,20 +2791,43 @@ fn output(
         .collect::<Result<Vec<_>>>()?;
 
     // Ties keep the order of the first rows, as the stable sort of the row path does.
+    let by_key = |(key, asc): &(Output, bool), a: Gid, b: Gid| {
+        let ord = match key {
+            Output::Slot(slot) | Output::Shifted(slot, _) => groups.cmp(*slot, a, b),
+            Output::Values(values) => {
+                let value = |gid: Gid| &values[gid.0 as usize][gid.1 as usize];
+                value(a).sql_cmp(value(b))
+            }
+        };
+        if *asc { ord } else { ord.reverse() }
+    };
     let by_order = |&a: &Gid, &b: &Gid| {
-        for (key, asc) in &order {
-            let ord = match key {
-                Output::Slot(slot) | Output::Shifted(slot, _) => groups.cmp(*slot, a, b),
-                Output::Values(values) => {
-                    let value = |gid: Gid| &values[gid.0 as usize][gid.1 as usize];
-                    value(a).sql_cmp(value(b))
+        let ord = order.iter().map(|key| by_key(key, a, b)).find(|ord| ord.is_ne());
+        ord.unwrap_or_else(|| groups.first(a).cmp(&groups.first(b)))
+    };
+    // Moves the groups of `gids` that come before `last` to `kept`. It compares one key of all groups
+    // at a time, so the CPU loads the keys of several groups at once.
+    let keep_before = |gids: &mut Vec<Gid>, last: Gid, kept: &mut Vec<Gid>| {
+        for key in &order {
+            let mut tied = |gid: Gid, ord: Ordering| {
+                if ord.is_lt() {
+                    kept.push(gid);
                 }
+                ord.is_eq()
             };
-            if ord.is_ne() {
-                return if *asc { ord } else { ord.reverse() };
+            match key {
+                (Output::Slot(slot) | Output::Shifted(slot, _), asc) if groups.is_integer_key(*slot) => {
+                    let last = groups.key_code(*slot, last);
+                    gids.retain(|&gid| {
+                        let ord = groups.key_code(*slot, gid).cmp(&last);
+                        tied(gid, if *asc { ord } else { ord.reverse() })
+                    });
+                }
+                _ => gids.retain(|&gid| tied(gid, by_key(key, gid, last))),
             }
         }
-        groups.first(a).cmp(&groups.first(b))
+        // The groups of a range are in the order of their first rows, so the rest is later than `last`.
+        gids.clear();
     };
     let offset = sel.offset.unwrap_or(0);
     let most = sel.limit.map_or(usize::MAX, |limit| offset.saturating_add(limit).max(1));
@@ -2746,16 +2840,37 @@ fn output(
         }
     };
     let first = |(share, ids): &(u32, std::ops::Range<usize>)| -> Result<Vec<Gid>> {
-        let (mut kept, mut last) = (Vec::new(), None);
-        for id in ids.clone() {
-            let gid = (*share, id as u32);
-            if !keep(gid)? || last.is_some_and(|last| by_order(&gid, &last).is_gt()) {
-                continue;
+        let (mut kept, mut last, mut block) = (Vec::new(), None, Vec::new());
+        // Most groups are later than `last` by a first key that is a count.
+        let counts = match order.first() {
+            Some((Output::Slot(slot) | Output::Shifted(slot, _), asc)) => groups.counts(*slot, *share).map(|counts| (counts, *asc)),
+            _ => None,
+        };
+        let mut limit = None;
+        // The first blocks are small, since `last` leaves out most groups once it is there.
+        let (mut start, mut size) = (ids.start, 64);
+        while start < ids.end {
+            let end = (start + size).min(ids.end);
+            for id in start..end {
+                let gid = (*share, id as u32);
+                let late = match (counts, limit) {
+                    (Some((counts, true)), Some(limit)) => counts[id] > limit,
+                    (Some((counts, false)), Some(limit)) => counts[id] < limit,
+                    _ => false,
+                };
+                if keep(gid)? && !late {
+                    block.push(gid);
+                }
             }
-            kept.push(gid);
+            (start, size) = (end, (size * 2).min(1024));
+            match last {
+                Some(last) => keep_before(&mut block, last, &mut kept),
+                None => kept.append(&mut block),
+            }
             if kept.len() >= most.saturating_mul(2).max(64) {
                 cut(&mut kept);
                 last = kept.get(most - 1).copied();
+                limit = counts.zip(last).map(|((counts, _), (_, id))| counts[id as usize]);
             }
         }
         cut(&mut kept);
@@ -2963,6 +3078,29 @@ mod tests {
                 for (id, &pair) in serial[level].map.pairs.iter().enumerate() {
                     assert_eq!(together[level].map.insert(pair), (id as u32, false));
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn first_pairs_get_the_numbers_of_a_hash_map() {
+        for prevs in [1, 1500, 40_000] {
+            for merged in [false, true] {
+                let (mut map, mut want) = (PairMap::default(), std::collections::HashMap::new());
+                for i in 0..60_000u64 {
+                    if merged && i == 20_000 {
+                        // Like `merge_all`, which leaves only the pairs.
+                        map = PairMap { pairs: map.pairs, ..PairMap::default() };
+                    }
+                    let n = splitmix64(i);
+                    let null = n % 5 == 0;
+                    let code = if null { 0 } else { (n >> 40) as i64 % 3 };
+                    let pair = Pair { prev: (n >> 8) as u32 % prevs, null, code };
+                    let next = want.len() as u32;
+                    let id = *want.entry((pair.prev, null, code)).or_insert(next);
+                    assert_eq!(map.insert(pair), (id, id == next), "{prevs} {merged} {i}");
+                }
+                assert_eq!(map.pairs.len(), want.len());
             }
         }
     }
