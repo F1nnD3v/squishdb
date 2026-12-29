@@ -403,26 +403,19 @@ pub(crate) fn try_join_aggregate(
         for ((side, rows), keys) in sides.iter().zip(rows).zip(&mut key_columns) {
             let (own, rest) = needed.split_at(side.columns.len());
             needed = rest;
-            let mut number = vec![NONE; side.len()];
-            let mut missing = false;
-            for &row in &rows {
-                match number.get_mut(row as usize) {
-                    Some(number) => *number = 0,
-                    None => missing = true,
-                }
+            if !own.contains(&true) {
+                columns.extend(own.iter().map(|_| None));
+                numbers.push(Vec::new());
+                continue;
             }
-            let mut used = 0;
-            for number in number.iter_mut().filter(|number| **number == 0) {
-                *number = used;
-                used += 1;
-            }
-            let mut own = side_columns(db, side, own, keys, &number, &mut held)?;
+            let (used, number, missing) = number_rows(db, rows, side.len());
+            let mut own = side_columns(db, side, own, keys, &used, &mut held)?;
             if missing {
                 // The rows without a partner share one more row.
                 own.iter_mut().flatten().for_each(ColumnVector::push_null);
             }
             columns.extend(own);
-            numbers.push(collect_in_parts(db, rows.len(), |at| number.get(rows[at] as usize).copied().unwrap_or(used)));
+            numbers.push(number);
         }
         let row_bytes: usize =
             columns.iter().flatten().map(|column| column.mem_bytes() / column.len().max(1) + 1).sum();
@@ -431,14 +424,44 @@ pub(crate) fn try_join_aggregate(
         let places = &places;
         let make = move |rows: &Range<usize>, plan: &Plan| -> ColumnBatch {
             let pick = |(at, column): (usize, &Option<ColumnVector>)| {
-                let numbers = &numbers[places[at].0][rows.clone()];
-                column.as_ref().map(|column| gather(column, numbers.iter().map(|&n| n as usize), &plan.buffers))
+                let numbers = || numbers[places[at].0][rows.clone()].iter().map(|&n| n as usize);
+                column.as_ref().map(|column| gather(column, numbers(), &plan.buffers))
             };
             ColumnBatch { row_count: rows.len(), rowids: Vec::new(), columns: columns.iter().enumerate().map(pick).collect() }
         };
         Ok(Some((batches, row_bytes * len.min(BATCH_ROWS), make)))
     })?;
     Ok(result.map(|(labels, rows)| (labels, rows, notes)))
+}
+
+/// The rows of a side that are in `rows`, and the position among them of each of `rows`. A row
+/// without a partner gets the position after the last one, and sets the third result.
+fn number_rows(db: &Database, mut rows: Vec<u32>, side_len: usize) -> (Vec<usize>, Vec<u32>, bool) {
+    let mut used: Vec<usize> = Vec::new();
+    if rows.is_sorted() && rows.last() != Some(&NONE) {
+        for row in &mut rows {
+            if used.last() != Some(&(*row as usize)) {
+                used.push(*row as usize);
+            }
+            *row = used.len() as u32 - 1;
+        }
+        return (used, rows, false);
+    }
+    let mut number = vec![NONE; side_len];
+    let mut missing = false;
+    for &row in &rows {
+        match number.get_mut(row as usize) {
+            Some(number) => *number = 0,
+            None => missing = true,
+        }
+    }
+    for (row, number) in number.iter_mut().enumerate().filter(|(_, number)| **number == 0) {
+        *number = used.len() as u32;
+        used.push(row);
+    }
+    let after = used.len() as u32;
+    let numbers = collect_in_parts(db, rows.len(), |at| number.get(rows[at] as usize).copied().unwrap_or(after));
+    (used, numbers, missing)
 }
 
 /// A join without a pair of keys compares every row with every row.
@@ -540,19 +563,17 @@ fn join(
     Ok(Some(joined))
 }
 
-/// The `needed` columns of a side, for the rows that have a number.
+/// The `needed` columns of a side, for the ascending `rows`.
 fn side_columns(
     db: &Database,
     side: &Side,
     needed: &[bool],
     keys: &mut [Option<ColumnVector>],
-    number: &[u32],
+    rows: &[usize],
     held: &mut Held,
 ) -> Result<Vec<Option<ColumnVector>>> {
-    let kept = || (0..number.len()).filter(|&row| number[row] != NONE);
     let mut columns: Vec<Option<ColumnVector>> = side.columns.iter().map(|_| None).collect();
     let mut rest = needed.to_vec();
-    let rows: Vec<usize> = kept().collect();
     for (c, key) in keys.iter_mut().enumerate() {
         if let Some(key) = key.take().filter(|_| needed[c]) {
             rest[c] = false;
@@ -561,7 +582,7 @@ fn side_columns(
     }
     let read = match side.input {
         _ if !rest.contains(&true) => return Ok(columns),
-        Input::Scan(scan) => scan.columns(db, &rest, &rows)?,
+        Input::Scan(scan) => scan.columns(db, &rest, rows)?,
         Input::Rows(values) => (side.columns.iter().enumerate())
             .map(|(c, column)| {
                 let values = || rows.iter().map(|&row| values[row][c].clone()).collect();
