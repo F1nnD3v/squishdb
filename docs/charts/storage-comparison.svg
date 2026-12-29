@@ -93,5 +93,5 @@
   <text class="val" x="410.8" y="425">7.85 MB</text>
   <rect class="bar-squish-orig" x="195" y="430" width="208.4" height="11" rx="2" />
   <text class="val-sq" x="409.9" y="439">7.81 MB (+0.58 B/row)</text>
-  <text class="sub" x="24" y="488">Measured at commit 37627c0, after v0.6.0-alpha.2.</text>
+  <text class="sub" x="24" y="488">Measured at commit bc5a0ea, after v0.6.0-alpha.3.</text>
 </svg>
