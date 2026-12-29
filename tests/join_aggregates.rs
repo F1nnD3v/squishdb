@@ -290,24 +290,31 @@ fn left_joins_match_rows() {
 fn a_join_respects_the_memory_limit() {
     let (mut db, _file) = open("memory", 4);
     tables(&mut db);
-    let sql = "SELECT u, COUNT(*), MAX(label) FROM f JOIN two ON two.y = f.b GROUP BY u ORDER BY u";
-    assert!(is_columnar(&mut db, sql));
-    let want = format!("{:?}", run(&mut db, sql).unwrap());
-    let (mut fits, mut fails) = (0, 0);
-    for kib in (64..4096).step_by(64) {
-        db.set_memory_limit(Some(kib << 10));
-        match run(&mut db, sql) {
-            Ok(got) => {
-                assert_eq!(format!("{got:?}"), want);
-                fits += 1;
-            }
-            Err(err) => {
-                assert!(err.contains("memory_limit"), "{err}");
-                fails += 1;
+    for sql in [
+        "SELECT u, COUNT(*), MAX(label) FROM f JOIN two ON two.y = f.b GROUP BY u ORDER BY u",
+        // `one` has one row for each key.
+        "SELECT COUNT(*), SUM(price), SUM(r) FROM f JOIN one ON f.a = one.id",
+        "SELECT COUNT(*), COUNT(price) FROM f LEFT JOIN one ON f.a = one.id",
+    ] {
+        db.set_memory_limit(None);
+        assert!(is_columnar(&mut db, sql));
+        let want = format!("{:?}", run(&mut db, sql).unwrap());
+        let (mut fits, mut fails) = (0, 0);
+        for kib in (4..64).step_by(4).chain((64..4096).step_by(64)) {
+            db.set_memory_limit(Some(kib << 10));
+            match run(&mut db, sql) {
+                Ok(got) => {
+                    assert_eq!(format!("{got:?}"), want);
+                    fits += 1;
+                }
+                Err(err) => {
+                    assert!(err.contains("memory_limit"), "{err}");
+                    fails += 1;
+                }
             }
         }
+        assert!(fits > 5 && fails > 0, "{fits} {fails} {sql}");
     }
-    assert!(fits > 5 && fails > 0, "{fits} {fails}");
     // Every row pairs with every row.
     db.set_memory_limit(Some(8 << 20));
     db.execute("UPDATE f SET late = 1; ").unwrap();
@@ -369,5 +376,119 @@ fn tables_of_few_pages_match_rows() {
             }
         }
         db.execute("ROLLBACK").unwrap();
+    }
+}
+
+/// `few` has one row for each key unless a case repeats one, so a key is a position in the hash
+/// table. `many` looks up keys around the ends of that table, and wraps past an end of INTEGER.
+#[test]
+fn keys_around_the_ends_of_the_hash_table_match_rows() {
+    // First key of `few`, distance between two keys, number of keys, and one more key.
+    let cases: [(i64, i64, i64, Option<i64>); 9] = [
+        (100, 1, 50, None),
+        (100, 1, 50, Some(120)),
+        // The range is above 4 times the rows, and below or above the number of lookups.
+        (-40, 9, 60, None),
+        (-40, 100, 60, None),
+        (i64::MIN, 1, 40, None),
+        (i64::MAX - 39, 1, 40, None),
+        (i64::MAX, 0, 1, None),
+        (i64::MIN, 0, 1, Some(i64::MAX)),
+        (0, 7, 45, Some(3)),
+    ];
+    for workers in [1, 4] {
+        for (n, &(first, step, len, more)) in cases.iter().enumerate() {
+            let (mut db, _file) = open(&format!("ends_{n}"), workers);
+            db.execute(
+                "CREATE TABLE many (id INTEGER, k INTEGER, r REAL);
+                 CREATE TABLE few (k INTEGER, name TEXT, w REAL);",
+            )
+            .unwrap();
+            let last = first + step * (len - 1);
+            let key = |i: i64| match i % 16 {
+                0 => first.wrapping_sub(1),
+                1 => last.wrapping_add(1),
+                2 => i64::MIN,
+                3 => i64::MAX,
+                _ => first.wrapping_add(i * 7919 % (step * len + 5)),
+            };
+            // The first pages have no NULL.
+            let many = |i: i64| {
+                let k = if i > 3000 && i % 13 == 0 { Value::Null } else { Value::Integer(key(i)) };
+                vec![Value::Integer(i), k, Value::Real(0.1 * i as f64)]
+            };
+            db.bulk_insert("many", (0..6000).map(many).collect()).unwrap();
+            // The rows of `few` are not in the order of the key.
+            let keys = (0..len).map(|i| first + step * (len - 1 - i)).chain(more);
+            let few = |(i, k): (usize, i64)| {
+                vec![Value::Integer(k), Value::Text(format!("name {}", i % 7)), Value::Real(i as f64 / 3.0)]
+            };
+            db.bulk_insert("few", keys.enumerate().map(few).collect()).unwrap();
+
+            for change in [
+                "",
+                "INSERT INTO few VALUES (NULL, 'none', 0.5)",
+                "DELETE FROM many WHERE id BETWEEN 200 AND 330 OR id = 5000; INSERT INTO many VALUES (9000, 107, 0.3), (9001, NULL, 0.7)",
+            ] {
+                db.execute(change).unwrap();
+                let mut filled = 0;
+                for join in ["many JOIN few ON many.k = few.k", "few LEFT JOIN many ON few.k = many.k", "many LEFT JOIN few ON many.k = few.k"] {
+                    for sql in [
+                        format!("SELECT COUNT(*) FROM {join}"),
+                        format!("SELECT COUNT(*), SUM(many.r), SUM(many.id) FROM {join}"),
+                        format!("SELECT COUNT(few.k), SUM(few.w), MIN(few.name) FROM {join}"),
+                        format!("SELECT few.name, COUNT(*), SUM(many.r * few.w), MAX(many.k) FROM {join} WHERE many.id > 70 GROUP BY few.name"),
+                    ] {
+                        assert!(is_columnar(&mut db, &sql), "{sql}");
+                        filled += check(&mut db, &sql).unwrap();
+                    }
+                }
+                assert!(filled > 9, "case {n}");
+            }
+        }
+    }
+}
+
+/// An empty side, and an INTEGER key against a REAL one, which the hash table over columns does not
+/// take. The reference joins subqueries, which are finished rows.
+#[test]
+fn empty_sides_and_real_keys_match_rows() {
+    for workers in [1, 4] {
+        let (mut db, _file) = open("empty_real", workers);
+        db.execute("CREATE TABLE a (id INTEGER, k INTEGER, r REAL); CREATE TABLE b (k INTEGER, r REAL, t TEXT)").unwrap();
+        let null = |i: i64, every: i64, v: Value| if i % every == 0 { Value::Null } else { v };
+        let big = 1i64 << 53;
+        let a = |i: i64| {
+            let k = [i % 90, big, big + 1, -(i % 9)][if i % 40 < 37 { 0 } else { i as usize % 40 - 36 }];
+            vec![Value::Integer(i), null(i, 11, Value::Integer(k)), null(i, 13, Value::Real((i % 90) as f64 / 2.0))]
+        };
+        let b = |i: i64| {
+            let r = [i as f64, i as f64 + 0.5, big as f64, -0.0, f64::NAN][if i < 80 { 0 } else { i as usize % 5 }];
+            vec![null(i, 10, Value::Integer(i)), null(i, 7, Value::Real(r)), Value::Text(format!("t{}", i % 5))]
+        };
+        db.bulk_insert("a", (0..900).map(a).collect()).unwrap();
+        db.bulk_insert("b", (0..100).map(b).collect()).unwrap();
+        // Pages, an empty `b`, a `b` that is only buffered, and an empty `a`.
+        for (n, stage) in ["", "DELETE FROM b", "INSERT INTO b VALUES (3, 4.0, 'x'), (NULL, NULL, 'y')", "DELETE FROM a"].iter().enumerate() {
+            db.execute(stage).unwrap();
+            let mut filled = 0;
+            for join in ["JOIN", "LEFT JOIN"] {
+                for (left, right) in [("a", "b"), ("b", "a")] {
+                    for on in ["a.k = b.k", "a.k = b.r", "a.r = b.k", "a.r = b.r", "a.k = b.k AND a.r = b.r"] {
+                        for items in ["COUNT(*)", "COUNT(a.id), COUNT(b.t), SUM(a.id), MIN(b.t), MAX(b.r)", "*"] {
+                            let order = if items == "*" { " ORDER BY a.id, b.t, b.k, b.r" } else { "" };
+                            let sql = format!("SELECT {items} FROM {left} {join} {right} ON {on}{order}");
+                            let reference = format!(
+                                "SELECT {items} FROM (SELECT * FROM {left}) AS {left} {join} (SELECT * FROM {right}) AS {right} ON {on}{order}"
+                            );
+                            let (got, want) = (run(&mut db, &sql).unwrap(), run(&mut db, &reference).unwrap());
+                            assert_eq!(format!("{got:?}"), format!("{want:?}"), "stage {n}: {sql}");
+                            filled += usize::from(items == "*" && !got.1.is_empty());
+                        }
+                    }
+                }
+            }
+            assert!(filled >= [18, 5, 5, 5][n], "stage {n}: {filled}");
+        }
     }
 }
