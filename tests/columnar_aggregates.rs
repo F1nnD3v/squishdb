@@ -1752,3 +1752,47 @@ fn joined_conditions_keep_the_rows_of_the_row_path() {
         assert!(!check(&mut db, &sum(&format!("a <= b AND {fails}"))));
     }
 }
+
+/// Integer keys in small and large ranges, up to the ends of the type, on the typed path. The values
+/// are halves, so no sum rounds.
+#[test]
+fn integer_keys_of_any_range_group_like_the_row_path() {
+    for workers in [1, 4] {
+        let file = TempDb::new("ranges");
+        let mut db = file.open(400, workers);
+        db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, few INTEGER, gap INTEGER, low INTEGER, high INTEGER, ends INTEGER, v INTEGER, h REAL, n INTEGER)").unwrap();
+        let row = |id: i64| {
+            let n = id * 7919 % 10_007;
+            // The range of `gap` is just below and just above a quarter of a page.
+            let gap = if id % 400 == 0 { 98 + id / 400 % 4 } else { n % 90 };
+            let or_null = |null: bool, v: Value| if null { Value::Null } else { v };
+            vec![
+                Value::Integer(id),
+                or_null(id / 400 == 3 && n % 5 == 0, Value::Integer(n % 5 * (n % 3) - 4)),
+                // The first key of a page is not the one of the page before.
+                Value::Integer(gap + id / 400 * 10),
+                Value::Integer(i64::MIN + n % 7),
+                Value::Integer(i64::MAX - n % 7),
+                Value::Integer([i64::MIN, 0, i64::MAX][n as usize % 3]),
+                Value::Integer(n - 5000),
+                or_null(id / 400 == 5 && n % 4 == 0, Value::Real(n as f64 / 2.0)),
+                or_null(n % 6 == 0, Value::Integer(n)),
+            ]
+        };
+        db.bulk_insert("t", (0..6003).map(row).collect()).unwrap();
+        let compare = |db: &mut Database| {
+            for key in ["few", "gap", "low", "high", "ends", "id"] {
+                for filter in ["", "WHERE v > 0", "WHERE v = 17", "WHERE id >= 5990", "WHERE v > 90000"] {
+                    let sql = format!("SELECT {key}, COUNT(*), COUNT(n), COUNT(h), SUM(v), AVG(h), AVG(v), SUM(h), MIN(v) FROM t {filter} GROUP BY {key} ORDER BY {key}");
+                    assert!(plan(db, &sql).contains("VECTORIZED COLUMNAR SCAN"), "{sql}");
+                    let want = rows(db, &sql.replace("FROM t", "FROM (SELECT * FROM t) AS t"));
+                    assert!(same(&rows(db, &sql), &want), "{sql}");
+                }
+            }
+        };
+        compare(&mut db);
+        db.execute("DELETE FROM t WHERE id BETWEEN 700 AND 1300 OR id IN (0, 399, 400)").unwrap();
+        db.execute("INSERT INTO t VALUES (9000, 77, 3, 0, 0, 5, 17, 0.5, 1), (9001, NULL, 3, 0, 0, 5, 17, NULL, NULL)").unwrap();
+        compare(&mut db);
+    }
+}
