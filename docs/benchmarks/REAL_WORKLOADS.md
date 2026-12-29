@@ -11,30 +11,30 @@ nycflights13 0.0.3, flights table. Real data. Every flight that left New York Ci
 python3 benchmarks/real_world.py --preset flights
 ```
 
-- Code: [37627c01fd63a355b9a1889d034dcb5d2c9997d5](https://github.com/F1nnD3v/squishdb/tree/37627c01fd63a355b9a1889d034dcb5d2c9997d5). Raw output: [real_flights_results.json](real_flights_results.json).
-- Machine: AMD EPYC 7763 64-Core Processor, 4 logical cores, Linux-7.0.0-1024-azure-x86_64-with-glibc2.43, 2026-12-27T20:49:13+00:00.
+- Code: [bc5a0eaf735bff14b0fdd7fbefd9f36991a9dac7](https://github.com/F1nnD3v/squishdb/tree/bc5a0eaf735bff14b0fdd7fbefd9f36991a9dac7). Raw output: [real_flights_results.json](real_flights_results.json).
+- Machine: AMD EPYC 7763 64-Core Processor, 4 logical cores, Linux-7.0.0-1024-azure-x86_64-with-glibc2.43, 2026-12-29T20:56:18+00:00.
 - Licence: CC0
 - Schema: Timestamps are INTEGER epochs in seconds. The run fails if that loses precision. time_hour is the column ts. Integers, booleans and dates (days since 1970-01-01) are INTEGER, floats and decimals are REAL, text is TEXT.
-- Source: https://files.pythonhosted.org/packages/a1/6a/ce6fe2de399a54e1fc4c4b60c61987854974b936bab6d0f6444bc76939db/nycflights13-0.0.3.tar.gz, published 2020-03-05, downloaded 2026-12-27, 8,717,407 bytes, SHA-256 `d9ef2f5cf1bebca7e30b4daf69dcd7a8fd71f25b7196f5dc489879ad7e3e8a37`.
+- Source: https://files.pythonhosted.org/packages/a1/6a/ce6fe2de399a54e1fc4c4b60c61987854974b936bab6d0f6444bc76939db/nycflights13-0.0.3.tar.gz, published 2020-03-05, downloaded 2026-12-29, 8,717,407 bytes, SHA-256 `d9ef2f5cf1bebca7e30b4daf69dcd7a8fd71f25b7196f5dc489879ad7e3e8a37`.
 
 | Storage | Bytes | SquishDB is | Load, median | Load, peak memory |
 |---|---:|---:|---:|---:|
 | SQLite | 22,159,360 | 4.80x smaller | 0.68 s | 165 MiB |
 | DuckDB | 8,925,184 | 1.93x smaller | 0.33 s | 154 MiB |
 | Parquet (DuckDB) | 5,116,640 | 1.11x smaller | 0.16 s | n/a |
-| SquishDB | 4,614,295 |  | 0.72 s | 67 MiB |
+| SquishDB | 4,614,295 |  | 0.73 s | 67 MiB |
 
 200 samples per query and engine.
 
 | Query | Kind | SQLite | DuckDB | Parquet (DuckDB) | SquishDB | SquishDB peak memory |
 |---|---|---:|---:|---:|---:|---:|
-| full scan aggregate | full scan | 40.07 | **1.26** | 4.63 | 2.42 | 31 MiB |
-| time range, 1/12 of the rows, >= AND <= | filter | 34.17 | 1.37 | 3.81 | **0.74** | 30 MiB |
-| the same time range, BETWEEN | filter | 32.34 | 1.36 | 3.82 | **0.74** | 30 MiB |
-| GROUP BY carrier | grouped aggregate | 135.07 | **2.18** | 6.08 | 2.42 | 31 MiB |
-| GROUP BY tailnum | grouped aggregate | 232.22 | **3.98** | 8.64 | 6.02 | 35 MiB |
-| 86400 s time buckets | time bucket | 132.54 | **4.74** | 9.98 | 5.33 | 31 MiB |
-| text equality on dest | filter | 27.64 | **1.47** | 4.19 | 2.25 | 31 MiB |
+| full scan aggregate | full scan | 39.75 | **1.28** | 4.62 | 2.05 | 31 MiB |
+| time range, 1/12 of the rows, >= AND <= | filter | 34.53 | 1.40 | 3.85 | **0.55** | 30 MiB |
+| the same time range, BETWEEN | filter | 32.87 | 1.39 | 3.79 | **0.55** | 30 MiB |
+| GROUP BY carrier | grouped aggregate | 136.39 | 2.20 | 6.11 | **1.99** | 31 MiB |
+| GROUP BY tailnum | grouped aggregate | 234.16 | **4.05** | 8.78 | 5.68 | 34 MiB |
+| 86400 s time buckets | time bucket | 134.23 | 4.77 | 10.08 | **4.46** | 31 MiB |
+| text equality on dest | filter | 28.37 | 1.49 | 4.22 | **1.25** | 31 MiB |
 
 ## nyc-taxi
 
@@ -44,30 +44,30 @@ NYC TLC yellow taxi trip records, January 2024. Real data. Every row of the file
 python3 benchmarks/real_world.py --preset nyc-taxi
 ```
 
-- Code: [37627c01fd63a355b9a1889d034dcb5d2c9997d5](https://github.com/F1nnD3v/squishdb/tree/37627c01fd63a355b9a1889d034dcb5d2c9997d5). Raw output: [real_nyc-taxi_results.json](real_nyc-taxi_results.json).
-- Machine: AMD EPYC 7763 64-Core Processor, 4 logical cores, Linux-7.0.0-1024-azure-x86_64-with-glibc2.43, 2026-12-27T20:49:19+00:00.
+- Code: [bc5a0eaf735bff14b0fdd7fbefd9f36991a9dac7](https://github.com/F1nnD3v/squishdb/tree/bc5a0eaf735bff14b0fdd7fbefd9f36991a9dac7). Raw output: [real_nyc-taxi_results.json](real_nyc-taxi_results.json).
+- Machine: Intel(R) Xeon(R) 6975P-C, 4 logical cores, Linux-7.0.0-1021-aws-x86_64-with-glibc2.43, 2026-12-29T20:56:23+00:00.
 - Licence: NYC.gov terms of use, no separate data licence. The TLC does not guarantee accuracy or completeness.
 - Schema: Timestamps are INTEGER epochs in seconds. The run fails if that loses precision. tpep_pickup_datetime is the column ts. Integers, booleans and dates (days since 1970-01-01) are INTEGER, floats and decimals are REAL, text is TEXT.
-- Source: https://d37ci6vzurychx.cloudfront.net/trip-data/yellow_tripdata_2024-01.parquet, published 2024-03-21, downloaded 2026-12-27, 49,961,641 bytes, SHA-256 `c4d59da7bbc8abaeeeb1727947ee93d9891a71acb42854bd80db1571b2030510`.
+- Source: https://d37ci6vzurychx.cloudfront.net/trip-data/yellow_tripdata_2024-01.parquet, published 2024-03-21, downloaded 2026-12-29, 49,961,641 bytes, SHA-256 `c4d59da7bbc8abaeeeb1727947ee93d9891a71acb42854bd80db1571b2030510`.
 
 | Storage | Bytes | SquishDB is | Load, median | Load, peak memory |
 |---|---:|---:|---:|---:|
-| SQLite | 258,113,536 | 7.64x smaller | 7.16 s | 207 MiB |
-| DuckDB | 69,480,448 | 2.06x smaller | 0.94 s | 570 MiB |
-| Parquet (DuckDB) | 37,818,623 | 1.12x smaller | 2.54 s | n/a |
-| SquishDB | 33,767,085 |  | 4.59 s | 87 MiB |
+| SQLite | 258,113,536 | 7.64x smaller | 5.59 s | 207 MiB |
+| DuckDB | 69,480,448 | 2.06x smaller | 0.76 s | 537 MiB |
+| Parquet (DuckDB) | 37,818,623 | 1.12x smaller | 2.12 s | n/a |
+| SquishDB | 33,767,085 |  | 3.36 s | 87 MiB |
 
 20 samples per query and engine.
 
 | Query | Kind | SQLite | DuckDB | Parquet (DuckDB) | SquishDB | SquishDB peak memory |
 |---|---|---:|---:|---:|---:|---:|
-| full scan aggregate | full scan | 346.23 | **5.37** | 15.20 | 5.44 | 38 MiB |
-| time range, 1/12 of the rows, >= AND <= | filter | 321.88 | 2.07 | 27.89 | **1.20** | 32 MiB |
-| the same time range, BETWEEN | filter | 308.55 | 2.05 | 28.40 | **1.20** | 32 MiB |
-| GROUP BY payment_type | grouped aggregate | 1,095.33 | **7.33** | 25.88 | 13.98 | 35 MiB |
-| GROUP BY PULocationID | grouped aggregate | 1,345.64 | **11.81** | 23.55 | 14.38 | 37 MiB |
-| 3600 s time buckets | time bucket | 1,410.86 | 19.84 | 55.52 | **10.97** | 41 MiB |
-| text equality on store_and_fwd_flag | filter | 215.89 | **5.24** | 10.40 | 8.42 | 35 MiB |
+| full scan aggregate | full scan | 223.50 | **3.67** | 10.74 | 4.17 | 38 MiB |
+| time range, 1/12 of the rows, >= AND <= | filter | 217.80 | 1.62 | 20.59 | **1.07** | 32 MiB |
+| the same time range, BETWEEN | filter | 208.22 | 1.64 | 20.85 | **1.07** | 32 MiB |
+| GROUP BY payment_type | grouped aggregate | 710.96 | **4.92** | 17.45 | 7.19 | 35 MiB |
+| GROUP BY PULocationID | grouped aggregate | 928.89 | 7.76 | 15.82 | **6.23** | 37 MiB |
+| 3600 s time buckets | time bucket | 948.71 | 13.06 | 38.87 | **7.57** | 41 MiB |
+| text equality on store_and_fwd_flag | filter | 144.47 | 3.22 | 7.10 | **2.50** | 35 MiB |
 
 ## gharchive
 
@@ -77,31 +77,31 @@ GitHub Archive, 2024-01-15 from 12:00 UTC. Real data. Every public event from th
 python3 benchmarks/real_world.py --preset gharchive
 ```
 
-- Code: [37627c01fd63a355b9a1889d034dcb5d2c9997d5](https://github.com/F1nnD3v/squishdb/tree/37627c01fd63a355b9a1889d034dcb5d2c9997d5). Raw output: [real_gharchive_results.json](real_gharchive_results.json).
-- Machine: AMD EPYC 9V74 80-Core Processor, 4 logical cores, Linux-7.0.0-1024-azure-x86_64-with-glibc2.43, 2026-12-27T20:49:09+00:00.
+- Code: [bc5a0eaf735bff14b0fdd7fbefd9f36991a9dac7](https://github.com/F1nnD3v/squishdb/tree/bc5a0eaf735bff14b0fdd7fbefd9f36991a9dac7). Raw output: [real_gharchive_results.json](real_gharchive_results.json).
+- Machine: AMD EPYC 9V74 80-Core Processor, 4 logical cores, Linux-7.0.0-1024-azure-x86_64-with-glibc2.43, 2026-12-29T20:56:05+00:00.
 - Licence: No licence for the event data. GitHub's terms cover it. The CC BY 4.0 and MIT licences of GH Archive cover its website and code.
 - Schema: created_at is the column ts, an INTEGER epoch in seconds. The table has 10 fields of the JSON events. It leaves out user names, commit messages and e-mail addresses. Integers, booleans and dates (days since 1970-01-01) are INTEGER, floats and decimals are REAL, text is TEXT.
-- Source: https://data.gharchive.org/2024-01-15-12.json.gz, published 2024-01-15, downloaded 2026-12-27, 123,277,778 bytes, SHA-256 `0212afd8187544d465fe87a51668c54a91a2a2b3ebe925635c0635daa58ba143`.
+- Source: https://data.gharchive.org/2024-01-15-12.json.gz, published 2024-01-15, downloaded 2026-12-29, 123,277,778 bytes, SHA-256 `0212afd8187544d465fe87a51668c54a91a2a2b3ebe925635c0635daa58ba143`.
 
 | Storage | Bytes | SquishDB is | Load, median | Load, peak memory |
 |---|---:|---:|---:|---:|
-| SQLite | 20,918,272 | 4.15x smaller | 0.73 s | 193 MiB |
-| DuckDB | 7,876,608 | 1.56x smaller | 0.30 s | 133 MiB |
-| Parquet (DuckDB) | 5,161,241 | 1.02x smaller | 0.29 s | n/a |
-| SquishDB | 5,038,505 |  | 0.50 s | 61 MiB |
+| SQLite | 20,918,272 | 4.15x smaller | 0.63 s | 190 MiB |
+| DuckDB | 7,876,608 | 1.56x smaller | 0.26 s | 137 MiB |
+| Parquet (DuckDB) | 5,161,241 | 1.02x smaller | 0.25 s | n/a |
+| SquishDB | 5,038,505 |  | 0.40 s | 61 MiB |
 
 50 samples per query and engine.
 
 | Query | Kind | SQLite | DuckDB | Parquet (DuckDB) | SquishDB | SquishDB peak memory |
 |---|---|---:|---:|---:|---:|---:|
-| count events and actors | full scan | 95.75 | **4.17** | 10.84 | 5.17 | 38 MiB |
-| sum of pushed commits | filter | 28.04 | **2.00** | 4.80 | 2.36 | 31 MiB |
-| repository name search | filter | 32.91 | 9.04 | 35.07 | **6.01** | 40 MiB |
-| events by type | grouped aggregate | 175.63 | **10.89** | 22.96 | 11.14 | 45 MiB |
-| pull request and issue actions | grouped aggregate | 30.18 | 2.25 | 4.84 | **1.80** | 30 MiB |
-| top repositories by events | grouped aggregate | 139.63 | **13.32** | 33.03 | 16.30 | 60 MiB |
-| top repositories by stars | grouped aggregate | 21.07 | 6.11 | 13.78 | **2.48** | 42 MiB |
-| events per minute | time bucket | 85.23 | 2.20 | 4.34 | **1.87** | 31 MiB |
+| count events and actors | full scan | 80.94 | **3.51** | 8.82 | 4.39 | 38 MiB |
+| sum of pushed commits | filter | 24.04 | 1.71 | 4.05 | **1.37** | 31 MiB |
+| repository name search | filter | 30.54 | 8.43 | 30.82 | **5.27** | 40 MiB |
+| events by type | grouped aggregate | 156.17 | **9.21** | 19.04 | 9.78 | 46 MiB |
+| pull request and issue actions | grouped aggregate | 26.36 | 2.00 | 4.16 | **0.90** | 30 MiB |
+| top repositories by events | grouped aggregate | 125.90 | **11.77** | 28.96 | 13.53 | 62 MiB |
+| top repositories by stars | grouped aggregate | 18.95 | 5.26 | 12.18 | **1.79** | 42 MiB |
+| events per minute | time bucket | 74.23 | 1.86 | 3.74 | **1.62** | 31 MiB |
 
 ## clickbench
 
@@ -113,65 +113,65 @@ Derived from ClickBench and not a ClickBench result. It uses a part of the data,
 python3 benchmarks/real_world.py --preset clickbench
 ```
 
-- Code: [37627c01fd63a355b9a1889d034dcb5d2c9997d5](https://github.com/F1nnD3v/squishdb/tree/37627c01fd63a355b9a1889d034dcb5d2c9997d5). Raw output: [real_clickbench_results.json](real_clickbench_results.json).
-- Machine: AMD EPYC 9V74 80-Core Processor, 4 logical cores, Linux-7.0.0-1024-azure-x86_64-with-glibc2.43, 2026-12-27T20:49:04+00:00.
+- Code: [bc5a0eaf735bff14b0fdd7fbefd9f36991a9dac7](https://github.com/F1nnD3v/squishdb/tree/bc5a0eaf735bff14b0fdd7fbefd9f36991a9dac7). Raw output: [real_clickbench_results.json](real_clickbench_results.json).
+- Machine: AMD EPYC 9V74 80-Core Processor, 4 logical cores, Linux-7.0.0-1024-azure-x86_64-with-glibc2.43, 2026-12-29T20:56:09+00:00.
 - Licence: CC BY-NC-SA 4.0 (the licence of the ClickBench repository)
 - Schema: EventTime stays in seconds and EventDate in days. The BYTE_ARRAY columns are UTF-8 TEXT. Integers, booleans and dates (days since 1970-01-01) are INTEGER, floats and decimals are REAL, text is TEXT.
-- Source: https://datasets.clickhouse.com/hits_compatible/athena_partitioned/hits_0.parquet, published 2022-07-03, downloaded 2026-12-27, 122,446,530 bytes, SHA-256 `fa134fe101e68324e0de851146fda69624f5cbb707d387141d1c2a88a219a16d`.
-- Source: https://raw.githubusercontent.com/ClickHouse/ClickBench/b5b34de45f98d216153494eea07b1620b5c343c2/duckdb/queries.sql, published 2022-11-15, downloaded 2026-12-27, 8,272 bytes, SHA-256 `274ffe1c4f83baad2fc177bbb6773bbdab0db779faeb2970de8cc531292a5dc6`.
+- Source: https://datasets.clickhouse.com/hits_compatible/athena_partitioned/hits_0.parquet, published 2022-07-03, downloaded 2026-12-29, 122,446,530 bytes, SHA-256 `fa134fe101e68324e0de851146fda69624f5cbb707d387141d1c2a88a219a16d`.
+- Source: https://raw.githubusercontent.com/ClickHouse/ClickBench/b5b34de45f98d216153494eea07b1620b5c343c2/duckdb/queries.sql, published 2022-11-15, downloaded 2026-12-29, 8,272 bytes, SHA-256 `274ffe1c4f83baad2fc177bbb6773bbdab0db779faeb2970de8cc531292a5dc6`.
 
 | Storage | Bytes | SquishDB is | Load, median | Load, peak memory |
 |---|---:|---:|---:|---:|
-| SQLite | 645,455,872 | 10.22x smaller | 17.51 s | 451 MiB |
-| DuckDB | 153,890,816 | 2.44x smaller | 3.33 s | 1,374 MiB |
-| Parquet (DuckDB) | 73,635,883 | 1.17x smaller | 4.35 s | n/a |
-| SquishDB | 63,156,827 |  | 12.82 s | 309 MiB |
+| SQLite | 645,455,872 | 10.22x smaller | 16.51 s | 444 MiB |
+| DuckDB | 153,890,816 | 2.44x smaller | 3.58 s | 1,385 MiB |
+| Parquet (DuckDB) | 73,635,883 | 1.17x smaller | 4.62 s | n/a |
+| SquishDB | 63,156,827 |  | 13.36 s | 309 MiB |
 
 9 samples per query and engine.
 
 | Query | Kind | SQLite | DuckDB | Parquet (DuckDB) | SquishDB | SquishDB peak memory |
 |---|---|---:|---:|---:|---:|---:|
-| Q1 | full scan | 178.15 | 0.40 | 1.51 | **0.01** | 32 MiB |
-| Q2 | filter | 284.64 | 0.67 | 3.10 | **0.60** | 33 MiB |
-| Q3 | full scan | 317.47 | 1.31 | 6.17 | **0.96** | 33 MiB |
-| Q4 | full scan | 237.07 | **1.44** | 5.08 | 1.64 | 33 MiB |
-| Q5 | full scan | 306.46 | **4.72** | 9.85 | 4.79 | 42 MiB |
-| Q6 | full scan | 506.95 | **2.66** | 8.59 | 4.57 | 40 MiB |
-| Q7 | full scan | 252.09 | **0.47** | 1.62 | 0.49 | 32 MiB |
-| Q8 | grouped aggregate | 285.80 | 1.05 | 3.51 | **0.64** | 33 MiB |
-| Q9 | grouped aggregate | 467.35 | **6.28** | 13.48 | 6.91 | 44 MiB |
-| Q10 | grouped aggregate | 628.97 | 11.50 | 22.70 | **9.79** | 46 MiB |
-| Q11 | grouped aggregate | 285.44 | 2.70 | 6.77 | **2.34** | 35 MiB |
-| Q12 | grouped aggregate | 288.17 | 3.06 | 7.69 | **2.48** | 36 MiB |
-| Q13 | grouped aggregate | 321.82 | **3.80** | 9.61 | 5.02 | 38 MiB |
-| Q14 | grouped aggregate | 325.73 | **5.43** | 12.39 | 7.87 | 44 MiB |
-| Q15 | grouped aggregate | 336.41 | **4.48** | 11.21 | 5.02 | 40 MiB |
-| Q16 | grouped aggregate | 382.73 | 5.72 | 11.10 | **4.98** | 43 MiB |
-| Q17 | grouped aggregate | 564.65 | **10.04** | 18.35 | 11.90 | 51 MiB |
-| Q18 | grouped aggregate | 425.87 | **10.17** | 18.68 | 12.11 | 50 MiB |
-| Q19 | grouped aggregate | 700.65 | **23.12** | 38.62 | 42.10 | 89 MiB |
-| Q20 | filter | 226.09 | 0.47 | 2.41 | **0.17** | 32 MiB |
-| Q21 | filter | 283.42 | 55.31 | 127.55 | **20.48** | 60 MiB |
-| Q22 | grouped aggregate | 284.19 | 45.46 | 54.89 | **21.66** | 63 MiB |
-| Q23 | grouped aggregate | 256.15 | 122.67 | 210.25 | **42.59** | 88 MiB |
-| Q24 | filter | 286.38 | 65.78 | 200.07 | **31.32** | 130 MiB |
-| Q25 | filter | 294.02 | **2.68** | 10.60 | 4.63 | 36 MiB |
-| Q26 | filter | 295.92 | **2.31** | 7.37 | 3.24 | 34 MiB |
-| Q27 | filter | 292.79 | **2.62** | 9.88 | 4.35 | 36 MiB |
-| Q30 | full scan | 2,306.19 | 7.70 | 10.71 | **2.13** | 34 MiB |
-| Q31 | grouped aggregate | 324.09 | **4.87** | 14.21 | 6.05 | 40 MiB |
-| Q32 | grouped aggregate | 326.73 | **6.48** | 17.86 | 9.65 | 59 MiB |
-| Q33 | grouped aggregate | 840.04 | **38.15** | 66.03 | 84.74 | 211 MiB |
-| Q34 | grouped aggregate | 829.46 | **31.07** | 88.84 | 57.19 | 182 MiB |
-| Q35 | grouped aggregate | 1,101.56 | **36.12** | 88.48 | 57.39 | 191 MiB |
-| Q36 | grouped aggregate | 593.35 | 6.06 | 11.53 | **4.97** | 41 MiB |
-| Q37 | grouped aggregate | 534.98 | **19.78** | 72.53 | 30.32 | 112 MiB |
-| Q38 | grouped aggregate | 428.95 | **5.19** | 53.99 | 7.73 | 47 MiB |
-| Q39 | grouped aggregate | 289.96 | 10.17 | 37.54 | **6.68** | 62 MiB |
-| Q40 | grouped aggregate | 995.17 | **45.36** | 176.06 | 80.97 | 167 MiB |
-| Q41 | grouped aggregate | 322.91 | **3.40** | 15.32 | 3.45 | 46 MiB |
-| Q42 | grouped aggregate | 332.63 | **3.03** | 13.12 | 4.46 | 42 MiB |
-| Q43 | time bucket | 365.01 | **3.51** | 12.08 | 8.06 | 38 MiB |
+| Q1 | full scan | 194.95 | 0.43 | 1.62 | **0.01** | 32 MiB |
+| Q2 | filter | 307.07 | 0.71 | 3.32 | **0.60** | 33 MiB |
+| Q3 | full scan | 347.79 | 1.30 | 6.28 | **1.15** | 33 MiB |
+| Q4 | full scan | 263.31 | **1.58** | 5.12 | 1.78 | 33 MiB |
+| Q5 | full scan | 327.96 | **4.59** | 9.94 | 5.04 | 43 MiB |
+| Q6 | full scan | 535.59 | **2.74** | 9.13 | 4.57 | 39 MiB |
+| Q7 | full scan | 262.37 | **0.48** | 1.65 | 0.60 | 32 MiB |
+| Q8 | grouped aggregate | 295.59 | 1.03 | 3.38 | **0.64** | 32 MiB |
+| Q9 | grouped aggregate | 480.44 | **6.33** | 12.97 | 7.18 | 44 MiB |
+| Q10 | grouped aggregate | 643.23 | 11.20 | 23.58 | **9.60** | 45 MiB |
+| Q11 | grouped aggregate | 294.99 | 2.71 | 6.80 | **2.24** | 34 MiB |
+| Q12 | grouped aggregate | 307.79 | 3.34 | 7.81 | **2.54** | 35 MiB |
+| Q13 | grouped aggregate | 341.80 | **3.89** | 9.54 | 5.04 | 38 MiB |
+| Q14 | grouped aggregate | 353.84 | **5.61** | 14.62 | 8.40 | 44 MiB |
+| Q15 | grouped aggregate | 365.28 | **4.71** | 11.63 | 5.33 | 40 MiB |
+| Q16 | grouped aggregate | 410.61 | 5.68 | 11.85 | **4.84** | 43 MiB |
+| Q17 | grouped aggregate | 613.81 | **10.53** | 20.55 | 11.07 | 50 MiB |
+| Q18 | grouped aggregate | 463.57 | **10.67** | 19.91 | 11.11 | 50 MiB |
+| Q19 | grouped aggregate | 747.96 | **23.95** | 40.48 | 34.29 | 88 MiB |
+| Q20 | filter | 248.64 | 0.49 | 2.65 | **0.18** | 32 MiB |
+| Q21 | filter | 306.12 | 58.48 | 135.47 | **22.83** | 61 MiB |
+| Q22 | grouped aggregate | 303.12 | 47.12 | 55.70 | **23.20** | 63 MiB |
+| Q23 | grouped aggregate | 271.81 | 134.94 | 202.21 | **40.95** | 88 MiB |
+| Q24 | filter | 310.89 | 69.64 | 215.54 | **34.81** | 129 MiB |
+| Q25 | filter | 320.00 | **2.91** | 10.25 | 4.32 | 35 MiB |
+| Q26 | filter | 314.34 | **2.44** | 7.80 | 3.35 | 33 MiB |
+| Q27 | filter | 309.18 | **2.90** | 10.74 | 4.11 | 36 MiB |
+| Q30 | full scan | 2,517.37 | 7.83 | 11.34 | **2.12** | 34 MiB |
+| Q31 | grouped aggregate | 355.64 | **5.18** | 15.26 | 6.46 | 40 MiB |
+| Q32 | grouped aggregate | 359.13 | **6.82** | 21.06 | 8.46 | 59 MiB |
+| Q33 | grouped aggregate | 914.36 | **41.15** | 69.99 | 72.65 | 207 MiB |
+| Q34 | grouped aggregate | 903.50 | **34.43** | 90.11 | 57.98 | 188 MiB |
+| Q35 | grouped aggregate | 1,187.23 | **38.32** | 95.97 | 61.18 | 205 MiB |
+| Q36 | grouped aggregate | 665.53 | 6.31 | 12.17 | **5.00** | 41 MiB |
+| Q37 | grouped aggregate | 584.47 | **22.57** | 79.55 | 29.99 | 126 MiB |
+| Q38 | grouped aggregate | 471.41 | **5.42** | 58.05 | 8.01 | 45 MiB |
+| Q39 | grouped aggregate | 324.09 | 11.26 | 41.79 | **7.14** | 61 MiB |
+| Q40 | grouped aggregate | 1,105.32 | **50.41** | 174.66 | 66.28 | 169 MiB |
+| Q41 | grouped aggregate | 362.57 | 3.58 | 16.79 | **2.74** | 45 MiB |
+| Q42 | grouped aggregate | 371.04 | **3.29** | 14.08 | 4.86 | 42 MiB |
+| Q43 | time bucket | 410.98 | **3.85** | 12.94 | 3.93 | 38 MiB |
 
 SquishDB cannot run these queries, so no engine was timed on them:
 
@@ -190,33 +190,33 @@ Derived from TPC-H and not comparable to published TPC-H results. It runs 11 of 
 python3 benchmarks/real_world.py --preset tpch
 ```
 
-- Code: [37627c01fd63a355b9a1889d034dcb5d2c9997d5](https://github.com/F1nnD3v/squishdb/tree/37627c01fd63a355b9a1889d034dcb5d2c9997d5). Raw output: [real_tpch_results.json](real_tpch_results.json).
-- Machine: AMD EPYC 9V74 80-Core Processor, 4 logical cores, Linux-7.0.0-1024-azure-x86_64-with-glibc2.43, 2026-12-27T20:49:08+00:00.
+- Code: [bc5a0eaf735bff14b0fdd7fbefd9f36991a9dac7](https://github.com/F1nnD3v/squishdb/tree/bc5a0eaf735bff14b0fdd7fbefd9f36991a9dac7). Raw output: [real_tpch_results.json](real_tpch_results.json).
+- Machine: Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz, 4 logical cores, Linux-7.0.0-1024-azure-x86_64-with-glibc2.43, 2026-12-29T20:56:28+00:00.
 - Licence: Generated on this machine. The extension has the MIT licence of DuckDB.
 - Schema: Integers, booleans and dates (days since 1970-01-01) are INTEGER, floats and decimals are REAL, text is TEXT.
 
 | Storage | Bytes | SquishDB is | Load, median | Load, peak memory |
 |---|---:|---:|---:|---:|
-| SQLite | 97,320,960 | 4.39x smaller | 2.57 s | 232 MiB |
-| DuckDB | 28,848,128 | 1.30x smaller | 0.76 s | 238 MiB |
-| Parquet (DuckDB) | 23,558,524 | 1.06x smaller | 1.29 s | n/a |
-| SquishDB | 22,170,356 |  | 1.88 s | 103 MiB |
+| SQLite | 97,320,960 | 4.39x smaller | 1.66 s | 239 MiB |
+| DuckDB | 28,848,128 | 1.30x smaller | 0.76 s | 239 MiB |
+| Parquet (DuckDB) | 23,558,524 | 1.06x smaller | 1.53 s | n/a |
+| SquishDB | 22,170,356 |  | 2.22 s | 103 MiB |
 
 9 samples per query and engine.
 
 | Query | Kind | SQLite | DuckDB | Parquet (DuckDB) | SquishDB | SquishDB peak memory |
 |---|---|---:|---:|---:|---:|---:|
-| Q1 | grouped aggregate | 530.56 | **7.24** | 17.01 | 15.23 | 47 MiB |
-| Q3 | join | 249.98 | 11.42 | 16.82 | **7.93** | 59 MiB |
-| Q5 | join | 10,107.60 | **10.37** | 20.48 | 14.69 | 74 MiB |
-| Q6 | filter | 57.24 | **2.31** | 8.02 | 3.72 | 42 MiB |
-| Q10 | join | 112.85 | **10.93** | 25.23 | 14.43 | 61 MiB |
-| Q12 | join | 120.33 | **5.22** | 13.58 | 11.12 | 49 MiB |
-| Q13 | join | 487.26 | 20.11 | 34.87 | **14.45** | 52 MiB |
-| Q14 | join | 62.53 | **3.74** | 10.99 | 4.15 | 49 MiB |
-| Q16 | join | 39.38 | 7.08 | 9.05 | **5.48** | 35 MiB |
-| Q18 | join | 376.93 | **9.89** | 21.42 | 17.97 | 60 MiB |
-| Q19 | join | 85.25 | **4.73** | 11.97 | 6.37 | 53 MiB |
+| Q1 | grouped aggregate | 521.41 | **9.06** | 20.34 | 11.87 | 47 MiB |
+| Q3 | join | 243.65 | 9.66 | 25.70 | **8.30** | 57 MiB |
+| Q5 | join | 9,079.05 | **9.42** | 25.57 | 11.50 | 69 MiB |
+| Q6 | filter | 48.38 | **3.30** | 9.48 | 3.92 | 41 MiB |
+| Q10 | join | 103.00 | **12.26** | 29.63 | 14.01 | 60 MiB |
+| Q12 | join | 113.31 | **6.61** | 16.42 | 8.50 | 46 MiB |
+| Q13 | join | 413.15 | 25.86 | 40.02 | **18.28** | 53 MiB |
+| Q14 | join | 55.75 | 5.73 | 14.82 | **4.68** | 49 MiB |
+| Q16 | join | 40.65 | 8.41 | 11.43 | **6.28** | 35 MiB |
+| Q18 | join | 393.90 | **12.86** | 26.51 | 20.52 | 55 MiB |
+| Q19 | join | 77.49 | **5.81** | 14.29 | 6.19 | 51 MiB |
 
 SquishDB cannot run these queries, so no engine was timed on them:
 

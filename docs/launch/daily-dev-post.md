@@ -1,11 +1,11 @@
 # daily.dev launch kit for SquishDB v0.5.0-alpha.3
 
-Everything in this file was written for `v0.5.0-alpha.3`, and its numbers were measured on that release. The PNG files in `docs/assets/` now show `main` after `v0.6.0-alpha.2`, at the commit named in each image. Update the text from the [README](../../README.md#benchmarks) before you post it with those images.
+Everything in this file was written for `v0.5.0-alpha.3`, and its numbers were measured on that release. The PNG files in `docs/assets/` now show `main` after `v0.6.0-alpha.3`, at the commit named in each image. Update the text from the [README](../../README.md#benchmarks) before you post it with those images.
 
 ## Pre-post checklist
 
 1. Confirm GitHub Pages deployed `https://f1nnd3v.github.io/squishdb/` and `https://f1nnd3v.github.io/squishdb/assets/social-preview.png` returns HTTP 200.
-2. Upload `docs/assets/social-preview.png` (1280x640 px, 174 KB) in GitHub repository Settings -> General -> Social preview.
+2. Upload `docs/assets/social-preview.png` (1280x640 px, 175 KB) in GitHub repository Settings -> General -> Social preview.
 3. Confirm the `v0.5.0-alpha.3` GitHub Release finished building the Linux, macOS, and Windows archives.
 
 ## Visual assets (PNG, ready for daily.dev upload)
