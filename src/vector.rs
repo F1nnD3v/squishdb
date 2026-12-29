@@ -2082,11 +2082,8 @@ impl VecAggCol {
                             SumCol::Real { has, sum } => {
                                 match (valid.as_deref(), sel, has_null) {
                                     (None, None, false) => {
-                                        for (&v, &gid) in data.iter().zip(row_gids) {
-                                            let g = gid as usize;
-                                            has[g] = 1;
-                                            sum[g] += v;
-                                        }
+                                        row_gids.iter().for_each(|&gid| has[gid as usize] = 1);
+                                        add_reals(sum, data.iter().copied(), row_gids);
                                     }
                                     (Some(bm), None, false) => {
                                         for ((&v, &ok), &gid) in
@@ -2100,11 +2097,8 @@ impl VecAggCol {
                                         }
                                     }
                                     (None, Some(rows), false) => {
-                                        for (&row, &gid) in rows.iter().zip(row_gids) {
-                                            let g = gid as usize;
-                                            has[g] = 1;
-                                            sum[g] += data[row];
-                                        }
+                                        row_gids.iter().for_each(|&gid| has[gid as usize] = 1);
+                                        add_reals(sum, rows.iter().map(|&row| data[row]), row_gids);
                                     }
                                     (Some(bm), Some(rows), false) => {
                                         for (&row, &gid) in rows.iter().zip(row_gids) {
@@ -2177,9 +2171,7 @@ impl VecAggCol {
                     {
                         (None, None, false) => {
                             count_rows(cnt, row_gids);
-                            for (&v, &gid) in data.iter().zip(row_gids) {
-                                sum[gid as usize] += v;
-                            }
+                            add_reals(sum, data.iter().copied(), row_gids);
                         }
                         (Some(bm), None, false) => {
                             for ((&v, &ok), &gid) in data.iter().zip(bm.iter()).zip(row_gids) {
@@ -2192,9 +2184,7 @@ impl VecAggCol {
                         }
                         (None, Some(rows), false) => {
                             count_rows(cnt, row_gids);
-                            for (&row, &gid) in rows.iter().zip(row_gids) {
-                                sum[gid as usize] += data[row];
-                            }
+                            add_reals(sum, rows.iter().map(|&row| data[row]), row_gids);
                         }
                         (Some(bm), Some(rows), false) => {
                             for (&row, &gid) in rows.iter().zip(row_gids) {
@@ -3032,6 +3022,37 @@ fn number_ints(keys: impl Iterator<Item = i64> + Clone, rows: usize, map: &mut I
         }
         *gid
     }));
+}
+
+/// Adds each value to the sum of its group, in the order of the rows.
+fn add_reals(sums: &mut [f64], values: impl Iterator<Item = f64>, gids: &[u32]) {
+    // Rows of one group wait for each other, and longer for a sum in memory than for one in a register.
+    let sample = &gids[..gids.len().min(256)];
+    let same = || sample.windows(2).filter(|pair| pair[0] == pair[1]).count() * 2 > sample.len();
+    match sums.len() {
+        0..=4 => add_in_registers::<4>(sums, values, gids),
+        5..=8 if same() => add_in_registers::<8>(sums, values, gids),
+        _ => values.zip(gids).for_each(|(v, &gid)| sums[gid as usize] += v),
+    }
+}
+
+/// `add_reals` for up to `N` groups. Every row adds -0.0 to the other groups, which changes no number.
+#[inline(never)]
+#[allow(clippy::needless_range_loop)]
+fn add_in_registers<const N: usize>(sums: &mut [f64], values: impl Iterator<Item = f64>, gids: &[u32]) {
+    const SIGN: u64 = 1 << 63;
+    let masks: [[u64; N]; N] = std::array::from_fn(|gid| std::array::from_fn(|lane| if lane == gid { u64::MAX } else { 0 }));
+    let mut lanes = [0.0; N];
+    lanes[..sums.len()].copy_from_slice(sums);
+    for (v, &gid) in values.zip(gids) {
+        let bits = v.to_bits() ^ SIGN;
+        let mask = &masks[gid as usize];
+        // The compiler makes SIMD code of this loop, but not of one over iterators.
+        for lane in 0..N {
+            lanes[lane] += f64::from_bits(bits & mask[lane] ^ SIGN);
+        }
+    }
+    sums.iter_mut().zip(lanes).for_each(|(sum, lane)| *sum = lane);
 }
 
 /// Counts the rows of each group. Neighbours often belong to one group, and each addition to a
@@ -4619,5 +4640,35 @@ impl TypedGroups {
 
     pub(crate) fn into_rows(mut self) -> Vec<(Vec<Value>, Vec<Value>)> {
         (0..self.len()).map(|group| self.take(group)).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sums_in_registers_have_the_digits_of_sums_in_memory() {
+        let special = [0.0, -0.0, 0.1, -0.7, 1e300, -1e300, 5e-324, f64::INFINITY, f64::NEG_INFINITY, f64::NAN];
+        let digits = |sums: &[f64]| sums.iter().map(|v| if v.is_nan() { 1 } else { v.to_bits() }).collect::<Vec<_>>();
+        let random = |i: u64, n: u64| crate::index::hash_i64((i * 7 + n) as i64) >> 16;
+        for groups in 1..=10u64 {
+            for (rows, most_in_one) in [(0, false), (1, false), (255, true), (3000, true), (3000, false)] {
+                for specials in [0, 1, special.len() as u64] {
+                    let gid = |i| if most_in_one && random(i, 0) % 10 < 9 { groups - 1 } else { random(i, 1) % groups };
+                    let gids: Vec<u32> = (0..rows).map(|i| gid(i) as u32).collect();
+                    let value = |i| match random(i, 2) % 500 {
+                        n if n < specials => special[n as usize],
+                        _ => random(i, 3) as f64 / 1000.0 - 1e11,
+                    };
+                    let values: Vec<f64> = (0..rows).map(value).collect();
+                    let start: Vec<f64> = (0..groups).map(|g| special[g as usize % 6]).collect();
+                    let (mut sums, mut want) = (start.clone(), start);
+                    add_reals(&mut sums, values.iter().copied(), &gids);
+                    values.iter().zip(&gids).for_each(|(v, &gid)| want[gid as usize] += v);
+                    assert_eq!(digits(&sums), digits(&want), "{groups} groups, {rows} rows");
+                }
+            }
+        }
     }
 }
