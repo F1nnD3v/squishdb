@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher};
 
@@ -3145,122 +3146,81 @@ impl VecFilter {
     }
 }
 
-impl<'a> BoundFilter<'a> {
-    /// Puts the rows that pass into `sel`, which is empty.
-    fn select(&self, batch: &ColumnBatch, sel: &mut Vec<usize>) {
-        if let BoundFilter::IntRange(ci, low, high) = self {
-            if let Some(ColumnVector::Int64 { data, valid: None }) = &batch.columns[*ci] {
-                let passes = |v: &i64| *low <= *v && *v <= *high;
-                for (c, chunk) in data[..batch.row_count].chunks(64).enumerate() {
-                    let start = c * 64;
-                    // Tables are often sorted by time, so most chunks have all rows or none.
-                    match chunk.iter().map(|v| passes(v) as u64).sum::<u64>() as usize {
-                        0 => {}
-                        n if n == chunk.len() => sel.extend(start..start + n),
-                        _ => sel.extend((start..).zip(chunk).filter(|(_, v)| passes(v)).map(|(row, _)| row)),
-                    }
+/// Clears the flags of the rows whose value is NULL or fails `test`. There is no branch per row,
+/// which costs more than the test if the rows alternate.
+pub(crate) fn keep_flags<T>(mask: &mut [bool], values: &[T], valid: Option<&[bool]>, test: impl Fn(&T) -> bool) {
+    mask.iter_mut().zip(values).for_each(|(m, v)| *m &= test(v));
+    if let Some(valid) = valid {
+        mask.iter_mut().zip(valid).for_each(|(m, &ok)| *m &= ok);
+    }
+}
+
+/// Appends the numbers of the rows whose flag is set.
+pub(crate) fn flagged_rows(mask: &[bool], sel: &mut Vec<usize>) {
+    for (c, chunk) in mask.chunks(64).enumerate() {
+        let start = c * 64;
+        // Tables are often sorted by time, so most chunks have all rows or none.
+        match chunk.iter().map(|&m| m as u8).sum::<u8>() as usize {
+            0 => {}
+            n if n == chunk.len() => sel.extend(start..start + n),
+            n => {
+                let (mut rows, mut kept) = ([0; 64], 0);
+                for (row, &m) in chunk.iter().enumerate() {
+                    rows[kept & 63] = start + row;
+                    kept += m as usize;
                 }
-                return;
+                sel.extend_from_slice(&rows[..n]);
             }
         }
-        sel.extend((0..batch.row_count).filter(|&row| self.eval_row(batch, row)));
     }
+}
 
-    #[inline]
-    fn eval_row(&self, batch: &ColumnBatch, row: usize) -> bool {
+impl<'a> BoundFilter<'a> {
+    /// Clears the flags of the rows that do not pass.
+    fn mask(&self, batch: &ColumnBatch, mask: &mut [bool]) {
+        let texts = |ci: &usize, mask: &mut [bool], test: &dyn Fn(&str) -> bool| match &batch.columns[*ci] {
+            Some(column @ ColumnVector::Text { data, .. }) => {
+                mask.iter_mut().enumerate().for_each(|(row, m)| *m = *m && column.is_valid(row) && test(data.as_str_at(row)));
+            }
+            _ => mask.fill(false),
+        };
+        let reals = |ci: &usize, target: &f64, mask: &mut [bool], test: fn(Ordering) -> bool| match &batch.columns[*ci] {
+            Some(ColumnVector::Float64 { data, valid }) => {
+                keep_flags(mask, data, valid.as_deref(), |v| test(Value::Real(*v).sql_cmp(&Value::Real(*target))));
+            }
+            _ => mask.fill(false),
+        };
         match self {
-            BoundFilter::AlwaysFalse => false,
-            BoundFilter::EqDictCode(ci, target_code) => match &batch.columns[*ci] {
-                Some(ColumnVector::DictText {
-                    codes,
-                    valid: None,
-                    ..
-                }) => codes[row] == *target_code,
-                Some(ColumnVector::DictText {
-                    codes,
-                    valid: Some(bm),
-                    ..
-                }) => bm[row] && codes[row] == *target_code,
-                _ => false,
-            },
-            BoundFilter::DictCodeMask(ci, mask) => match &batch.columns[*ci] {
-                Some(ColumnVector::DictText {
-                    codes,
-                    valid: None,
-                    ..
-                }) => mask.get(codes[row] as usize).copied().unwrap_or(false),
-                Some(ColumnVector::DictText {
-                    codes,
-                    valid: Some(bm),
-                    ..
-                }) => bm[row] && mask.get(codes[row] as usize).copied().unwrap_or(false),
-                _ => false,
-            },
-            BoundFilter::EqStrRaw(ci, target) => match &batch.columns[*ci] {
-                Some(ColumnVector::Text { data, valid }) => {
-                    valid.as_ref().map(|v| v[row]).unwrap_or(true) && data.as_str_at(row) == *target
+            BoundFilter::AlwaysFalse => mask.fill(false),
+            BoundFilter::EqDictCode(ci, target) => match &batch.columns[*ci] {
+                Some(ColumnVector::DictText { codes, valid, .. }) => {
+                    keep_flags(mask, codes, valid.as_deref(), |code| code == target);
                 }
-                _ => false,
+                _ => mask.fill(false),
             },
-            BoundFilter::GeStrRaw(ci, target) => match &batch.columns[*ci] {
-                Some(ColumnVector::Text { data, valid }) => {
-                    valid.as_ref().map(|v| v[row]).unwrap_or(true) && data.as_str_at(row) >= *target
+            BoundFilter::DictCodeMask(ci, passes) => match &batch.columns[*ci] {
+                Some(ColumnVector::DictText { codes, valid, .. }) => {
+                    keep_flags(mask, codes, valid.as_deref(), |&code| passes.get(code as usize) == Some(&true));
                 }
-                _ => false,
+                _ => mask.fill(false),
             },
-            BoundFilter::LeStrRaw(ci, target) => match &batch.columns[*ci] {
-                Some(ColumnVector::Text { data, valid }) => {
-                    valid.as_ref().map(|v| v[row]).unwrap_or(true) && data.as_str_at(row) <= *target
-                }
-                _ => false,
-            },
+            BoundFilter::EqStrRaw(ci, target) => texts(ci, mask, &|s| s == *target),
+            BoundFilter::GeStrRaw(ci, target) => texts(ci, mask, &|s| s >= *target),
+            BoundFilter::LeStrRaw(ci, target) => texts(ci, mask, &|s| s <= *target),
             BoundFilter::IntRange(ci, low, high) => match &batch.columns[*ci] {
                 Some(ColumnVector::Int64 { data, valid }) => {
-                    valid.as_ref().map_or(true, |v| v[row]) && (*low..=*high).contains(&data[row])
+                    keep_flags(mask, data, valid.as_deref(), |v| (low <= v) & (v <= high));
                 }
-                _ => false,
+                _ => mask.fill(false),
             },
-            BoundFilter::GtReal(ci, target) => match &batch.columns[*ci] {
-                Some(ColumnVector::Float64 { data, valid: None }) => {
-                    Value::Real(data[row]).sql_cmp(&Value::Real(*target)).is_gt()
-                }
-                Some(ColumnVector::Float64 {
-                    data,
-                    valid: Some(bm),
-                }) => bm[row] && Value::Real(data[row]).sql_cmp(&Value::Real(*target)).is_gt(),
-                _ => false,
-            },
-            BoundFilter::GeReal(ci, target) => match &batch.columns[*ci] {
-                Some(ColumnVector::Float64 { data, valid: None }) => {
-                    !Value::Real(data[row]).sql_cmp(&Value::Real(*target)).is_lt()
-                }
-                Some(ColumnVector::Float64 {
-                    data,
-                    valid: Some(bm),
-                }) => bm[row] && !Value::Real(data[row]).sql_cmp(&Value::Real(*target)).is_lt(),
-                _ => false,
-            },
-            BoundFilter::LtReal(ci, target) => match &batch.columns[*ci] {
-                Some(ColumnVector::Float64 { data, valid: None }) => {
-                    Value::Real(data[row]).sql_cmp(&Value::Real(*target)).is_lt()
-                }
-                Some(ColumnVector::Float64 {
-                    data,
-                    valid: Some(bm),
-                }) => bm[row] && Value::Real(data[row]).sql_cmp(&Value::Real(*target)).is_lt(),
-                _ => false,
-            },
-            BoundFilter::LeReal(ci, target) => match &batch.columns[*ci] {
-                Some(ColumnVector::Float64 { data, valid: None }) => {
-                    !Value::Real(data[row]).sql_cmp(&Value::Real(*target)).is_gt()
-                }
-                Some(ColumnVector::Float64 {
-                    data,
-                    valid: Some(bm),
-                }) => bm[row] && !Value::Real(data[row]).sql_cmp(&Value::Real(*target)).is_gt(),
-                _ => false,
-            },
-            BoundFilter::And(a, b) => a.eval_row(batch, row) && b.eval_row(batch, row),
+            BoundFilter::GtReal(ci, target) => reals(ci, target, mask, Ordering::is_gt),
+            BoundFilter::GeReal(ci, target) => reals(ci, target, mask, Ordering::is_ge),
+            BoundFilter::LtReal(ci, target) => reals(ci, target, mask, Ordering::is_lt),
+            BoundFilter::LeReal(ci, target) => reals(ci, target, mask, Ordering::is_le),
+            BoundFilter::And(a, b) => {
+                a.mask(batch, mask);
+                b.mask(batch, mask);
+            }
         }
     }
 }
@@ -3769,7 +3729,11 @@ impl VectorGroupTable {
         if use_sel {
             self.scratch_sel.clear();
             match &bound_filter {
-                Some(filter) => filter.select(batch, &mut self.scratch_sel),
+                Some(filter) => {
+                    let mut mask = vec![true; batch.row_count];
+                    filter.mask(batch, &mut mask);
+                    flagged_rows(&mask, &mut self.scratch_sel);
+                }
                 None => self.scratch_sel.extend(0..batch.row_count),
             }
             if !deleted_slots.is_empty() {

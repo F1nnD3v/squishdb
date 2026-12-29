@@ -254,7 +254,9 @@ fn left_joins_match_rows() {
             ("SELECT COUNT(*) FROM f LEFT JOIN one ON f.r = one.price", false),
             ("SELECT COUNT(*) FROM f LEFT JOIN one ON f.a = one.id LEFT JOIN few ON few.k = one.g", false),
             ("SELECT COUNT(*) FROM f LEFT JOIN one ON f.a = one.id JOIN few ON few.k = one.g", false),
-            ("SELECT SUM(f.big + 10) FROM one LEFT JOIN f ON f.a = one.id AND f.big + 10 < 100 AND f.id <> 1999", false),
+            // The condition that removes the row with the overflow runs first only if it is simple.
+            ("SELECT SUM(f.big + 10) FROM one LEFT JOIN f ON f.a = one.id AND f.big + 10 < 100 AND f.id <> 1999", true),
+            ("SELECT SUM(f.big + 10) FROM one LEFT JOIN f ON f.a = one.id AND f.big + 10 < 100 AND f.id + 0 <> 1999", false),
         ] {
             assert!(check(&mut db, sql).is_some_and(|rows| rows > 0), "{sql}");
             assert_eq!(is_columnar(&mut db, sql), columnar, "{sql}");
