@@ -962,6 +962,12 @@ impl<'a> PageReader<'a> {
         Ok(self.file.as_mut().unwrap())
     }
 
+    /// `encoding::has_fraction` for a REAL column, or false if its chunk is not in the cache.
+    pub(crate) fn has_fraction(&self, meta: &PageMeta, col: usize) -> bool {
+        let chunk = self.chunks.get(&(meta.page_id, meta.crc32, Some(col)));
+        chunk.is_some_and(|chunk| crate::encoding::has_fraction(&chunk, meta.row_count as usize))
+    }
+
     pub(crate) fn rows(
         &mut self,
         schema: &TableSchema,
