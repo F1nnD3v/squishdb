@@ -7,7 +7,8 @@
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
-use std::sync::{Arc, Mutex};
+use std::ops::Range;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::buffers::{Buffers, Reuse};
 use crate::index::splitmix64;
@@ -2490,32 +2491,56 @@ impl Database {
         } else {
             let by_shares = !plan.keys.is_empty() && plan.aggs.iter().all(|agg| matches!(agg, AggPlan::Plain(_)));
             let shard_len = pages.len().div_ceil(workers);
-            let shards: Vec<&[&Shared<PageMeta>]> = pages.chunks(shard_len).collect();
+            let starts: Vec<usize> = (0..pages.len()).step_by(shard_len).collect();
+            let runs = Runs::new(starts.iter().map(|&start| start..(start + shard_len).min(pages.len())).collect());
             let parts = self
                 .pool
-                .execute_indexed(&shards, |_, shard| -> Result<Vec<(Groups, Held)>> {
-                    let mut parts = Vec::new();
-                    let (mut part, mut rows) = (Groups::new(plan), 0);
-                    let (mut page_held, mut held) = (memory.hold(), memory.hold());
+                .execute_indexed(&starts, |run, _| -> std::result::Result<Vec<Part>, (usize, Error)> {
+                    let (mut parts, mut run) = (Vec::new(), Some(run));
+                    let mut page_held = memory.hold();
                     let mut reader = PageReader::new(path, cache);
-                    for page in *shard {
-                        page_held.set(&what, || page_bytes(page))?;
-                        let (batch, sel) = load(&mut reader, page)?;
-                        part.ingest(&batch, &sel);
-                        rows += sel.len();
-                        plan.give(batch, sel);
-                        held.set(&what, || part.mem_bytes())?;
-                        if by_shares && part.len() >= PART_GROUPS && part.len() > rows / 2 {
-                            let full = std::mem::replace(&mut part, Groups::new(plan));
-                            parts.push((full, std::mem::replace(&mut held, memory.hold())));
-                            rows = 0;
+                    while let Some(own) = run {
+                        let (mut part, mut rows, mut held) = (Groups::new(plan), 0, memory.hold());
+                        let mut first = None;
+                        while let Some(at) = runs.next(own) {
+                            let page = pages[at];
+                            let mut add = || -> Result<()> {
+                                page_held.set(&what, || page_bytes(page))?;
+                                let (batch, sel) = load(&mut reader, page)?;
+                                part.ingest(&batch, &sel);
+                                rows += sel.len();
+                                plan.give(batch, sel);
+                                held.set(&what, || part.mem_bytes())
+                            };
+                            add().map_err(|err| (at, err))?;
+                            let first_page = *first.get_or_insert(at);
+                            if by_shares && part.len() >= PART_GROUPS && part.len() > rows / 2 {
+                                let full = std::mem::replace(&mut part, Groups::new(plan));
+                                parts.push((first_page, full, std::mem::replace(&mut held, memory.hold())));
+                                (rows, first) = (0, None);
+                            }
                         }
+                        if let Some(first) = first {
+                            parts.push((first, part, held));
+                        }
+                        run = runs.split();
                     }
-                    parts.push((part, held));
                     Ok(parts)
                 });
-            let parts = parts.into_iter().collect::<Result<Vec<_>>>()?;
-            let parts: Vec<(Groups, Held)> = parts.into_iter().flatten().collect();
+            let (mut found, mut failed): (Vec<Part>, Vec<(usize, Error)>) = (Vec::new(), Vec::new());
+            for part in parts {
+                match part {
+                    Ok(parts) => found.extend(parts),
+                    Err(err) => failed.push(err),
+                }
+            }
+            // The first page that fails decides the message, on any number of workers.
+            if let Some((_, err)) = failed.into_iter().min_by_key(|&(page, _)| page) {
+                return Err(err);
+            }
+            // Groups are in the order of their first row.
+            found.sort_unstable_by_key(|&(page, ..)| page);
+            let parts: Vec<(Groups, Held)> = found.into_iter().map(|(_, part, held)| (part, held)).collect();
             let distinct = |agg: &AggState| if let AggState::Distinct(values, _) = agg { values.map.pairs.len() } else { 0 };
             let entries = key_entries(parts.iter().map(|(part, _)| &part.keys[..]))
                 + parts.iter().flat_map(|(part, _)| &part.aggs).map(distinct).sum::<usize>();
@@ -2549,6 +2574,38 @@ impl Database {
         ingest_hot(&mut groups)?;
         groups_held.set(&what, || groups.mem_bytes())?;
         Ok((Merged::one(groups), metrics))
+    }
+}
+
+/// Groups of some pages in a row, with the number of the first one.
+type Part = (usize, Groups, Held);
+
+/// Runs of pages, one for each worker. Pages differ in the time they take, so a worker without pages
+/// takes the second half of the longest run that is left.
+struct Runs(Mutex<Vec<Range<usize>>>);
+
+impl Runs {
+    fn new(runs: Vec<Range<usize>>) -> Self {
+        Runs(Mutex::new(runs))
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Vec<Range<usize>>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The next page of run `run`.
+    fn next(&self, run: usize) -> Option<usize> {
+        self.lock()[run].next()
+    }
+
+    /// Splits the longest run and returns the number of the new one, or `None` if no page is left.
+    fn split(&self) -> Option<usize> {
+        let mut runs = self.lock();
+        let longest = runs.iter_mut().max_by_key(|run| run.len()).filter(|run| run.start < run.end)?;
+        let half = longest.start + longest.len() / 2;
+        let new = half..std::mem::replace(&mut longest.end, half);
+        runs.push(new);
+        Some(runs.len() - 1)
     }
 }
 
@@ -3199,6 +3256,66 @@ mod tests {
         assert!(!shared(binary(i(), BinOp::Mul, int(3))));
         let real = binary(column("r".into()), BinOp::Add, int(3));
         assert!(!shared(real.clone()) && !shared_in(&buffered, real));
+        drop(db);
+        for suffix in ["", "-wal", ".lock"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
+
+    #[test]
+    fn workers_take_every_page_once_in_runs() {
+        for (pages, workers) in [(1, 1), (2, 4), (7, 3), (400, 4)] {
+            let len = usize::div_ceil(pages, workers);
+            let starts: Vec<usize> = (0..pages).step_by(len).collect();
+            let runs = Runs::new(starts.iter().map(|&start| start..(start + len).min(pages)).collect());
+            let taken: Vec<Vec<usize>> = std::thread::scope(|scope| {
+                let worker = |run| {
+                    let runs = &runs;
+                    scope.spawn(move || {
+                        let (mut taken, mut run) = (Vec::new(), Some(run));
+                        while let Some(own) = run {
+                            let part: Vec<usize> = std::iter::from_fn(|| {
+                                let page = runs.next(own);
+                                // The first pages are slow.
+                                if page.is_some_and(|page| page < 50) {
+                                    std::thread::sleep(std::time::Duration::from_millis(1));
+                                }
+                                page
+                            })
+                            .collect();
+                            assert!(part.windows(2).all(|two| two[1] == two[0] + 1), "{part:?}");
+                            taken.push(part);
+                            run = runs.split();
+                        }
+                        taken
+                    })
+                };
+                let threads: Vec<_> = (0..starts.len()).map(worker).collect();
+                threads.into_iter().flat_map(|thread| thread.join().unwrap()).collect()
+            });
+            let mut all = taken.concat();
+            all.sort_unstable();
+            assert_eq!(all, (0..pages).collect::<Vec<_>>());
+            assert!(pages < 400 || taken.len() > workers, "no worker took a part of another run");
+        }
+    }
+
+    #[test]
+    fn the_first_damaged_page_gives_the_error() {
+        let path = std::env::temp_dir().join(format!("squishdb_first_damaged_{}.sqdb", std::process::id()));
+        let opts = DbOptions { page_rows: 50, parallel_workers: 4, ..DbOptions::default() };
+        let mut db = Database::open_with_options(&path, opts).unwrap();
+        db.execute("CREATE TABLE t (id INTEGER, k INTEGER)").unwrap();
+        let row = |id| vec![Value::Integer(id), Value::Integer(id % 7)];
+        db.bulk_insert("t", (0..5000).map(row).collect()).unwrap();
+        // The message names the number of rows, which differs from the one in the file.
+        for (page, rows) in [(95, 41), (60, 42), (30, 43)] {
+            db.catalog.tables[0].pages[page].row_count = rows;
+        }
+        for _ in 0..50 {
+            let err = db.execute("SELECT k, id, COUNT(*) FROM t GROUP BY k, id").unwrap_err().to_string();
+            assert!(err.contains("PageMeta (43)"), "{err}");
+        }
         drop(db);
         for suffix in ["", "-wal", ".lock"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));

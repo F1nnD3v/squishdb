@@ -1877,3 +1877,57 @@ fn a_limit_gives_one_result_whatever_the_workers_do_first() {
         }
     }
 }
+
+/// The first pages take much longer than the others, so workers take pages of each other, at other
+/// places in each run. Groups stay in the order of their first row.
+#[test]
+fn a_worker_that_takes_pages_of_another_changes_no_result() {
+    let file = TempDb::new("uneven");
+    let queries = [
+        "SELECT u, COUNT(*), MIN(id), MAX(id), SUM(n), COUNT(DISTINCT k) FROM t GROUP BY u",
+        "SELECT k, u, COUNT(*), AVG(n) FROM t GROUP BY k, u",
+        "SELECT k, COUNT(DISTINCT u), COUNT(DISTINCT n), SUM(n) FROM t GROUP BY k",
+        "SELECT k + 1, r, COUNT(*), MAX(u) FROM t WHERE id > 150 GROUP BY k + 1, r",
+        "SELECT COUNT(DISTINCT u), COUNT(*), SUM(n), MIN(u) FROM t",
+        "SELECT k, SUM(r), AVG(r), COUNT(DISTINCT u) FROM t GROUP BY k",
+        // Fails on the last pages only.
+        "SELECT k, u, SUM(big + 1) FROM t GROUP BY k, u",
+        "SELECT k + 1, SUM(big * 2) FROM t GROUP BY k + 1",
+    ];
+    let mut want: Vec<String> = Vec::new();
+    for workers in [1, 2, 4, 8] {
+        let mut db = file.open(50, workers);
+        if workers == 1 {
+            db.execute("CREATE TABLE t (id INTEGER, k INTEGER, n INTEGER, r REAL, u TEXT, big INTEGER)").unwrap();
+            let row = |id: i64| {
+                let n = id * 7919 % 10_007;
+                let text = if id < 1000 { format!("{n} {}", "long text ".repeat(300)) } else { format!("u{}", n % 60) };
+                let null = |every: i64, v: Value| if n % every == 0 { Value::Null } else { v };
+                vec![
+                    Value::Integer(id),
+                    null(11, Value::Integer(n % 90)),
+                    null(7, Value::Integer(n - 5000)),
+                    null(5, Value::Real([0.0, -0.0, f64::NAN, 0.1][n as usize % 4])),
+                    null(13, Value::Text(text)),
+                    Value::Integer(if id == 5900 { i64::MAX } else { 1 }),
+                ]
+            };
+            db.bulk_insert("t", (0..6000).map(row).collect()).unwrap();
+            db.execute("DELETE FROM t WHERE id BETWEEN 2000 AND 2120; INSERT INTO t VALUES (9000, 3, 1, 0.5, 'hot', 1)").unwrap();
+        }
+        for (i, sql) in queries.iter().enumerate() {
+            // EXPLAIN runs the query, so it fails for the last two.
+            assert!(i > 5 || is_columnar(&mut db, sql), "{sql}");
+            for _ in 0..10 {
+                let got = format!("{:?}", run(&mut db, sql));
+                if want.len() == i {
+                    let reference = sql.replace("FROM t", "FROM (SELECT * FROM t) AS t");
+                    assert_eq!(got, format!("{:?}", run(&mut db, &reference)), "{sql}");
+                    want.push(got.clone());
+                }
+                assert!(got == want[i], "{workers} workers: {sql}");
+            }
+        }
+    }
+    assert!(want[6].starts_with("Err") && want[7].starts_with("Err"), "{want:?}");
+}
