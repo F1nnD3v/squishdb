@@ -2826,7 +2826,10 @@ fn output(
                 _ => gids.retain(|&gid| tied(gid, by_key(key, gid, last))),
             }
         }
-        // The groups of a range are in the order of their first rows, so the rest is later than `last`.
+        // `last` may be of another range, whose groups can have later first rows. Those of one range
+        // ascend.
+        let earlier = gids.partition_point(|&gid| groups.first(gid) < groups.first(last));
+        kept.extend(gids.drain(..earlier));
         gids.clear();
     };
     let offset = sel.offset.unwrap_or(0);
@@ -2839,18 +2842,25 @@ fn output(
             gids.truncate(most);
         }
     };
+    // The earliest `last` of all ranges. Enough groups come up to it, whatever range they are in.
+    let earliest: Mutex<Option<Gid>> = Mutex::new(None);
     let first = |(share, ids): &(u32, std::ops::Range<usize>)| -> Result<Vec<Gid>> {
-        let (mut kept, mut last, mut block) = (Vec::new(), None, Vec::new());
+        let (mut kept, mut block) = (Vec::new(), Vec::new());
         // Most groups are later than `last` by a first key that is a count.
         let counts = match order.first() {
             Some((Output::Slot(slot) | Output::Shifted(slot, _), asc)) => groups.counts(*slot, *share).map(|counts| (counts, *asc)),
             _ => None,
         };
-        let mut limit = None;
+        let count = |(share, id): Gid| match order.first() {
+            Some((Output::Slot(slot) | Output::Shifted(slot, _), _)) => groups.counts(*slot, share).map(|counts| counts[id as usize]),
+            _ => None,
+        };
         // The first blocks are small, since `last` leaves out most groups once it is there.
         let (mut start, mut size) = (ids.start, 64);
         while start < ids.end {
             let end = (start + size).min(ids.end);
+            let last = *earliest.lock().unwrap_or_else(|e| e.into_inner());
+            let limit = last.and_then(count);
             for id in start..end {
                 let gid = (*share, id as u32);
                 let late = match (counts, limit) {
@@ -2869,8 +2879,12 @@ fn output(
             }
             if kept.len() >= most.saturating_mul(2).max(64) {
                 cut(&mut kept);
-                last = kept.get(most - 1).copied();
-                limit = counts.zip(last).map(|((counts, _), (_, id))| counts[id as usize]);
+                if let Some(&last) = kept.get(most - 1) {
+                    let mut earliest = earliest.lock().unwrap_or_else(|e| e.into_inner());
+                    if earliest.is_none_or(|old| by_order(&last, &old).is_lt()) {
+                        *earliest = Some(last);
+                    }
+                }
             }
         }
         cut(&mut kept);
