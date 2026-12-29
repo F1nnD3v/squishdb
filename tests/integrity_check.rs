@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use squishdb::pax::CompressionProfile;
 use squishdb::storage::{Catalog, StorageFile};
 use squishdb::types::{Error, Value};
-use squishdb::{check_database, CheckOutcome, CheckReport, Database, DbOptions, SharedDatabase};
+use squishdb::{check_database, CheckOutcome, CheckReport, Database, DbOptions, QueryResult, SharedDatabase};
 
 fn dir(tag: &str) -> PathBuf {
     let p = std::env::temp_dir().join(format!("squishdb_integrity_{}_{}", tag, std::process::id()));
@@ -437,6 +437,39 @@ fn wrong_content_with_valid_checksums_is_found() {
     assert_problem(&r, "table 'a' page", "overlaps");
     assert_problem(&r, "table 'a' page", "outside the data area");
     assert_problem(&r, "index 'a_hash'", "does not exist");
+}
+
+/// Opening a file does not compare the deleted slots with the rows of the page, so queries must not
+/// rely on it.
+#[test]
+fn queries_ignore_deleted_slots_after_the_last_row() {
+    let path = built("late_slots");
+    let queries = |path: &Path| {
+        let mut db = open(path);
+        [
+            "SELECT SUM(n), MAX(v) FROM a",
+            "SELECT n, SUM(v) FROM a WHERE n > 100 GROUP BY n ORDER BY n",
+            "SELECT SUM(n + 1), COUNT(DISTINCT k) FROM a",
+            "SELECT k, SUM(n * 2) FROM a WHERE v > n GROUP BY k ORDER BY k",
+            "SELECT id, v FROM a WHERE k <> 'k3' ORDER BY v DESC LIMIT 5",
+            "SELECT x.id, SUM(y.n) FROM a AS x JOIN a AS y ON x.id = y.id GROUP BY x.id ORDER BY x.id",
+            "SELECT * FROM a WHERE n + 1 > 5 ORDER BY id",
+        ]
+        .map(|sql| format!("{:?}", db.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}")).pop().map(|r| match r {
+            QueryResult::Rows { rows, .. } => rows,
+            other => panic!("{sql}: {other:?}"),
+        })))
+    };
+    let want = queries(&path);
+    edit_catalog(&path, |_, cat| {
+        let t = cat.tables.iter().position(|t| t.schema.name == "a").unwrap();
+        for page in cat.tables[t].pages.iter_mut() {
+            let rows = page.row_count;
+            page.deleted_slots.extend([rows, rows + 1, u32::MAX]);
+        }
+    });
+    assert_problem(&check_database(&path, false).unwrap(), "table 'a' page", "deleted slot");
+    assert_eq!(queries(&path), want);
 }
 
 #[test]

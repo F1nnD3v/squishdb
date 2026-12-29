@@ -1226,7 +1226,10 @@ impl Plan<'_> {
     pub(crate) fn prepare(&self, batch: &mut ColumnBatch, deleted: &[u32]) -> Result<Vec<usize>> {
         let mut mask = vec![true; batch.row_count];
         for &slot in deleted {
-            mask[slot as usize] = false;
+            // A damaged file can have slots after the last row.
+            if let Some(row) = mask.get_mut(slot as usize) {
+                *row = false;
+            }
         }
         let mut parts = Vec::new();
         self.filter.iter().for_each(|filter| conjuncts(filter, &mut parts));
