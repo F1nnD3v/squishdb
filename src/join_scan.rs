@@ -20,12 +20,22 @@ use crate::{Database, ScanMetrics};
 
 struct KeptPage {
     page: Shared<PageMeta>,
-    /// Rows that the filter keeps.
-    slots: Vec<usize>,
+    /// Rows that the filter keeps, or `None` for all rows.
+    slots: Option<Vec<usize>>,
+    /// Number of kept rows.
+    len: usize,
     /// The join keys of the whole page, in the order of `JoinScan::keys`.
     keys: Vec<Option<ColumnVector>>,
     /// Kept rows on the pages before this one.
     before: usize,
+}
+
+impl KeptPage {
+    /// Row of the page that is kept row `at` of it.
+    #[inline]
+    fn slot(&self, at: usize) -> usize {
+        self.slots.as_ref().map_or(at, |slots| slots[at])
+    }
 }
 
 pub(crate) struct JoinScan {
@@ -93,17 +103,21 @@ impl JoinScan {
             for &page in *shard {
                 page_held.set(&what, || page_bytes(page))?;
                 let mut batch = reader.batch(schema, page, &plan.needed, false)?;
-                let slots = plan.prepare(&mut batch, &page.deleted_slots)?;
-                if slots.is_empty() {
+                let slots = match filter.is_none() && page.deleted_slots.is_empty() {
+                    true => None,
+                    false => Some(plan.prepare(&mut batch, &page.deleted_slots)?),
+                };
+                let len = slots.as_ref().map_or(batch.row_count, Vec::len);
+                if len == 0 {
                     continue;
                 }
                 let keys: Vec<_> = keys.iter().map(|&key| batch.columns[kept[key]].take()).collect();
                 plan.buffers.give_columns(batch.columns);
                 held.add(&what, || {
                     let keys: usize = keys.iter().flatten().map(ColumnVector::mem_bytes).sum();
-                    keys + slots.len() * std::mem::size_of::<usize>()
+                    keys + slots.as_ref().map_or(0, Vec::len) * std::mem::size_of::<usize>()
                 })?;
-                kept_pages.push(KeptPage { page: page.clone(), slots, keys, before: 0 });
+                kept_pages.push(KeptPage { page: page.clone(), slots, len, keys, before: 0 });
             }
             Ok((kept_pages, held))
         });
@@ -117,7 +131,7 @@ impl JoinScan {
         let mut len = 0;
         for page in &mut pages {
             page.before = len;
-            len += page.slots.len();
+            len += page.len;
         }
 
         let names = EvalSchema::from_single(alias, schema).with_now(db.stmt_now());
@@ -136,13 +150,13 @@ impl JoinScan {
 
     /// Hash of a join key in row `row` of the kept rows, or `None` for NULL.
     pub(crate) fn key_hash(&self, row: usize, key: usize) -> Option<u64> {
-        let at = self.pages.partition_point(|page| page.before + page.slots.len() <= row);
+        let at = self.pages.partition_point(|page| page.before + page.len <= row);
         let Some(page) = self.pages.get(at) else {
             let stored = self.len - self.hot.len();
             return hash_value(&self.hot[row - stored][key]);
         };
         let key = self.keys.iter().position(|&k| k == key)?;
-        hash_value(&page.keys[key].as_ref()?.get_value(page.slots[row - page.before]))
+        hash_value(&page.keys[key].as_ref()?.get_value(page.slot(row - page.before)))
     }
 
     /// The INTEGER join key in column `key` of every row. `None` if `key` is no join key.
@@ -154,7 +168,10 @@ impl JoinScan {
         }
         let mut data = vec![0; self.len];
         let mut valid = Vec::new();
-        self.fill_key(db, at, &mut data, |key, slot| if let ColumnVector::Int64 { data, .. } = key { data[slot] } else { 0 });
+        self.fill_key(db, at, &mut data, |key| match key {
+            ColumnVector::Int64 { data, .. } => Some(data),
+            _ => None,
+        });
         let hot = &mut data[self.len - self.hot.len()..];
         for (value, row) in hot.iter_mut().zip(&self.hot) {
             *value = if let Value::Integer(v) = row[key] { v } else { 0 };
@@ -162,31 +179,37 @@ impl JoinScan {
         let has_null = |page: &KeptPage| matches!(&page.keys[at], Some(ColumnVector::Int64 { valid: Some(_), .. }));
         if self.pages.iter().any(has_null) || self.hot.iter().any(|row| row[key].is_null()) {
             valid = vec![true; self.len];
-            self.fill_key(db, at, &mut valid, ColumnVector::is_valid);
+            self.fill_key(db, at, &mut valid, |key| match key {
+                ColumnVector::Int64 { valid, .. } => valid.as_deref(),
+                _ => None,
+            });
             let hot = &mut valid[self.len - self.hot.len()..];
             hot.iter_mut().zip(&self.hot).for_each(|(valid, row)| *valid = !row[key].is_null());
         }
         Some(ColumnVector::Int64 { data, valid: (!valid.is_empty()).then_some(valid) })
     }
 
-    /// Sets the values of the rows in pages, page by page on all workers.
-    fn fill_key<T: Send>(
+    /// Sets the values of the rows in pages, page by page on all workers. A page for which `of_page`
+    /// returns `None` keeps its values.
+    fn fill_key<T: Copy + Send>(
         &self,
         db: &Database,
         at: usize,
         mut values: &mut [T],
-        value: impl Fn(&ColumnVector, usize) -> T + Sync,
+        of_page: impl Fn(&ColumnVector) -> Option<&[T]> + Sync,
     ) {
         let mut parts = Vec::with_capacity(self.pages.len());
         for page in &self.pages {
-            let (part, rest) = values.split_at_mut(page.slots.len());
+            let (part, rest) = values.split_at_mut(page.len);
             parts.push((page, Mutex::new(part)));
             values = rest;
         }
         db.pool.execute_each(&parts, |(page, part)| {
             let mut part = part.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(key) = &page.keys[at] {
-                part.iter_mut().zip(&page.slots).for_each(|(out, &slot)| *out = value(key, slot));
+            match (page.keys[at].as_ref().and_then(&of_page), &page.slots) {
+                (Some(values), None) => part.copy_from_slice(values),
+                (Some(values), Some(slots)) => part.iter_mut().zip(slots).for_each(|(out, &slot)| *out = values[slot]),
+                (None, _) => {}
             }
         });
     }
@@ -207,7 +230,7 @@ impl JoinScan {
         let mut used = Vec::new();
         let mut left = rows;
         for page in &self.pages {
-            let end = left.partition_point(|&row| row < page.before + page.slots.len());
+            let end = left.partition_point(|&row| row < page.before + page.len);
             if end > 0 {
                 used.push((page, &left[..end]));
             }
@@ -223,7 +246,7 @@ impl JoinScan {
             for (page, rows) in *shard {
                 page_held.set(&what, || page_bytes(&page.page))?;
                 let batch = reader.batch(&self.schema, &page.page, &rest, false)?;
-                let slots = rows.iter().map(|row| page.slots[row - page.before]);
+                let slots = rows.iter().map(|row| page.slot(row - page.before));
                 for (part, &at) in parts.iter_mut().zip(&read) {
                     let column = &self.schema.columns[self.kept[at]];
                     part.push(match &batch.columns[self.kept[at]] {
@@ -280,17 +303,18 @@ impl JoinScan {
             let mut reader = PageReader::new(&db.path, &db.cache);
             let mut rows: Vec<Vec<Value>> = Vec::new();
             let mut skipped = 0;
-            for KeptPage { page, slots, keys, .. } in *shard {
+            for kept_page in *shard {
+                let KeptPage { page, keys, .. } = kept_page;
+                let slots = (0..kept_page.len).map(|at| kept_page.slot(at));
                 let value = |column: &Option<ColumnVector>, slot| {
                     column.as_ref().map_or(Value::Null, |column| column.get_value(slot))
                 };
-                let mut found = Vec::new();
-                let slots = match &partners {
-                    None => slots,
+                let slots: Vec<usize> = match &partners {
+                    None => slots.collect(),
                     Some((table, parts)) => {
                         let mut key = vec![Value::Null; parts.len()];
                         let all: Vec<usize> = (0..parts.len()).collect();
-                        found.extend(slots.iter().copied().filter(|&slot| {
+                        slots.filter(|&slot| {
                             for (value_of, &part) in key.iter_mut().zip(parts) {
                                 *value_of = value(&keys[part], slot);
                             }
@@ -304,8 +328,8 @@ impl JoinScan {
                                 skipped += pairs.len();
                             }
                             stays
-                        }));
-                        &found
+                        })
+                        .collect()
                     }
                 };
                 if slots.is_empty() {
