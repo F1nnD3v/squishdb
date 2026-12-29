@@ -1265,6 +1265,11 @@ impl Plan<'_> {
 #[derive(Default)]
 struct PairMap {
     pairs: Vec<Pair>,
+    /// The first pair with each `prev` from `FEW_PREVS` on, or `EMPTY`. The other `later` pairs are
+    /// in `slots`. In many chains most keys have one value of the next column, which then needs no
+    /// hashing. Empty if no pair with such a `prev` has come, or if each code has a slot.
+    firsts: Vec<u32>,
+    later: usize,
     slots: Vec<u32>,
     /// The code of the first slot, if the codes are close enough to have a slot each. Every `prev`
     /// is 0 then, and the last slot is the one of NULL.
@@ -1280,6 +1285,9 @@ struct Pair {
 }
 
 const EMPTY: u32 = u32::MAX;
+
+/// Pairs whose `prev` is below this are always in the slots. So few keys mostly have many values each.
+const FEW_PREVS: u32 = 1024;
 
 impl Pair {
     #[inline]
@@ -1337,6 +1345,7 @@ impl PairMap {
         // Sorted keys keep growing, so the free slots are above.
         let slots = (2 * (span + 1)).min(most) as usize + 1;
         self.slots = vec![EMPTY; slots];
+        self.later = 0;
         self.pairs.reserve(more);
         self.first_code = Some(low);
         for (id, &pair) in self.pairs.iter().enumerate() {
@@ -1363,13 +1372,13 @@ impl PairMap {
             self.first_code = None;
             self.slots.clear();
         }
-        if (self.pairs.len() + 1) * 3 > self.slots.len() * 2 {
-            // `merge_all` leaves pairs without slots.
-            self.slots = PairMap::slots_for(self.pairs.len() + 1);
-            for id in 0..self.pairs.len() {
-                let i = self.slot_of(self.pairs[id]);
-                self.slots[i] = id as u32;
+        if pair.prev >= FEW_PREVS {
+            if let Some(found) = self.insert_first(pair) {
+                return found;
             }
+        }
+        if (self.later + 1) * 3 > self.slots.len() * 2 {
+            self.hash_later();
         }
         let i = self.slot_of(pair);
         if self.slots[i] != EMPTY {
@@ -1377,12 +1386,62 @@ impl PairMap {
         }
         let id = self.pairs.len() as u32;
         self.slots[i] = id;
+        self.later += 1;
         self.pairs.push(pair);
         (id, true)
     }
 
+    /// `insert` if the pair is the first one with its `prev`, or becomes that.
+    #[inline(never)]
+    fn insert_first(&mut self, pair: Pair) -> Option<(u32, bool)> {
+        if self.slots.is_empty() {
+            self.hash_later();
+        }
+        let prev = pair.prev as usize;
+        if prev >= self.firsts.len() {
+            self.firsts.resize(prev + 1, EMPTY);
+        }
+        let first = self.firsts[prev];
+        if first == EMPTY {
+            let id = self.pairs.len() as u32;
+            self.firsts[prev] = id;
+            self.pairs.push(pair);
+            return Some((id, true));
+        }
+        (self.pairs[first as usize] == pair).then_some((first, false))
+    }
+
+    /// Puts all pairs but the first ones into new slots, with room for one more.
+    #[cold]
+    #[inline(never)]
+    fn hash_later(&mut self) {
+        // `merge_all` leaves pairs without slots, so the first ones are not known yet.
+        if self.slots.is_empty() {
+            for (id, pair) in self.pairs.iter().enumerate() {
+                let prev = pair.prev as usize;
+                if pair.prev >= FEW_PREVS {
+                    if prev >= self.firsts.len() {
+                        self.firsts.resize(prev + 1, EMPTY);
+                    }
+                    if self.firsts[prev] == EMPTY {
+                        self.firsts[prev] = id as u32;
+                        continue;
+                    }
+                }
+                self.later += 1;
+            }
+        }
+        self.slots = PairMap::slots_for(self.later + 1);
+        for (id, &pair) in self.pairs.iter().enumerate() {
+            if pair.prev < FEW_PREVS || self.firsts[pair.prev as usize] != id as u32 {
+                let i = self.slot_of(pair);
+                self.slots[i] = id as u32;
+            }
+        }
+    }
+
     fn mem_bytes(&self) -> usize {
-        self.pairs.len() * std::mem::size_of::<Pair>() + self.slots.len() * 4
+        self.pairs.len() * std::mem::size_of::<Pair>() + (self.firsts.len() + self.slots.len()) * 4
     }
 }
 
@@ -2194,7 +2253,7 @@ impl Merged {
         // Only the keys are read from now on.
         for part in &mut parts {
             part.aggs.clear();
-            part.keys.iter_mut().for_each(|key| key.map.slots = Vec::new());
+            part.keys.iter_mut().for_each(|key| (key.map.firsts, key.map.slots) = (Vec::new(), Vec::new()));
         }
         // A part without rows, or with only NULLs in a key, does not know the type of the key.
         for k in 0..plan.keys.len() {
@@ -2963,6 +3022,29 @@ mod tests {
                 for (id, &pair) in serial[level].map.pairs.iter().enumerate() {
                     assert_eq!(together[level].map.insert(pair), (id as u32, false));
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn first_pairs_get_the_numbers_of_a_hash_map() {
+        for prevs in [1, 1500, 40_000] {
+            for merged in [false, true] {
+                let (mut map, mut want) = (PairMap::default(), std::collections::HashMap::new());
+                for i in 0..60_000u64 {
+                    if merged && i == 20_000 {
+                        // Like `merge_all`, which leaves only the pairs.
+                        map = PairMap { pairs: map.pairs, ..PairMap::default() };
+                    }
+                    let n = splitmix64(i);
+                    let null = n % 5 == 0;
+                    let code = if null { 0 } else { (n >> 40) as i64 % 3 };
+                    let pair = Pair { prev: (n >> 8) as u32 % prevs, null, code };
+                    let next = want.len() as u32;
+                    let id = *want.entry((pair.prev, null, code)).or_insert(next);
+                    assert_eq!(map.insert(pair), (id, id == next), "{prevs} {merged} {i}");
+                }
+                assert_eq!(map.pairs.len(), want.len());
             }
         }
     }
