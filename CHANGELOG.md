@@ -4,6 +4,20 @@ All notable changes to SquishDB are listed here. The format follows Keep a Chang
 
 ## [Unreleased]
 
+## [0.6.0-alpha.4] - 2026-12-29
+
+This release makes queries faster and does not change their results. It writes format 5 (`SQSHDB05`), as every release since `v0.5.0-alpha.1` does, and those releases can open its files. It upgrades `SQSHDB04` files when it opens them for writing. That upgrade cannot be reversed, so copy such a file first.
+
+### Changed
+
+- Joins with aggregates over INTEGER keys are faster. TPC-H Q5 takes 40% less time on one CPU (#215, #216, #217).
+- Filters on INTEGER columns and on texts with few different values test whole columns, and integers stored as differences take less than half the time to read. TPC-H Q12 takes 42% less time on one CPU (#204, #205).
+- `GROUP BY` one integer column with few different values looks up a small table instead of the hash map, and `COUNT` and `AVG` count the rows of large groups faster. Grouping the taxi data by payment type takes 22% less time on one CPU (#207).
+- `GROUP BY` several texts with few different values takes about a third less time in TPC-H Q1 on one CPU (#196).
+- `GROUP BY` several columns no longer hashes the later columns if the first ones decide the group, and `ORDER BY` with `LIMIT` picks its groups faster. ClickBench Q33 takes 20% less time on one CPU (#209, #210).
+- The workers share what they have found for an `ORDER BY` with `LIMIT` over many groups. ClickBench Q40 takes 14% less time on one CPU (#213).
+- The README, guide and site have benchmark results measured at commit bc5a0ea. SquishDB beats SQLite on all 74 real workload queries that ran and DuckDB on 36 of them.
+
 ## [0.6.0-alpha.3] - 2026-12-27
 
 This release makes queries faster and use less memory. It writes format 5 (`SQSHDB05`), as every release since `v0.5.0-alpha.1` does, and those releases can open its files. It upgrades `SQSHDB04` files when it opens them for writing. That upgrade cannot be reversed, so copy such a file first.
