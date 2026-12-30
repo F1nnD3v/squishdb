@@ -472,7 +472,7 @@ fn a_bulk_load_converts_and_rejects_rows_like_an_insert() {
     });
     let show = |db: &mut Database| format!("{:?}", db.scan_all("t").unwrap());
     for wrong in batches {
-        let mut rows: Vec<_> = (0..3000).map(row).collect();
+        let mut rows: Vec<_> = (0..5000).map(row).collect();
         for &(r, c, v) in wrong {
             rows[r][c] = v.clone();
         }

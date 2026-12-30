@@ -355,7 +355,9 @@ fn for_row_parts<T: Send, R: Send>(
     rows: &mut [T],
     f: impl Fn(&mut [T]) -> R + Sync,
 ) -> Vec<R> {
-    let parts: Vec<_> = rows.chunks_mut(1024).map(std::sync::Mutex::new).collect();
+    // Starting the workers takes longer than a pass over fewer rows.
+    let part_rows = if rows.len() < 4096 { 4096 } else { 1024 };
+    let parts: Vec<_> = rows.chunks_mut(part_rows).map(std::sync::Mutex::new).collect();
     pool.execute_each(&parts, |part| f(&mut part.lock().unwrap_or_else(|e| e.into_inner())))
 }
 
