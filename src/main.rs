@@ -1275,6 +1275,7 @@ mod tests {
                 }
             }
             raw = read_raw_batch(&mut &stream[..], 4, rows as u64, raw).unwrap();
+            assert_eq!(raw.bytes, stream);
             for threads in [1, 3, 8] {
                 let got = raw_batch_values(&raw, 4, threads).unwrap();
                 assert_eq!(format!("{got:?}"), format!("{want:?}"), "{rows} rows, {threads} threads");
