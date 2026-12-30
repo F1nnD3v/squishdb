@@ -371,6 +371,15 @@ impl BloomFilter {
         Self::from_hashes(ints.iter().map(|&i| hash_i64(i)).collect(), range, Some(max_bytes))
     }
 
+    /// `build_for_column_refs_budgeted` for the TEXT values of a column that are not NULL.
+    pub(crate) fn build_for_texts_budgeted(texts: &[&str], max_bytes: usize) -> Option<Self> {
+        if texts.iter().any(|t| t.len() > BLOOM_MAX_VALUE_BYTES) {
+            return None;
+        }
+        // Without a value the column has less than 16 of them either way.
+        Self::from_hashes(texts.iter().map(|t| hash_str(t)).collect(), None, Some(max_bytes))
+    }
+
     /// `hashes` has one hash for each value that is not NULL. `int_range` is the smallest and the
     /// largest value if all are integers.
     fn from_hashes(
