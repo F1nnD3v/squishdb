@@ -540,7 +540,7 @@ db.insert_batch("metrics", batch)?;
 db.commit()?;
 db.checkpoint()?;
 
-// Direct PAX-v4 bulk load, straight into compressed pages
+// Direct PAX-v4 bulk load (fastest for initial ingestion)
 let bulk: Vec<Vec<Value>> = (10_000..50_000)
     .map(|i| vec![Value::Integer(1700000000 + i), Value::Text("web-02".into()), Value::Real(0.35)])
     .collect();
@@ -926,6 +926,6 @@ python3 benchmarks/test_latency.py
 
 **File size did not drop after `DELETE`.** Deletes write slot tombstones instead of rewriting compressed pages. Run `VACUUM;` to rebuild pages and reclaim space.
 
-**Slow single-row `INSERT` loop.** With `sync_wal = true`, each auto-commit insert waits for a disk fsync (a median of 8,110 rows/sec in our [throughput report](benchmarks/throughput_results.json), on a volume that skips disk cache flushes). Wrap loops in `BEGIN; ... COMMIT;`, or call `insert_batch` or `bulk_insert`.
+**Slow single-row `INSERT` loop.** With `sync_wal = true`, each auto-commit insert waits for a disk fsync (a median of 3,061 rows/sec in our [throughput report](benchmarks/throughput_results.json), on a volume that skips disk cache flushes). Wrap loops in `BEGIN; ... COMMIT;`, or call `insert_batch` or `bulk_insert`.
 
 **Verifying index or vectorized execution.** Prefix any `SELECT` with `EXPLAIN` to see whether SquishDB used the metadata `COUNT(*)` path, vectorized `GROUP BY`, a columnar hash aggregate, paged secondary index lookup, zone-map pruning, or Bloom pruning.
