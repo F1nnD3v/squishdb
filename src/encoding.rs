@@ -122,23 +122,20 @@ fn bitpack_encode_iter<I: ExactSizeIterator<Item = u64>>(
     let total_bytes = total_bits.div_ceil(8);
     out.reserve(total_bytes);
 
-    let mut acc: u128 = 0;
-    let mut acc_bits: u32 = 0;
     let bw = bit_width as u32;
-    let mask: u128 = (1u128 << bw) - 1;
-
+    let mask = (1u64 << bw) - 1;
+    let (mut acc, mut acc_bits) = (0u64, 0u32);
     for v in values {
-        acc |= ((v as u128) & mask) << acc_bits;
+        let v = v & mask;
+        acc |= v << acc_bits;
         acc_bits += bw;
-        while acc_bits >= 8 {
-            out.push((acc & 0xFF) as u8);
-            acc >>= 8;
-            acc_bits -= 8;
+        if acc_bits >= 64 {
+            out.extend_from_slice(&acc.to_le_bytes());
+            acc_bits -= 64;
+            acc = v >> (bw - acc_bits);
         }
     }
-    if acc_bits > 0 {
-        out.push((acc & 0xFF) as u8);
-    }
+    out.extend_from_slice(&acc.to_le_bytes()[..acc_bits.div_ceil(8) as usize]);
 }
 
 pub fn bitpack_encode(values: &[u64], bit_width: u8, out: &mut Vec<u8>) {
@@ -228,6 +225,63 @@ pub enum IntCodec {
     Raw = 6,
 }
 
+/// Bytes that `write_uvarint` writes.
+fn uvarint_len(v: u64) -> usize {
+    (70 - (v | 1).leading_zeros() as usize) / 7
+}
+
+fn zigzag_varint_len(v: i64) -> usize {
+    uvarint_len(zigzag_encode(v))
+}
+
+fn zigzag_deltas(vals: &[i64]) -> impl ExactSizeIterator<Item = u64> + '_ {
+    vals.windows(2).map(|w| zigzag_encode(w[1].wrapping_sub(w[0])))
+}
+
+/// Calls `run` with the value and the length of each run of equal values, until it returns false.
+fn for_each_run(vals: &[i64], mut run: impl FnMut(i64, u64) -> bool) {
+    let mut start = 0;
+    for i in 1..=vals.len() {
+        if i == vals.len() || vals[i] != vals[start] {
+            if !run(vals[start], (i - start) as u64) {
+                return;
+            }
+            start = i;
+        }
+    }
+}
+
+/// The different values in the order of their first row, and the number of the value of each row.
+/// `None` for more than `max_entries` values, or if their stream has `limit` bytes or more.
+fn dictionary(vals: &[i64], max_entries: usize, limit: usize) -> Option<(Vec<i64>, Vec<u64>, usize)> {
+    // Mixing keeps different values different. The seed keeps a crafted column from colliding.
+    let seed = RandomState::new().hash_one(0);
+    let mut map: HashMap<u64, u64, IdentityBuildHasher> = HashMap::default();
+    let mut dict: Vec<i64> = Vec::new();
+    let mut indices: Vec<u64> = Vec::with_capacity(vals.len());
+    let (mut value_bytes, mut len) = (0, 0);
+    for &v in vals {
+        let next = dict.len() as u64;
+        let index = *map.entry(splitmix64(v as u64 ^ seed)).or_insert(next);
+        if index == next {
+            if dict.len() >= max_entries {
+                return None;
+            }
+            dict.push(v);
+            value_bytes += zigzag_varint_len(v);
+            // More values only make it longer.
+            let packed = (vals.len() * bits_needed(next) as usize).div_ceil(8);
+            len = uvarint_len(next + 1) + value_bytes + 1 + packed;
+            if len >= limit {
+                return None;
+            }
+        }
+        indices.push(index);
+    }
+    Some((dict, indices, len))
+}
+
+/// Writes the shortest stream. It adds up the length of each one first and writes only that one.
 pub fn encode_i64_stream(vals: &[i64], out: &mut Vec<u8>) -> IntCodec {
     if vals.is_empty() {
         out.push(IntCodec::Raw as u8);
@@ -242,184 +296,96 @@ pub fn encode_i64_stream(vals: &[i64], out: &mut Vec<u8>) -> IntCodec {
         return IntCodec::Constant;
     }
 
-    let raw_len = vals.len() * 8;
     let mut best_codec = IntCodec::Raw;
-    let mut best_len = raw_len;
-    let mut best_buf: Vec<u8> = Vec::new();
+    let mut best_len = vals.len() * 8;
 
     // 2. FOR (Frame-of-Reference) + Bitpack
-    {
-        let mut min_v = i64::MAX;
-        let mut max_v = i64::MIN;
-        for &v in vals {
-            if v < min_v {
-                min_v = v;
-            }
-            if v > max_v {
-                max_v = v;
-            }
-        }
-        let span = (max_v as u64).wrapping_sub(min_v as u64);
-        let bw = bits_needed(span);
-        let est = 12 + (vals.len() * bw as usize).div_ceil(8);
-        if est < best_len {
-            let mut cand = Vec::with_capacity(est);
-            write_zigzag_varint(min_v, &mut cand);
-            cand.push(bw);
-            bitpack_encode_iter(
-                vals.iter().map(|&v| (v as u64).wrapping_sub(min_v as u64)),
-                bw,
-                &mut cand,
-            );
-            if cand.len() < best_len {
-                best_len = cand.len();
-                best_buf = cand;
-                best_codec = IntCodec::ForBitpack;
-            }
-        }
+    let (min_v, max_v) = vals.iter().fold((first, first), |(min, max), &v| (min.min(v), max.max(v)));
+    let for_bits = bits_needed(max_v.wrapping_sub(min_v) as u64);
+    let packed = (vals.len() * for_bits as usize).div_ceil(8);
+    if 12 + packed < best_len {
+        best_len = zigzag_varint_len(min_v) + 1 + packed;
+        best_codec = IntCodec::ForBitpack;
     }
 
-    // 3. Delta + ZigZag + Bitpack  AND  4. Delta + ZigZag + Varint
-    if vals.len() >= 2 {
-        let mut zdeltas = Vec::with_capacity(vals.len() - 1);
-        let mut max_z = 0u64;
-        for w in vals.windows(2) {
-            let d = (w[1] as u64).wrapping_sub(w[0] as u64) as i64;
-            let z = zigzag_encode(d);
-            if z > max_z {
-                max_z = z;
-            }
-            zdeltas.push(z);
-        }
-
-        // 3a. Delta + Bitpack
-        let bw = bits_needed(max_z);
-        let est = 12 + (zdeltas.len() * bw as usize).div_ceil(8);
-        if est < best_len {
-            let mut cand = Vec::with_capacity(est);
-            write_zigzag_varint(first, &mut cand);
-            cand.push(bw);
-            bitpack_encode(&zdeltas, bw, &mut cand);
-            if cand.len() < best_len {
-                best_len = cand.len();
-                best_buf = cand;
-                best_codec = IntCodec::DeltaBitpack;
-            }
-        }
-
-        // 3b. Delta + Varint (wins when occasional outliers inflate bit width)
-        {
-            let mut cand = Vec::with_capacity(best_len.min(vals.len() * 2));
-            write_zigzag_varint(first, &mut cand);
-            for &z in &zdeltas {
-                write_uvarint(z, &mut cand);
-                if cand.len() >= best_len {
-                    break;
-                }
-            }
-            if cand.len() < best_len {
-                best_len = cand.len();
-                best_buf = cand;
-                best_codec = IntCodec::DeltaVarint;
-            }
-        }
+    // 3. Delta + ZigZag + Bitpack
+    let (max_z, varint_bytes) =
+        zigzag_deltas(vals).fold((0, 0), |(max, bytes), z| (z.max(max), bytes + uvarint_len(z)));
+    let delta_bits = bits_needed(max_z);
+    let packed = ((vals.len() - 1) * delta_bits as usize).div_ceil(8);
+    if 12 + packed < best_len {
+        best_len = zigzag_varint_len(first) + 1 + packed;
+        best_codec = IntCodec::DeltaBitpack;
     }
 
-    // 5. RLE (Run-Length Encoding) with early abort if too many runs
-    {
-        let max_runs = vals.len() / 2;
-        let mut run_count = 1usize;
-        let mut prev = vals[0];
-        for &v in &vals[1..] {
-            if v != prev {
-                run_count += 1;
-                if run_count >= max_runs {
-                    break;
-                }
-                prev = v;
-            }
-        }
-        if run_count < max_runs && run_count * 2 < best_len {
-            let mut cand = Vec::with_capacity(run_count * 4);
-            write_uvarint(run_count as u64, &mut cand);
-            let mut cur = vals[0];
-            let mut len = 1u64;
-            let mut aborted = false;
-            for &v in &vals[1..] {
-                if v == cur {
-                    len += 1;
-                } else {
-                    write_zigzag_varint(cur, &mut cand);
-                    write_uvarint(len, &mut cand);
-                    if cand.len() >= best_len {
-                        aborted = true;
-                        break;
-                    }
-                    cur = v;
-                    len = 1;
-                }
-            }
-            if !aborted {
-                write_zigzag_varint(cur, &mut cand);
-                write_uvarint(len, &mut cand);
-                if cand.len() < best_len {
-                    best_len = cand.len();
-                    best_buf = cand;
-                    best_codec = IntCodec::Rle;
-                }
-            }
+    // 4. Delta + ZigZag + Varint (wins when occasional outliers inflate bit width)
+    let len = zigzag_varint_len(first) + varint_bytes;
+    if len < best_len {
+        best_len = len;
+        best_codec = IntCodec::DeltaVarint;
+    }
+
+    // 5. RLE (Run-Length Encoding), unless there are too many runs
+    let runs = 1 + vals.windows(2).filter(|w| w[0] != w[1]).count();
+    if runs < vals.len() / 2 && runs * 2 < best_len {
+        let mut len = uvarint_len(runs as u64);
+        for_each_run(vals, |v, rows| {
+            len += zigzag_varint_len(v) + uvarint_len(rows);
+            len < best_len
+        });
+        if len < best_len {
+            best_len = len;
+            best_codec = IntCodec::Rle;
         }
     }
 
     // 6. Dictionary + Bitpack (skip if already compressed below 2 bits/val)
+    let mut dict = None;
     if vals.len() >= 8 && best_len > vals.len() / 4 + 8 {
-        let max_dict = (vals.len() / 2).min(8192);
-        // Mixing keeps different values different. The seed keeps a crafted column from colliding.
-        let seed = RandomState::new().hash_one(0);
-        let mut map: HashMap<u64, u64, IdentityBuildHasher> = HashMap::default();
-        let mut dict: Vec<i64> = Vec::new();
-        let mut indices: Vec<u64> = Vec::with_capacity(vals.len());
-        let mut ok = true;
-        for &v in vals {
-            let key = splitmix64(v as u64 ^ seed);
-            if let Some(&idx) = map.get(&key) {
-                indices.push(idx);
-            } else {
-                if dict.len() >= max_dict {
-                    ok = false;
-                    break;
-                }
-                let idx = dict.len() as u64;
-                map.insert(key, idx);
-                dict.push(v);
-                indices.push(idx);
-            }
-        }
-        if ok && !dict.is_empty() {
-            let bw = bits_needed((dict.len() - 1) as u64);
-            let mut cand = Vec::with_capacity(dict.len() * 4 + (indices.len() * bw as usize).div_ceil(8));
-            write_uvarint(dict.len() as u64, &mut cand);
-            for &d in &dict {
-                write_zigzag_varint(d, &mut cand);
-            }
-            cand.push(bw);
-            bitpack_encode(&indices, bw, &mut cand);
-            if cand.len() < best_len {
-                best_buf = cand;
-                best_codec = IntCodec::Dictionary;
-            }
+        dict = dictionary(vals, (vals.len() / 2).min(8192), best_len);
+        if let Some((.., len)) = dict {
+            best_len = len;
+            best_codec = IntCodec::Dictionary;
         }
     }
 
+    let start = out.len();
+    out.reserve(1 + best_len);
     out.push(best_codec as u8);
-    if best_codec == IntCodec::Raw {
-        out.reserve(raw_len);
-        for &v in vals {
-            out.extend_from_slice(&v.to_le_bytes());
+    match best_codec {
+        IntCodec::ForBitpack => {
+            write_zigzag_varint(min_v, out);
+            out.push(for_bits);
+            bitpack_encode_iter(vals.iter().map(|&v| v.wrapping_sub(min_v) as u64), for_bits, out);
         }
-    } else {
-        out.extend_from_slice(&best_buf);
+        IntCodec::DeltaBitpack => {
+            write_zigzag_varint(first, out);
+            out.push(delta_bits);
+            bitpack_encode_iter(zigzag_deltas(vals), delta_bits, out);
+        }
+        IntCodec::DeltaVarint => {
+            write_zigzag_varint(first, out);
+            zigzag_deltas(vals).for_each(|z| write_uvarint(z, out));
+        }
+        IntCodec::Rle => {
+            write_uvarint(runs as u64, out);
+            for_each_run(vals, |v, rows| {
+                write_zigzag_varint(v, out);
+                write_uvarint(rows, out);
+                true
+            });
+        }
+        IntCodec::Dictionary => {
+            let (dict, indices, _) = dict.unwrap();
+            write_uvarint(dict.len() as u64, out);
+            dict.iter().for_each(|&v| write_zigzag_varint(v, out));
+            let bits = bits_needed(dict.len() as u64 - 1);
+            out.push(bits);
+            bitpack_encode(&indices, bits, out);
+        }
+        IntCodec::Constant | IntCodec::Raw => vals.iter().for_each(|v| out.extend_from_slice(&v.to_le_bytes())),
     }
+    debug_assert_eq!(out.len() - start, 1 + best_len);
     best_codec
 }
 
@@ -1566,6 +1532,99 @@ mod tests {
         let mut got = Vec::new();
         assert_eq!(encode_i64_stream(&vals, &mut got), IntCodec::Dictionary);
         assert!(got == want);
+    }
+
+    /// Writes every stream in full and keeps the shortest, like the encoder did up to v0.6.0-alpha.5.
+    fn shortest_of_all(vals: &[i64]) -> Vec<u8> {
+        let pack = |head: Vec<u8>, values: &[u64]| {
+            let bits = bits_needed(*values.iter().max().unwrap());
+            let mut out = [head, vec![bits]].concat();
+            let at = out.len();
+            out.resize(at + (values.len() * bits as usize).div_ceil(8), 0);
+            for i in 0..values.len() * bits as usize {
+                out[at + i / 8] |= ((values[i / bits as usize] >> (i % bits as usize) & 1) as u8) << (i % 8);
+            }
+            out
+        };
+        let varints = |values: &[i64]| {
+            let mut out = Vec::new();
+            values.iter().for_each(|&v| write_zigzag_varint(v, &mut out));
+            out
+        };
+        let counted = |count: usize, rest: Vec<u8>| {
+            let mut out = Vec::new();
+            write_uvarint(count as u64, &mut out);
+            [out, rest].concat()
+        };
+        let n = vals.len();
+        if n > 0 && vals.iter().all(|v| *v == vals[0]) {
+            return [vec![0], varints(&vals[..1])].concat();
+        }
+        let mut best = (6, vals.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>());
+        if n == 0 {
+            return vec![6];
+        }
+        let min = *vals.iter().min().unwrap();
+        let deltas: Vec<i64> = vals.windows(2).map(|w| w[1].wrapping_sub(w[0])).collect();
+        let zigzags: Vec<u64> = deltas.iter().map(|&d| zigzag_encode(d)).collect();
+        let offsets: Vec<u64> = vals.iter().map(|v| v.wrapping_sub(min) as u64).collect();
+        for (tag, first, values) in [(1, min, &offsets), (2, vals[0], &zigzags)] {
+            let packed = pack(varints(&[first]), values);
+            if 12 + packed.len() - 1 - varints(&[first]).len() < best.1.len() {
+                best = (tag, packed);
+            }
+        }
+        let chunks: Vec<&[i64]> = vals.chunk_by(|a, b| a == b).collect();
+        let mut runs = Vec::new();
+        for chunk in &chunks {
+            write_zigzag_varint(chunk[0], &mut runs);
+            write_uvarint(chunk.len() as u64, &mut runs);
+        }
+        let varint = [varints(&vals[..1]), varints(&deltas)].concat();
+        if varint.len() < best.1.len() {
+            best = (3, varint);
+        }
+        let runs = counted(chunks.len(), runs);
+        if chunks.len() < n / 2 && runs.len() < best.1.len() {
+            best = (4, runs);
+        }
+        let mut dict: Vec<i64> = Vec::new();
+        let mut entry = HashMap::new();
+        let ids: Vec<u64> = vals.iter().map(|&v| *entry.entry(v).or_insert_with(|| { dict.push(v); dict.len() as u64 - 1 })).collect();
+        if n >= 8 && best.1.len() > n / 4 + 8 && dict.len() <= (n / 2).min(8192) {
+            let packed = pack(counted(dict.len(), varints(&dict)), &ids);
+            if packed.len() < best.1.len() {
+                best = (5, packed);
+            }
+        }
+        [vec![best.0], best.1].concat()
+    }
+
+    #[test]
+    fn the_encoder_writes_the_shortest_stream() {
+        let mut seen = [0; 7];
+        for seed in 0..if cfg!(debug_assertions) { 6000u64 } else { 40_000 } {
+            let random = |i: usize| splitmix64(seed << 20 | i as u64);
+            let pick = |i: usize, of: &[u64]| of[(random(1 << 19 | i) % of.len() as u64) as usize];
+            let n = pick(0, &[0, 1, 2, 3, 7, 8, 9, 40, 63, 64, 65, 300, 1000]) as usize;
+            let n = if seed % 500 == 0 { 20_000 } else { n };
+            let base = pick(1, &[0, 100, 1 << 62, i64::MIN as u64, i64::MAX as u64, (-60i64) as u64]);
+            let bits = random(1 << 18) % 65;
+            let (run, spread) = (pick(2, &[1, 1, 2, 3, 20]) as usize, pick(3, &[1, 1, 1_000_003, 1 << 40]));
+            let (step, rare) = (pick(4, &[0, 0, 1, 1000]), pick(5, &[0, 0, 50]));
+            let value = |i: usize| {
+                let noise = if bits == 0 { 0 } else { random(i / run) >> (64 - bits) };
+                let far = if rare > 0 && random(i) % rare == 0 { random(i + n) } else { 0 };
+                base.wrapping_add(noise.wrapping_mul(spread)).wrapping_add((i / run) as u64 * step).wrapping_add(far) as i64
+            };
+            let vals: Vec<i64> = (0..n).map(value).collect();
+            let mut out = vec![9];
+            let codec = encode_i64_stream(&vals, &mut out);
+            assert!(out[1..] == shortest_of_all(&vals), "seed {seed}, {n} rows, {codec:?}");
+            assert_eq!(decode_i64_stream(&out, &mut 1, n).unwrap(), vals);
+            seen[codec as usize] += 1;
+        }
+        assert!(seen.iter().all(|&count| count > 20), "{seen:?}");
     }
 
     #[test]
