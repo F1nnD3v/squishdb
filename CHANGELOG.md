@@ -11,7 +11,7 @@ This release makes loading and some aggregates faster and does not change query 
 ### Changed
 
 - For the five real workload presets, `import-bin` takes 25 to 42% less time on Linux with 4 CPUs and 47 to 73% less on Windows with 8 workers. The workers encode the columns of a page in parallel, check and free the rows of a bulk load, and encode numbers with shorter loops. A second thread reads the next batch in the meantime. The files keep the same bytes (#229, #230, #231, #232).
-- `import-bin` uses more memory, because one more batch waits while the workers encode. The peak of the ClickBench load went from 308 to 406 MiB on Linux and from 641 to 1,239 MiB on macOS (#241, #244).
+- `import-bin` uses more memory, because one more batch waits while the workers encode. The peak of the ClickBench load went from 308 to 406 MiB on Linux and from 641 to 1,239 MiB on macOS. The peak of the taxi data load on macOS went from 137 to 567 MiB (#241, #244).
 - On Linux, bulk loads of 5,000 to 16,000 rows take 0.3 to 0.6 ms longer.
 - A load of one column with long texts does not get faster.
 - Aggregates share their pages better between the workers, and sums of whole REAL numbers run on all of them. With 4 workers, TPC-H Q18 takes 33% less time and ClickBench Q21 38% less. The first read of a REAL column with a fraction in an early page can take up to 19% longer, and a sum over many groups can use more memory (#219, #220, #221).

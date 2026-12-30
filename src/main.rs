@@ -630,16 +630,18 @@ fn read_u8_one<R: Read>(r: &mut R) -> Result<u8> {
 }
 
 /// The rows of one `bulk_insert` as they are in the stream. They take less memory than `Value`s.
+#[derive(Default)]
 struct RawBatch {
     bytes: Vec<u8>,
     /// Where each row starts in `bytes`.
     rows: Vec<usize>,
 }
 
-/// Reads and checks the next rows of a stream, at most `max_rows`.
-fn read_raw_batch<R: Read>(reader: &mut R, num_cols: usize, max_rows: u64) -> Result<RawBatch> {
+/// Reads and checks the next rows of a stream, at most `max_rows`. They replace those in `raw`.
+fn read_raw_batch<R: Read>(reader: &mut R, num_cols: usize, max_rows: u64, mut raw: RawBatch) -> Result<RawBatch> {
     let chunk_size = squishdb::pax::DEFAULT_PAGE_ROWS * 4;
-    let mut raw = RawBatch { bytes: Vec::new(), rows: Vec::new() };
+    raw.bytes.clear();
+    raw.rows.clear();
     let mut batch_bytes = 0;
     while (raw.rows.len() as u64) < max_rows && raw.rows.len() < chunk_size && batch_bytes < IMPORT_BATCH_BYTES {
         raw.rows.push(raw.bytes.len());
@@ -787,14 +789,18 @@ fn run_import_bin(
         }
 
         let num_rows = read_u64_le(&mut reader)?;
+        // Two batches take turns. macOS keeps large blocks that a thread frees, so new ones for each batch
+        // took the peak of a taxi data load from 134 to 568 MiB.
+        let (used_tx, used) = mpsc::channel();
         let store = |db: &mut Database, raw: RawBatch| {
             let batch = raw_batch_values(&raw, num_cols, build_threads())?;
-            drop(raw);
+            let _ = used_tx.send(raw); // Frees it if no batch follows.
             db.bulk_insert(&table_name, batch)
         };
-        let first = read_raw_batch(&mut reader, num_cols, num_rows)?;
+        let first = read_raw_batch(&mut reader, num_cols, num_rows, RawBatch::default())?;
         let mut left = num_rows - first.rows.len() as u64;
         if left == 0 {
+            drop(used);
             store(db, first)?;
             return Ok(());
         }
@@ -804,7 +810,7 @@ fn run_import_bin(
         let (tx, rx) = mpsc::sync_channel(0);
         let input = thread::Builder::new().name("squishdb-input".into()).spawn(move || -> Result<()> {
             while left > 0 {
-                let raw = read_raw_batch(&mut reader, num_cols, left)?;
+                let raw = read_raw_batch(&mut reader, num_cols, left, used.try_recv().unwrap_or_default())?;
                 left -= raw.rows.len() as u64;
                 if tx.send(raw).is_err() {
                     break; // The load failed and has its own error.
@@ -1224,7 +1230,9 @@ mod tests {
             let text = if i % 7 == 0 { Value::Null } else { Value::Text(format!("t\u{e9}xt {i}")) };
             vec![Value::Integer(i - 3000), Value::Real(i as f64 / 8.0), text, Value::Blob(vec![i as u8; i as usize % 5])]
         };
-        for rows in [0, 1, 4095, 4096, 9001] {
+        // Each batch goes into the memory of the one before.
+        let mut raw = RawBatch::default();
+        for rows in [9001, 0, 1, 4096, 4095] {
             let want: Vec<Vec<Value>> = (0..rows).map(row).collect();
             let mut stream = Vec::new();
             for value in want.iter().flatten() {
@@ -1236,7 +1244,7 @@ mod tests {
                     Value::Blob(b) => { stream.push(4); stream.extend((b.len() as u32).to_le_bytes()); stream.extend(b) }
                 }
             }
-            let raw = read_raw_batch(&mut &stream[..], 4, rows as u64).unwrap();
+            raw = read_raw_batch(&mut &stream[..], 4, rows as u64, raw).unwrap();
             for threads in [1, 3, 8] {
                 let got = raw_batch_values(&raw, 4, threads).unwrap();
                 assert_eq!(format!("{got:?}"), format!("{want:?}"), "{rows} rows, {threads} threads");
