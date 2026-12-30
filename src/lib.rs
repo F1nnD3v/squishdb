@@ -349,6 +349,16 @@ pub struct Database {
     _lock: Option<OsFileLock>,
 }
 
+/// Runs `f` on parts of `rows` on all workers. The results are in the order of the parts.
+fn for_row_parts<T: Send, R: Send>(
+    pool: &ParallelPool,
+    rows: &mut [T],
+    f: impl Fn(&mut [T]) -> R + Sync,
+) -> Vec<R> {
+    let parts: Vec<_> = rows.chunks_mut(1024).map(std::sync::Mutex::new).collect();
+    pool.execute_each(&parts, |part| f(&mut part.lock().unwrap_or_else(|e| e.into_inner())))
+}
+
 pub fn sort_rows_by_cluster(schema: &TableSchema, rows: &mut [Row]) {
     rows.sort_by(cluster_cmp(schema));
 }
@@ -3991,7 +4001,7 @@ impl Database {
         Ok(rowids)
     }
 
-    pub fn bulk_insert(&mut self, table: &str, batch: Vec<Vec<Value>>) -> Result<usize> {
+    pub fn bulk_insert(&mut self, table: &str, mut batch: Vec<Vec<Value>>) -> Result<usize> {
         self.require_writable()?;
         if batch.is_empty() {
             return Ok(0);
@@ -4008,26 +4018,38 @@ impl Database {
         let mut next_rowid = schema.next_rowid;
         let mut rows = Vec::with_capacity(batch.len());
 
-        for raw_vals in batch {
-            if raw_vals.len() != schema.columns.len() {
-                return Err(Error::InvalidData("Column count mismatch".into()));
-            }
-            let mut coerced = Vec::with_capacity(schema.columns.len());
-            for (c_idx, (v, col_def)) in raw_vals.iter().zip(&schema.columns).enumerate() {
-                let cv = v.coerce_for_column(col_def.col_type)?;
-                if (col_def.not_null || col_def.primary_key)
-                    && cv.is_null()
-                    && Some(c_idx) != pk_col
-                {
-                    return Err(Error::InvalidData(format!(
-                        "NOT NULL constraint failed on '{}.{}'",
-                        schema.name, col_def.name
-                    )));
+        // A part stops at its first bad row, and the first part with one decides the error.
+        let checked = for_row_parts(&self.pool, &mut batch, |part| -> Result<usize> {
+            let mut bytes = 0;
+            for values in part {
+                if values.len() != schema.columns.len() {
+                    return Err(Error::InvalidData("Column count mismatch".into()));
                 }
-                coerced.push(cv);
+                for (c_idx, (v, col_def)) in values.iter_mut().zip(&schema.columns).enumerate() {
+                    *v = std::mem::replace(v, Value::Null).into_column_type(col_def.col_type)?;
+                    if (col_def.not_null || col_def.primary_key)
+                        && v.is_null()
+                        && Some(c_idx) != pk_col
+                    {
+                        return Err(Error::InvalidData(format!(
+                            "NOT NULL constraint failed on '{}.{}'",
+                            schema.name, col_def.name
+                        )));
+                    }
+                }
+                values.shrink_to_fit();
+                bytes += std::mem::size_of::<Row>() + memory::values_bytes(values);
             }
+            Ok(bytes)
+        });
+        let mut new_bytes = 0;
+        for bytes in checked {
+            new_bytes += bytes?;
+        }
+
+        for mut values in batch {
             let rowid = if let Some(pk_i) = pk_col {
-                match coerced[pk_i] {
+                match values[pk_i] {
                     Value::Integer(id) => {
                         if id >= next_rowid {
                             next_rowid = id.saturating_add(1);
@@ -4037,7 +4059,7 @@ impl Database {
                     Value::Null => {
                         let id = next_rowid;
                         next_rowid = next_rowid.saturating_add(1);
-                        coerced[pk_i] = Value::Integer(id);
+                        values[pk_i] = Value::Integer(id);
                         id
                     }
                     _ => unreachable!(),
@@ -4047,13 +4069,9 @@ impl Database {
                 next_rowid = next_rowid.saturating_add(1);
                 id
             };
-            rows.push(Row {
-                rowid,
-                values: coerced,
-            });
+            rows.push(Row { rowid, values });
         }
 
-        let new_bytes: usize = rows.iter().map(memory::row_bytes).sum();
         let mut held = self.memory.hold();
         held.add(&format!("Loading rows into '{}'", schema.name), || {
             // The rows are in memory once as values and once in encoded pages.
@@ -4101,9 +4119,14 @@ impl Database {
                 0 => to_flush.len(),
                 n => n * page_rows,
             };
+            let sizes = for_row_parts(&self.pool, &mut to_flush, |part| -> Vec<usize> {
+                part.iter().map(memory::row_bytes).collect()
+            })
+            .concat();
             let remainder = to_flush.split_off(full_len);
 
-            let chunks = memory::page_chunks(&to_flush, page_rows, page_bytes);
+            let row_sizes = sizes.iter().copied();
+            let chunks = memory::sized_page_chunks(&to_flush, row_sizes, page_rows, page_bytes);
             let write_res: Result<()> = (|| {
                 let encoded = encode_pax_pages(&self.pool, &schema, &chunks, profile);
                 for (chunk, page) in chunks.into_iter().zip(encoded) {
@@ -4138,7 +4161,10 @@ impl Database {
                 }
                 return Err(e);
             }
-            self.bulk_bytes = remainder.iter().map(memory::row_bytes).sum();
+            for_row_parts(&self.pool, &mut to_flush, |part| {
+                part.iter_mut().for_each(|row| row.values = Vec::new());
+            });
+            self.bulk_bytes = sizes[full_len..].iter().sum();
             if !remainder.is_empty() {
                 self.hot_buffers.insert(key, remainder.into());
             }
