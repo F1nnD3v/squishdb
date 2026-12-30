@@ -9,6 +9,7 @@ use flate2::Compression as FlateLevel;
 
 use crate::encoding::{
     decode_column, decode_column_vector, decode_i64_stream, encode_column_refs, encode_i64_stream,
+    encode_int_column, encode_real_column,
 };
 use crate::index::BloomFilter;
 use crate::parallel::ParallelPool;
@@ -505,6 +506,64 @@ struct EncodedChunk {
     bloom: Option<BloomFilter>,
 }
 
+/// The values of a column that are not NULL. Loops over them are shorter than over `Value`s.
+enum Numbers {
+    Ints(Vec<i64>),
+    Reals(Vec<f64>),
+}
+
+impl Numbers {
+    /// None if the column is no INTEGER or REAL column, or has a value of another type.
+    fn of_column(col_type: ColumnType, values: &[&Value]) -> Option<Self> {
+        match col_type {
+            ColumnType::Integer => {
+                let mut ints = Vec::with_capacity(values.len());
+                for v in values {
+                    match v {
+                        Value::Null => {}
+                        Value::Integer(i) => ints.push(*i),
+                        _ => return None,
+                    }
+                }
+                Some(Numbers::Ints(ints))
+            }
+            ColumnType::Real => {
+                let mut reals = Vec::with_capacity(values.len());
+                for v in values {
+                    match v {
+                        Value::Null => {}
+                        Value::Real(r) => reals.push(*r),
+                        _ => return None,
+                    }
+                }
+                Some(Numbers::Reals(reals))
+            }
+            _ => None,
+        }
+    }
+
+    /// The same as `ColumnZoneMap::from_value_refs`.
+    fn zone_map(&self, row_count: usize) -> ColumnZoneMap {
+        let (count, bounds) = match self {
+            Numbers::Ints(ints) => {
+                let bounds = ints.iter().min().zip(ints.iter().max());
+                (ints.len(), bounds.map(|(lo, hi)| (Value::Integer(*lo), Value::Integer(*hi))))
+            }
+            Numbers::Reals(reals) => {
+                // Of -0.0 and 0.0 the first one stays, as they are equal.
+                let bounds = reals.first().filter(|_| !reals.iter().any(|r| r.is_nan())).map(|&first| {
+                    reals.iter().fold((first, first), |(lo, hi), &r| {
+                        (if r < lo { r } else { lo }, if r > hi { r } else { hi })
+                    })
+                });
+                (reals.len(), bounds.map(|(lo, hi)| (Value::Real(lo), Value::Real(hi))))
+            }
+        };
+        let (min_val, max_val) = bounds.unzip();
+        ColumnZoneMap { null_count: (row_count - count) as u32, min_val, max_val }
+    }
+}
+
 /// Encodes and compresses the rowids of a page.
 fn encode_rowids_chunk(rows: &[Row], profile: CompressionProfile) -> Result<EncodedChunk> {
     let rowids: Vec<i64> = rows.iter().map(|r| r.rowid).collect();
@@ -533,7 +592,11 @@ fn encode_column_chunk(
 ) -> Result<EncodedChunk> {
     let col_def = &schema.columns[c_idx];
     let col_refs: Vec<&Value> = rows.iter().map(|r| &r.values[c_idx]).collect();
-    let zone_map = ColumnZoneMap::from_value_refs(col_def.col_type, &col_refs);
+    let numbers = Numbers::of_column(col_def.col_type, &col_refs);
+    let zone_map = match &numbers {
+        Some(numbers) => numbers.zone_map(rows.len()),
+        None => ColumnZoneMap::from_value_refs(col_def.col_type, &col_refs),
+    };
     if Some(c_idx) == schema.integer_pk_col() {
         let meta = ColumnChunkMeta {
             algo: CompressionAlgo::None,
@@ -546,7 +609,11 @@ fn encode_column_chunk(
     }
 
     let mut raw = Vec::new();
-    encode_column_refs(col_def.col_type, &col_refs, &mut raw)?;
+    match &numbers {
+        Some(Numbers::Ints(ints)) => encode_int_column(&col_refs, ints, &mut raw),
+        Some(Numbers::Reals(reals)) => encode_real_column(&col_refs, reals, &mut raw),
+        None => encode_column_refs(col_def.col_type, &col_refs, &mut raw)?,
+    }
     let (algo, stored) = compress_column(col_def.col_type, &mut raw, rows.len(), profile)?;
     let meta = ColumnChunkMeta {
         algo,
@@ -562,10 +629,16 @@ fn encode_column_chunk(
     // (with a 256-byte floor for small pages) so catalog metadata stays compact.
     let bloom = if !col_def.primary_key
         && matches!(col_def.col_type, ColumnType::Integer | ColumnType::Text)
-        && !is_monotonic_refs(&col_refs)
+        && !match &numbers {
+            Some(Numbers::Ints(ints)) => ints.is_sorted() || ints.is_sorted_by(|a, b| a >= b),
+            _ => is_monotonic_refs(&col_refs),
+        }
     {
         let budget = (stored.len() / 16).max(256);
-        BloomFilter::build_for_column_refs_budgeted(&col_refs, Some(budget))
+        match &numbers {
+            Some(Numbers::Ints(ints)) => BloomFilter::build_for_ints_budgeted(ints, budget),
+            _ => BloomFilter::build_for_column_refs_budgeted(&col_refs, Some(budget)),
+        }
     } else {
         None
     };
@@ -903,6 +976,88 @@ mod tests {
                 assert!(show(encode_pax_pages(&pool, &schema, &pages[..1], CompressionProfile::Balanced)) == want[..1]);
             }
         }
+    }
+
+    #[test]
+    fn only_unsorted_integers_get_a_filter() {
+        let columns = vec![ColumnDef {
+            name: "n".into(),
+            col_type: ColumnType::Integer,
+            primary_key: false,
+            not_null: false,
+            unique: false,
+            default_value: None,
+        }];
+        let schema = TableSchema {
+            id: 1,
+            name: "t".into(),
+            columns,
+            cluster_by: Vec::new(),
+            next_rowid: 1,
+            check_constraints: Vec::new(),
+            foreign_keys: Vec::new(),
+        };
+        let has_filter = |value: fn(i64) -> i64| {
+            let rows: Vec<Row> =
+                (0..500).map(|i| Row { rowid: i, values: vec![Value::Integer(value(i))] }).collect();
+            encode_column_chunk(&schema, &rows, 0, CompressionProfile::Balanced).unwrap().bloom.is_some()
+        };
+        assert!(!has_filter(|i| i * 1000));
+        assert!(!has_filter(|i| -i * 1000));
+        assert!(has_filter(|i| i * 7 % 500 * 1000));
+    }
+
+    /// Loops over numbers give the zone maps, streams and filters of loops over `Value`s.
+    #[test]
+    fn numbers_match_values() {
+        let int = |i: i64| Value::Integer(i);
+        let real = Value::Real;
+        let mix = |i: i64| i.wrapping_mul(0x5851_F42D_4C95_7F2D);
+        let columns: Vec<(ColumnType, Vec<Value>)> = vec![
+            (ColumnType::Integer, vec![]),
+            (ColumnType::Integer, vec![Value::Null; 5]),
+            (ColumnType::Integer, vec![Value::Null, int(i64::MAX), int(i64::MIN), Value::Null, int(3)]),
+            (ColumnType::Integer, vec![int(i64::MIN); 3000]),
+            (ColumnType::Integer, vec![int(i64::MAX); 3000]),
+            (ColumnType::Integer, (0..3000).map(int).collect()),
+            (ColumnType::Integer, (0..3000).map(|i| int(mix(i % 900))).collect()),
+            (ColumnType::Integer, (0..3000).map(|i| if i % 7 == 0 { Value::Null } else { int(mix(i)) }).collect()),
+            (ColumnType::Integer, (0..3000).map(|i| int(i % 40 * 1000)).collect()),
+            (ColumnType::Integer, (0..3000).map(|i| int(i % 500 * 9)).collect()),
+            (ColumnType::Real, vec![Value::Null; 5]),
+            (ColumnType::Real, vec![real(f64::NAN); 3000]),
+            (ColumnType::Real, vec![real(-0.0); 3000]),
+            (ColumnType::Real, vec![real(1.5); 3000]),
+            (ColumnType::Real, vec![real(0.0), real(-0.0), Value::Null]),
+            (ColumnType::Real, vec![real(-0.0), real(0.0)]),
+            (ColumnType::Real, vec![real(2.5), real(f64::NAN), real(1.0), Value::Null]),
+            (ColumnType::Real, vec![real(2.5), real(f64::INFINITY), real(f64::NEG_INFINITY)]),
+            (ColumnType::Real, (0..3000).map(|i| real(mix(i) as f64 / 7.0)).collect()),
+            (ColumnType::Real, (0..3000).map(|i| real((i * 7919 % 1000) as f64 / 100.0)).collect()),
+        ];
+        for (col_type, values) in &columns {
+            let refs: Vec<&Value> = values.iter().collect();
+            let numbers = Numbers::of_column(*col_type, &refs).unwrap();
+            let show = |z: ColumnZoneMap| format!("{:?}", z);
+            assert_eq!(show(numbers.zone_map(values.len())), show(ColumnZoneMap::from_value_refs(*col_type, &refs)));
+            let (mut got, mut want) = (Vec::new(), Vec::new());
+            encode_column_refs(*col_type, &refs, &mut want).unwrap();
+            match &numbers {
+                Numbers::Ints(ints) => {
+                    encode_int_column(&refs, ints, &mut got);
+                    for budget in [256, 2000] {
+                        let slow = BloomFilter::build_for_column_refs_budgeted(&refs, Some(budget));
+                        let fast = BloomFilter::build_for_ints_budgeted(ints, budget);
+                        assert_eq!(format!("{fast:?}"), format!("{slow:?}"));
+                    }
+                }
+                Numbers::Reals(reals) => encode_real_column(&refs, reals, &mut got),
+            }
+            assert!(got == want, "{values:?}");
+        }
+        // These take the loops over `Value`s.
+        assert!(Numbers::of_column(ColumnType::Real, &[&int(1)]).is_none());
+        assert!(Numbers::of_column(ColumnType::Text, &[]).is_none());
     }
 
     #[test]

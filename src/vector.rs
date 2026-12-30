@@ -56,7 +56,7 @@ fn fast_hash_i64(v: i64) -> u64 {
 }
 
 #[derive(Default, Clone, Copy)]
-struct IdentityU64Hasher(u64);
+pub(crate) struct IdentityU64Hasher(u64);
 
 impl Hasher for IdentityU64Hasher {
     #[inline]
@@ -76,7 +76,7 @@ impl Hasher for IdentityU64Hasher {
 }
 
 #[derive(Default, Clone, Copy)]
-struct IdentityBuildHasher;
+pub(crate) struct IdentityBuildHasher;
 
 impl BuildHasher for IdentityBuildHasher {
     type Hasher = IdentityU64Hasher;

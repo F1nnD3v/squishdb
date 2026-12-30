@@ -1,11 +1,13 @@
 use std::collections::HashMap;
+use std::hash::{BuildHasher, RandomState};
 
 use crate::buffers::{Buffers, Reuse, NO_BUFFERS};
+use crate::index::splitmix64;
 use crate::types::{
     read_exact, read_slice, read_u8, read_uvarint, read_zigzag_varint, write_uvarint,
     write_zigzag_varint, zigzag_decode, zigzag_encode, ColumnType, Error, Result, Value,
 };
-use crate::vector::{ColumnVector, TextBuffer};
+use crate::vector::{ColumnVector, IdentityBuildHasher, TextBuffer};
 
 // ============================================================================
 // Validity (NULL) bitmap encoding
@@ -372,12 +374,15 @@ pub fn encode_i64_stream(vals: &[i64], out: &mut Vec<u8>) -> IntCodec {
     // 6. Dictionary + Bitpack (skip if already compressed below 2 bits/val)
     if vals.len() >= 8 && best_len > vals.len() / 4 + 8 {
         let max_dict = (vals.len() / 2).min(8192);
-        let mut map: HashMap<i64, u64> = HashMap::new();
+        // Mixing keeps different values different. The seed keeps a crafted column from colliding.
+        let seed = RandomState::new().hash_one(0);
+        let mut map: HashMap<u64, u64, IdentityBuildHasher> = HashMap::default();
         let mut dict: Vec<i64> = Vec::new();
         let mut indices: Vec<u64> = Vec::with_capacity(vals.len());
         let mut ok = true;
         for &v in vals {
-            if let Some(&idx) = map.get(&v) {
+            let key = splitmix64(v as u64 ^ seed);
+            if let Some(&idx) = map.get(&key) {
                 indices.push(idx);
             } else {
                 if dict.len() >= max_dict {
@@ -385,7 +390,7 @@ pub fn encode_i64_stream(vals: &[i64], out: &mut Vec<u8>) -> IntCodec {
                     break;
                 }
                 let idx = dict.len() as u64;
-                map.insert(v, idx);
+                map.insert(key, idx);
                 dict.push(v);
                 indices.push(idx);
             }
@@ -627,6 +632,18 @@ pub enum RealCodec {
     Raw = 3,
 }
 
+/// `f64::round`, which is a slow library call on x86-64 without SSE4.1.
+fn round_half_away(x: f64) -> f64 {
+    // Larger numbers are whole, and so are infinite ones.
+    if x.abs() < (1i64 << 52) as f64 {
+        let whole = x as i64;
+        let rest = x - whole as f64;
+        (whole + i64::from(rest >= 0.5) - i64::from(rest <= -0.5)) as f64
+    } else {
+        x
+    }
+}
+
 fn try_scaled_decimal(vals: &[f64]) -> Option<(u8, Vec<i64>)> {
     if vals.is_empty() {
         return None;
@@ -648,7 +665,7 @@ fn try_scaled_decimal(vals: &[f64]) -> Option<(u8, Vec<i64>)> {
     let mut ints = Vec::new();
     for &(pow, scale) in &SCALES {
         // Fast reject on first value before allocating or scanning the column.
-        let s0 = (v0 * scale).round();
+        let s0 = round_half_away(v0 * scale);
         if s0 < (i64::MIN as f64) || s0 >= (i64::MAX as f64) {
             continue;
         }
@@ -666,7 +683,7 @@ fn try_scaled_decimal(vals: &[f64]) -> Option<(u8, Vec<i64>)> {
                 all_exact = false;
                 break;
             }
-            let scaled_f = (v * scale).round();
+            let scaled_f = round_half_away(v * scale);
             if scaled_f < (i64::MIN as f64) || scaled_f >= (i64::MAX as f64) {
                 all_exact = false;
                 break;
@@ -1054,6 +1071,22 @@ pub fn encode_column_refs(col_type: ColumnType, values: &[&Value], out: &mut Vec
         }
     }
     Ok(())
+}
+
+/// `encode_column_refs` for an INTEGER column whose values that are not NULL are `ints`.
+pub(crate) fn encode_int_column(values: &[&Value], ints: &[i64], out: &mut Vec<u8>) {
+    encode_validity_refs(values, out);
+    if !ints.is_empty() {
+        encode_i64_stream(ints, out);
+    }
+}
+
+/// `encode_column_refs` for a REAL column whose values that are not NULL are `reals`.
+pub(crate) fn encode_real_column(values: &[&Value], reals: &[f64], out: &mut Vec<u8>) {
+    encode_validity_refs(values, out);
+    if !reals.is_empty() {
+        encode_f64_stream(reals, out);
+    }
 }
 
 pub fn encode_column(col_type: ColumnType, values: &[Value], out: &mut Vec<u8>) -> Result<()> {
@@ -1501,6 +1534,39 @@ pub(crate) fn decode_column_with(
 mod tests {
     use super::*;
     use crate::index::splitmix64;
+
+    #[test]
+    fn rounding_matches_the_library() {
+        let half = |i: i64| i as f64 + 0.5;
+        let mut values = vec![0.0, 0.49999999999999994, 1e300, f64::MAX, f64::INFINITY, 5e-324];
+        for i in [0, 1, 2, 3, 1 << 31, (1 << 51) - 1, (1 << 52) - 2, (1 << 52) - 1, 1 << 52, (1 << 53) - 1] {
+            values.extend([half(i), half(i).next_down(), half(i).next_up(), i as f64]);
+        }
+        values.extend((0..10_000).map(|i| (splitmix64(i) >> 20) as f64 / 1000.0));
+        for v in values {
+            assert_eq!(round_half_away(v), v.round(), "{v:?}");
+            assert_eq!(round_half_away(-v), (-v).round(), "-{v:?}");
+        }
+    }
+
+    /// The bytes of a dictionary depend on the order of its values, which is that of the first rows.
+    #[test]
+    fn an_integer_dictionary_keeps_the_order_of_the_rows() {
+        let vals: Vec<i64> = (0..4000).map(|i| splitmix64(i) as i64 % 150 / 2 * 1_000_002 + (i % 2) as i64).collect();
+        let mut dict: Vec<i64> = Vec::new();
+        let ids: Vec<u64> = vals
+            .iter()
+            .map(|v| dict.iter().position(|d| d == v).unwrap_or_else(|| { dict.push(*v); dict.len() - 1 }) as u64)
+            .collect();
+        let mut want = vec![IntCodec::Dictionary as u8];
+        write_uvarint(dict.len() as u64, &mut want);
+        dict.iter().for_each(|&d| write_zigzag_varint(d, &mut want));
+        want.push(9);
+        bitpack_encode(&ids, 9, &mut want);
+        let mut got = Vec::new();
+        assert_eq!(encode_i64_stream(&vals, &mut got), IntCodec::Dictionary);
+        assert!(got == want);
+    }
 
     #[test]
     fn the_codec_of_a_real_column_shows_a_fraction() {
