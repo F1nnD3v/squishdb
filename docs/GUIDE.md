@@ -1,6 +1,6 @@
 # SquishDB installation and usage guide
 
-This guide covers `v0.6.0-alpha.4`. The examples use `./target/release/squishdb`, the path of a [source build](#build-from-source). With an installed release, type `squishdb` instead. SquishDB uses the `SQSHDB05` PAX-v4 format with automatic forward migration from `SQSHDB04`.
+This guide covers `v0.6.0-alpha.5`. The examples use `./target/release/squishdb`, the path of a [source build](#build-from-source). With an installed release, type `squishdb` instead. SquishDB uses the `SQSHDB05` PAX-v4 format with automatic forward migration from `SQSHDB04`.
 
 ## Prerequisites and installation
 
@@ -9,7 +9,7 @@ SquishDB compiles as pure Rust with three crate dependencies (`brotli`, `flate2`
 ### Install the released CLI with Cargo
 
 ```bash
-cargo install --git https://github.com/F1nnD3v/squishdb --tag v0.6.0-alpha.4 squishdb
+cargo install --git https://github.com/F1nnD3v/squishdb --tag v0.6.0-alpha.5 squishdb
 ```
 
 Run `squishdb --version` to confirm the binary is on your `PATH`. The [README](../README.md#prebuilt-binaries-install-or-upgrade) has the prebuilt binary installers.
@@ -30,7 +30,7 @@ Add this line to `Cargo.toml`:
 
 ```toml
 [dependencies]
-squishdb = { git = "https://github.com/F1nnD3v/squishdb", tag = "v0.6.0-alpha.4" }
+squishdb = { git = "https://github.com/F1nnD3v/squishdb", tag = "v0.6.0-alpha.5" }
 ```
 
 Remove `tag` to build against `main`.
