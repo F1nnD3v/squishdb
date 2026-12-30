@@ -439,3 +439,75 @@ fn workers_do_not_change_the_file_of_a_load() {
         assert!(*want.get_or_insert_with(|| file.clone()) == file, "{workers} workers");
     }
 }
+
+/// `bulk_insert` converts the values in place, `insert_batch` copies them. Both store the same rows
+/// or stop at the same row with the same message, and a rejected batch leaves nothing.
+#[test]
+fn a_bulk_load_converts_and_rejects_rows_like_an_insert() {
+    let dir = TempDir::new("convert");
+    let row = |i: i64| {
+        let id = if i % 5 == 0 { Value::Null } else { Value::Integer(3 * i) };
+        let blob = [Value::Text(format!("é{i}")), Value::Blob(vec![i as u8; 3]), Value::Null][i as usize % 3].clone();
+        vec![id, Value::Integer(i), blob, Value::Text(format!("text {i}"))]
+    };
+    let (text, null) = (Value::Text("x".into()), Value::Null);
+    // The values that are wrong, as row, column and value.
+    let batches: [&[(usize, usize, &Value)]; 9] = [
+        &[],
+        &[(2250, 0, &text)],
+        &[(2250, 1, &text), (300, 3, &null)],
+        &[(300, 1, &text), (2250, 3, &null)],
+        &[(1350, 3, &null), (1350, 1, &text)],
+        &[(2900, 1, &text), (1500, 2, &Value::Integer(1)), (1500, 3, &null), (2100, 0, &text)],
+        &[(1950, 3, &Value::Integer(7))],
+        &[(2999, 2, &Value::Real(0.5))],
+        &[(900, 0, &Value::Integer(3)), (2999, 3, &null)],
+    ];
+    // The first one copies, the others load with 1, 2, 4 and 8 workers.
+    let mut dbs = [0, 1, 2, 4, 8].map(|workers| {
+        let opts = DbOptions { page_rows: 64, parallel_workers: workers.max(1), ..DbOptions::default() };
+        let mut db = Database::open_with_options(dir.0.join(format!("{workers}")), opts).unwrap();
+        db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, r REAL, b BLOB, s TEXT NOT NULL);").unwrap();
+        db
+    });
+    let show = |db: &mut Database| format!("{:?}", db.scan_all("t").unwrap());
+    for wrong in batches {
+        let mut rows: Vec<_> = (0..5000).map(row).collect();
+        for &(r, c, v) in wrong {
+            rows[r][c] = v.clone();
+        }
+        let before = show(&mut dbs[0]);
+        let copied = dbs[0].insert_batch("t", rows.clone()).map_err(|e| e.to_string());
+        let after = show(&mut dbs[0]);
+        assert_eq!(copied.is_ok(), wrong.is_empty());
+        assert_eq!(after == before, copied.is_err());
+        for db in &mut dbs[1..] {
+            assert_eq!(db.bulk_insert("t", rows.clone()).map_err(|e| e.to_string()), copied);
+            assert!(show(db) == after);
+        }
+    }
+}
+
+/// Rows that reach the byte limit go to disk as short pages, also with rows of earlier batches.
+#[test]
+fn a_bulk_load_cuts_pages_at_the_byte_limit() {
+    let dir = TempDir::new("page_bytes");
+    let mut db = open(&dir.0.join("db.sqdb"));
+    // A page takes an eighth of the memory limit.
+    db.set_memory_limit(Some(8 * 400_000));
+    db.execute("CREATE TABLE t (b BLOB);").unwrap();
+    // `rows` rows that count as `bytes` bytes each.
+    let batch = |rows: usize, bytes: usize| vec![vec![Value::Blob(vec![7; bytes - 96])]; rows];
+    let row = crate::types::Row { rowid: 1, values: batch(1, 4096).remove(0) };
+    assert_eq!(crate::memory::row_bytes(&row), 4096);
+    let mut load = |rows, bytes| {
+        db.bulk_insert("t", batch(rows, bytes)).unwrap();
+        let pages = &db.catalog.tables[0].pages;
+        pages.iter().map(|p| p.row_count).collect::<Vec<_>>()
+    };
+    assert_eq!(load(100, 4096), [64]);
+    // 46 rows with 188,416 bytes wait.
+    assert_eq!(load(10, 4096), [64]);
+    assert_eq!(load(15, 16_384), [64, 59, 2]);
+    assert_eq!(load(70, 16_384), [64, 59, 2, 25, 25, 14]);
+}

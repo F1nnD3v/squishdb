@@ -309,6 +309,22 @@ impl Value {
         }
     }
 
+    /// `coerce_for_column` for a value that the caller owns. A text or blob of the right type is not
+    /// copied, but gives back its unused capacity, which the memory limit does not count.
+    pub(crate) fn into_column_type(self, col_type: ColumnType) -> Result<Value> {
+        match (self, col_type) {
+            (Value::Text(mut s), ColumnType::Text) => {
+                s.shrink_to_fit();
+                Ok(Value::Text(s))
+            }
+            (Value::Blob(mut b), ColumnType::Blob) => {
+                b.shrink_to_fit();
+                Ok(Value::Blob(b))
+            }
+            (v, _) => v.coerce_for_column(col_type),
+        }
+    }
+
     pub fn write_binary(&self, out: &mut Vec<u8>) {
         match self {
             Value::Null => out.push(0),
@@ -485,4 +501,42 @@ pub fn read_str(buf: &[u8], pos: &mut usize) -> Result<String> {
     std::str::from_utf8(bytes)
         .map(|s| s.to_string())
         .map_err(|e| Error::Corruption(format!("Invalid UTF-8 string: {}", e)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_owned_value_converts_like_a_copy() {
+        let values = [
+            Value::Null,
+            Value::Integer(i64::MIN),
+            Value::Real(-0.0),
+            Value::Real(f64::NAN),
+            Value::Text("é1".into()),
+            Value::Blob(vec![7]),
+        ];
+        for v in values {
+            for t in [ColumnType::Integer, ColumnType::Real, ColumnType::Text, ColumnType::Blob] {
+                assert_eq!(format!("{:?}", v.clone().into_column_type(t)), format!("{:?}", v.coerce_for_column(t)));
+            }
+        }
+    }
+
+    #[test]
+    fn an_owned_value_stays_in_place_without_spare_capacity() {
+        let text = String::from("in place");
+        let at = text.as_ptr();
+        let Ok(Value::Text(text)) = Value::Text(text).into_column_type(ColumnType::Text) else { panic!() };
+        assert_eq!(text.as_ptr(), at);
+
+        // The memory limit counts the length of a value, not its capacity.
+        let (mut text, mut blob) = (String::with_capacity(1000), Vec::with_capacity(1000));
+        text.push('x');
+        blob.push(1);
+        let Ok(Value::Text(text)) = Value::Text(text).into_column_type(ColumnType::Text) else { panic!() };
+        let Ok(Value::Blob(blob)) = Value::Blob(blob).into_column_type(ColumnType::Blob) else { panic!() };
+        assert!(text.capacity() < 1000 && blob.capacity() < 1000);
+    }
 }

@@ -45,10 +45,20 @@ pub(crate) fn value_rows_bytes(rows: &[Vec<Value>]) -> usize {
 /// Cuts `rows` into pages of at most `page_rows` rows. A page also ends once its rows reach
 /// `page_bytes`, so it passes that size by less than one row.
 pub(crate) fn page_chunks(rows: &[Row], page_rows: usize, page_bytes: usize) -> Vec<&[Row]> {
+    sized_page_chunks(rows, rows.iter().map(row_bytes), page_rows, page_bytes)
+}
+
+/// `page_chunks` for a caller that knows the `row_bytes` of each row.
+pub(crate) fn sized_page_chunks(
+    rows: &[Row],
+    row_sizes: impl Iterator<Item = usize>,
+    page_rows: usize,
+    page_bytes: usize,
+) -> Vec<&[Row]> {
     let mut chunks = Vec::new();
     let (mut start, mut bytes) = (0, 0);
-    for (i, row) in rows.iter().enumerate() {
-        bytes += row_bytes(row);
+    for (i, row_size) in (0..rows.len()).zip(row_sizes) {
+        bytes += row_size;
         if i + 1 - start == page_rows || bytes >= page_bytes {
             chunks.push(&rows[start..=i]);
             (start, bytes) = (i + 1, 0);
