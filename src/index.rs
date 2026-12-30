@@ -328,8 +328,7 @@ impl BloomFilter {
         values: &[&Value],
         max_bytes: Option<usize>,
     ) -> Option<Self> {
-        let mut uniq: HashSet<u64> = HashSet::new();
-        let mut non_null = 0usize;
+        let mut hashes = Vec::with_capacity(values.len());
         let mut all_int = true;
         let mut min_int = i64::MAX;
         let mut max_int = i64::MIN;
@@ -361,13 +360,29 @@ impl BloomFilter {
                     all_int = false;
                 }
             }
-            non_null += 1;
-            if let Some(h) = hash_value(v) {
-                uniq.insert(h);
-            }
+            hashes.extend(hash_value(v));
         }
+        Self::from_hashes(hashes, all_int.then_some((min_int, max_int)), max_bytes)
+    }
 
-        let n = uniq.len();
+    /// `build_for_column_refs_budgeted` for the INTEGER values of a column that are not NULL.
+    pub(crate) fn build_for_ints_budgeted(ints: &[i64], max_bytes: usize) -> Option<Self> {
+        let range = ints.iter().min().copied().zip(ints.iter().max().copied());
+        Self::from_hashes(ints.iter().map(|&i| hash_i64(i)).collect(), range, Some(max_bytes))
+    }
+
+    /// `hashes` has one hash for each value that is not NULL. `int_range` is the smallest and the
+    /// largest value if all are integers.
+    fn from_hashes(
+        mut hashes: Vec<u64>,
+        int_range: Option<(i64, i64)>,
+        max_bytes: Option<usize>,
+    ) -> Option<Self> {
+        let non_null = hashes.len();
+        // For one page this takes less time than a set that crafted values cannot slow down.
+        hashes.sort_unstable();
+        hashes.dedup();
+        let n = hashes.len();
         if n < 16 {
             return None;
         }
@@ -377,7 +392,7 @@ impl BloomFilter {
         }
         // Skip dense integer ranges where zone maps already bound the domain and most in-range
         // values are present on the page (>= 12.5% domain fill).
-        if all_int && min_int <= max_int {
+        if let Some((min_int, max_int)) = int_range {
             let span = (max_int as i128 - min_int as i128) as u128 + 1;
             if span <= (n as u128).saturating_mul(8) {
                 return None;
@@ -403,7 +418,7 @@ impl BloomFilter {
             .clamp(1.0, 6.0) as u8;
         let mut bits = vec![0u8; num_bytes];
 
-        for h in uniq {
+        for h in hashes {
             let h1 = h;
             let h2 = splitmix64(h.rotate_left(17));
             for i in 0..(num_hashes as u64) {
@@ -1355,6 +1370,30 @@ mod tests {
         let mut found: Vec<_> = by_page.into_iter().collect();
         found.sort_unstable();
         found
+    }
+
+    #[test]
+    fn repeated_values_do_not_change_a_bloom_filter() {
+        let ints: Vec<i64> = (0..600).map(|i| splitmix64(i) as i64).collect();
+        let mut repeated = [&ints[..], &ints[100..], &ints[..300]].concat();
+        repeated.reverse();
+        let filter = BloomFilter::build_for_ints_budgeted(&ints, 2000).unwrap();
+        // Four bits for each of the 600 values, and three hashes.
+        assert_eq!((filter.bits.len(), filter.num_hashes), (300, 3));
+        let mut bits = vec![0u8; 300];
+        for &i in &ints {
+            let h = hash_i64(i);
+            for k in 0..3 {
+                let bit = h.wrapping_add(splitmix64(h.rotate_left(17)).wrapping_mul(k)) % 2400;
+                bits[bit as usize / 8] |= 1 << (bit % 8);
+            }
+        }
+        assert_eq!(filter.bits, bits);
+        assert_eq!(BloomFilter::build_for_ints_budgeted(&repeated, 2000).unwrap().bits, bits);
+        // Every eighth number of a range is there, and then a few less.
+        let spread = |step: i64| (0..600).map(|i| i * 7919 % 600 * step).collect::<Vec<_>>();
+        assert!(BloomFilter::build_for_ints_budgeted(&spread(8), 2000).is_none());
+        assert!(BloomFilter::build_for_ints_budgeted(&spread(9), 2000).is_some());
     }
 
     #[test]
