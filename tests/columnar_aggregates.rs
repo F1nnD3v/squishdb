@@ -926,23 +926,21 @@ fn groups_of_all_workers_merge_in_the_order_of_the_rows() {
 
     let sql = "SELECT u, k, COUNT(*), MAX(u) FROM t GROUP BY u, k ORDER BY u, k LIMIT 50";
     let want = rows(&mut db, sql);
-    let (mut fits, mut fails) = (0, 0);
+    // Workers that are done early take pages from others. So the timing decides how many tables the
+    // groups are in before the merge, and whether a limit from 1.4 to 1.8 MiB is enough. One table
+    // with all groups needs 1.1 MiB.
     for kib in (64..8192).step_by(64) {
         db.set_memory_limit(Some(kib << 10));
         match db.execute(sql) {
             Ok(mut got) => {
+                assert!(kib > 1024, "{kib} KiB is enough");
                 let Some(QueryResult::Rows { rows, .. }) = got.pop() else { panic!() };
                 assert!(same(&rows, &want), "{kib} KiB");
-                fits += 1;
             }
-            Err(Error::MemoryLimit(_)) => {
-                assert_eq!(fits, 0, "{kib} KiB fails, and less was enough");
-                fails += 1;
-            }
+            Err(Error::MemoryLimit(_)) => assert!(kib < 2048, "{kib} KiB is too little"),
             Err(e) => panic!("{e}"),
         }
     }
-    assert!(fits > 5 && fails > 0, "{fits} {fails}");
 }
 
 #[test]
