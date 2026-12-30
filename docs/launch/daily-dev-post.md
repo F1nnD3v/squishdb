@@ -1,6 +1,6 @@
 # daily.dev launch kit for SquishDB v0.5.0-alpha.3
 
-Everything in this file was written for `v0.5.0-alpha.3`, and its numbers were measured on that release. The PNG files in `docs/assets/` now show `main` after `v0.6.0-alpha.3`, at the commit named in each image. Update the text from the [README](../../README.md#benchmarks) before you post it with those images.
+Everything in this file was written for `v0.5.0-alpha.3`, and its numbers were measured on that release. The PNG files in `docs/assets/` now show `main` after `v0.6.0-alpha.4`, at the commit named in each image. Update the text from the [README](../../README.md#benchmarks) before you post it with those images.
 
 ## Pre-post checklist
 

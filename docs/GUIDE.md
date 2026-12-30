@@ -360,7 +360,7 @@ Export writes to a temporary `.squishdb-export-N.tmp` file in the destination di
 
 In Rust, `export_csv_file`, `arrow_io::export_arrow_file`, and `arrow_io::export_parquet_file` follow these rules. `export_csv`, `export_arrow`, and `export_parquet` accept any writer, and the caller must discard partial output after an error.
 
-Imports outside a transaction pass rows on in batches of about 16 MiB, and write pages once about 64 MiB of rows wait. This also holds for `import-bin` and the SQLite migration. An indexed table still collects its new index entries in memory until the checkpoint at the end.
+Imports outside a transaction pass rows on in batches of about 16 MiB, and write pages once about 64 MiB of rows wait. This also holds for `import-bin` and the SQLite migration. `import-bin` reads the next batch while the workers encode the current one, so it holds both. An indexed table still collects its new index entries in memory until the checkpoint at the end.
 
 Exports, `export-bin` included, read the table page by page, so memory use does not grow with the row count. These buffers set the limit:
 
@@ -540,7 +540,7 @@ db.insert_batch("metrics", batch)?;
 db.commit()?;
 db.checkpoint()?;
 
-// Direct PAX-v4 bulk load (fastest for initial ingestion)
+// Direct PAX-v4 bulk load, straight into compressed pages
 let bulk: Vec<Vec<Value>> = (10_000..50_000)
     .map(|i| vec![Value::Integer(1700000000 + i), Value::Text("web-02".into()), Value::Real(0.35)])
     .collect();
@@ -926,6 +926,6 @@ python3 benchmarks/test_latency.py
 
 **File size did not drop after `DELETE`.** Deletes write slot tombstones instead of rewriting compressed pages. Run `VACUUM;` to rebuild pages and reclaim space.
 
-**Slow single-row `INSERT` loop.** With `sync_wal = true`, each auto-commit insert waits for a disk fsync (a median of 4,495 rows/sec in our [throughput report](benchmarks/throughput_results.json), on a volume that skips disk cache flushes). Wrap loops in `BEGIN; ... COMMIT;`, or call `insert_batch` or `bulk_insert`.
+**Slow single-row `INSERT` loop.** With `sync_wal = true`, each auto-commit insert waits for a disk fsync (a median of 8,110 rows/sec in our [throughput report](benchmarks/throughput_results.json), on a volume that skips disk cache flushes). Wrap loops in `BEGIN; ... COMMIT;`, or call `insert_batch` or `bulk_insert`.
 
 **Verifying index or vectorized execution.** Prefix any `SELECT` with `EXPLAIN` to see whether SquishDB used the metadata `COUNT(*)` path, vectorized `GROUP BY`, a columnar hash aggregate, paged secondary index lookup, zone-map pruning, or Bloom pruning.
