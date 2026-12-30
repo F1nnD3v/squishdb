@@ -11,6 +11,7 @@ use crate::encoding::{
     decode_column, decode_column_vector, decode_i64_stream, encode_column_refs, encode_i64_stream,
 };
 use crate::index::BloomFilter;
+use crate::parallel::ParallelPool;
 use crate::stored_size::compress_column;
 use crate::types::{
     read_exact, read_u8, read_uvarint, write_uvarint, ColumnType, Error, Result, Row, TableSchema,
@@ -496,6 +497,81 @@ pub fn decompress_bytes(
     Ok(decompress_bytes_cow(data, algo, expected_len)?.into_owned())
 }
 
+/// The stored bytes and metadata of a column chunk. `meta.rel_offset` is not known yet.
+struct EncodedChunk {
+    stored: Vec<u8>,
+    meta: ColumnChunkMeta,
+    zone_map: ColumnZoneMap,
+    bloom: Option<BloomFilter>,
+}
+
+/// Encodes and compresses the rowids of a page.
+fn encode_rowids_chunk(rows: &[Row], profile: CompressionProfile) -> Result<EncodedChunk> {
+    let rowids: Vec<i64> = rows.iter().map(|r| r.rowid).collect();
+    let mut raw = Vec::new();
+    encode_i64_stream(&rowids, &mut raw);
+    let (algo, stored) = compress_bytes(&raw, profile)?;
+    let meta = ColumnChunkMeta {
+        algo,
+        raw_len: u32::try_from(raw.len())
+            .map_err(|_| Error::InvalidData("PAX rowids raw chunk exceeds 4 GiB".into()))?,
+        stored_len: u32::try_from(stored.len())
+            .map_err(|_| Error::InvalidData("PAX rowids stored chunk exceeds 4 GiB".into()))?,
+        crc32: crc32fast::hash(&stored),
+        rel_offset: 0,
+    };
+    let zone_map = ColumnZoneMap { null_count: 0, min_val: None, max_val: None };
+    Ok(EncodedChunk { stored, meta, zone_map, bloom: None })
+}
+
+/// Encodes and compresses column `c_idx` of a page (borrowing Values without cloning!).
+fn encode_column_chunk(
+    schema: &TableSchema,
+    rows: &[Row],
+    c_idx: usize,
+    profile: CompressionProfile,
+) -> Result<EncodedChunk> {
+    let col_def = &schema.columns[c_idx];
+    let col_refs: Vec<&Value> = rows.iter().map(|r| &r.values[c_idx]).collect();
+    let zone_map = ColumnZoneMap::from_value_refs(col_def.col_type, &col_refs);
+    if Some(c_idx) == schema.integer_pk_col() {
+        let meta = ColumnChunkMeta {
+            algo: CompressionAlgo::None,
+            raw_len: 0,
+            stored_len: 0,
+            crc32: 0,
+            rel_offset: 0,
+        };
+        return Ok(EncodedChunk { stored: Vec::new(), meta, zone_map, bloom: None });
+    }
+
+    let mut raw = Vec::new();
+    encode_column_refs(col_def.col_type, &col_refs, &mut raw)?;
+    let (algo, stored) = compress_column(col_def.col_type, &mut raw, rows.len(), profile)?;
+    let meta = ColumnChunkMeta {
+        algo,
+        raw_len: u32::try_from(raw.len())
+            .map_err(|_| Error::InvalidData("PAX column raw chunk exceeds 4 GiB".into()))?,
+        stored_len: u32::try_from(stored.len())
+            .map_err(|_| Error::InvalidData("PAX column stored chunk exceeds 4 GiB".into()))?,
+        crc32: crc32fast::hash(&stored),
+        rel_offset: 0,
+    };
+
+    // Bound per-column Bloom filter overhead to at most ~6.25% of the compressed column chunk
+    // (with a 256-byte floor for small pages) so catalog metadata stays compact.
+    let bloom = if !col_def.primary_key
+        && matches!(col_def.col_type, ColumnType::Integer | ColumnType::Text)
+        && !is_monotonic_refs(&col_refs)
+    {
+        let budget = (stored.len() / 16).max(256);
+        BloomFilter::build_for_column_refs_budgeted(&col_refs, Some(budget))
+    } else {
+        None
+    };
+    Ok(EncodedChunk { stored, meta, zone_map, bloom })
+}
+
 /// Encodes rows into a PAX-v4 page with **independently compressed column chunks**,
 /// enabling true disk-level columnar projection (skip untouched columns with zero decompression!).
 pub fn encode_pax_page(
@@ -503,110 +579,80 @@ pub fn encode_pax_page(
     rows: &[Row],
     profile: CompressionProfile,
 ) -> Result<EncodedPaxPage> {
+    let rowids = encode_rowids_chunk(rows, profile);
+    assemble_pax_page(rows, rowids, (0..schema.columns.len()).map(|c| encode_column_chunk(schema, rows, c, profile)))
+}
+
+/// Pages with fewer values than this take less time than waking the workers.
+const PARALLEL_VALUES: usize = if cfg!(debug_assertions) { 16 } else { 16_384 };
+
+/// `encode_pax_page` for each of `pages`, on all workers. A worker takes one column of one page at a
+/// time, so even one page keeps all of them busy.
+pub(crate) fn encode_pax_pages(
+    pool: &ParallelPool,
+    schema: &TableSchema,
+    pages: &[&[Row]],
+    profile: CompressionProfile,
+) -> Vec<Result<EncodedPaxPage>> {
+    // The rowids come before the columns.
+    let chunks_per_page = schema.columns.len() + 1;
+    if pages.iter().map(|rows| rows.len()).sum::<usize>() * chunks_per_page < PARALLEL_VALUES {
+        return pages.iter().map(|rows| encode_pax_page(schema, rows, profile)).collect();
+    }
+    let chunks: Vec<(usize, usize)> =
+        (0..pages.len()).flat_map(|page| (0..chunks_per_page).map(move |chunk| (page, chunk))).collect();
+    let mut encoded = pool
+        .execute_each(&chunks, |&(page, chunk)| match chunk.checked_sub(1) {
+            None => encode_rowids_chunk(pages[page], profile),
+            Some(col) => encode_column_chunk(schema, pages[page], col, profile),
+        })
+        .into_iter();
+    pages
+        .iter()
+        .map(|rows| {
+            let mut page = encoded.by_ref().take(chunks_per_page).collect::<Vec<_>>().into_iter();
+            let rowids = page.next().expect("each page has rowids");
+            assemble_pax_page(rows, rowids, page)
+        })
+        .collect()
+}
+
+/// Joins the chunks of a page. Its first chunk with an error decides the error of the page.
+fn assemble_pax_page(
+    rows: &[Row],
+    rowids: Result<EncodedChunk>,
+    columns: impl ExactSizeIterator<Item = Result<EncodedChunk>>,
+) -> Result<EncodedPaxPage> {
     if rows.is_empty() {
         return Err(Error::InvalidData("Cannot encode empty PAX page".into()));
     }
     let row_count = rows.len();
-    let num_cols = schema.columns.len();
+    let num_cols = columns.len();
+    let min_rowid = rows.iter().map(|r| r.rowid).min().unwrap_or(i64::MAX);
+    let max_rowid = rows.iter().map(|r| r.rowid).max().unwrap_or(i64::MIN);
 
-    // 1. Encode & compress rowids chunk
-    let mut rowids = Vec::with_capacity(row_count);
-    let mut min_rowid = i64::MAX;
-    let mut max_rowid = i64::MIN;
-    for r in rows {
-        rowids.push(r.rowid);
-        if r.rowid < min_rowid {
-            min_rowid = r.rowid;
-        }
-        if r.rowid > max_rowid {
-            max_rowid = r.rowid;
-        }
-    }
-    let mut raw_rowids = Vec::new();
-    encode_i64_stream(&rowids, &mut raw_rowids);
-    let (r_algo, stored_rowids) = compress_bytes(&raw_rowids, profile)?;
-    let raw_rowids_len = u32::try_from(raw_rowids.len())
-        .map_err(|_| Error::InvalidData("PAX rowids raw chunk exceeds 4 GiB".into()))?;
-    let stored_rowids_len = u32::try_from(stored_rowids.len())
-        .map_err(|_| Error::InvalidData("PAX rowids stored chunk exceeds 4 GiB".into()))?;
-    let rowids_chunk = ColumnChunkMeta {
-        algo: r_algo,
-        raw_len: raw_rowids_len,
-        stored_len: stored_rowids_len,
-        crc32: crc32fast::hash(&stored_rowids),
-        rel_offset: 0,
-    };
-
-    let mut raw_pax_total: u32 = raw_rowids_len;
-    let mut rel_off = stored_rowids_len;
+    let rowids = rowids?;
+    let rowids_chunk = rowids.meta;
+    let mut raw_pax_total: u32 = rowids_chunk.raw_len;
+    let mut rel_off = rowids_chunk.stored_len;
     let mut payload_chunks: Vec<Vec<u8>> = Vec::with_capacity(num_cols + 1);
-    payload_chunks.push(stored_rowids);
-
-    // 2. Encode & independently compress each column chunk (borrowing Values without cloning!)
+    payload_chunks.push(rowids.stored);
     let mut zone_maps = Vec::with_capacity(num_cols);
     let mut blooms = Vec::with_capacity(num_cols);
     let mut col_chunks = Vec::with_capacity(num_cols);
-    let mut col_refs: Vec<&Value> = Vec::with_capacity(row_count);
-    let int_pk_col = schema.integer_pk_col();
-
-    for (c_idx, col_def) in schema.columns.iter().enumerate() {
-        col_refs.clear();
-        for r in rows {
-            col_refs.push(&r.values[c_idx]);
-        }
-        zone_maps.push(ColumnZoneMap::from_value_refs(col_def.col_type, &col_refs));
-
-        if Some(c_idx) == int_pk_col {
-            blooms.push(None);
-            col_chunks.push(ColumnChunkMeta {
-                algo: CompressionAlgo::None,
-                raw_len: 0,
-                stored_len: 0,
-                crc32: 0,
-                rel_offset: rel_off,
-            });
-            payload_chunks.push(Vec::new());
-            continue;
-        }
-
-        let mut raw_col = Vec::new();
-        encode_column_refs(col_def.col_type, &col_refs, &mut raw_col)?;
-        let (c_algo, stored_col) = compress_column(col_def.col_type, &mut raw_col, row_count, profile)?;
-        let raw_col_len = u32::try_from(raw_col.len())
-            .map_err(|_| Error::InvalidData("PAX column raw chunk exceeds 4 GiB".into()))?;
-        raw_pax_total = raw_pax_total.saturating_add(raw_col_len);
-        let stored_col_len = u32::try_from(stored_col.len())
-            .map_err(|_| Error::InvalidData("PAX column stored chunk exceeds 4 GiB".into()))?;
-
-        // Bound per-column Bloom filter overhead to at most ~6.25% of the compressed column chunk
-        // (with a 256-byte floor for small pages) so catalog metadata stays compact.
-        let bloom = if !col_def.primary_key
-            && matches!(col_def.col_type, ColumnType::Integer | ColumnType::Text)
-            && !is_monotonic_refs(&col_refs)
-        {
-            let budget = (stored_col.len() / 16).max(256);
-            BloomFilter::build_for_column_refs_budgeted(&col_refs, Some(budget))
-        } else {
-            None
-        };
-        blooms.push(bloom);
-
-        let next_rel_off = rel_off
-            .checked_add(stored_col_len)
+    for column in columns {
+        let column = column?;
+        raw_pax_total = raw_pax_total.saturating_add(column.meta.raw_len);
+        col_chunks.push(ColumnChunkMeta { rel_offset: rel_off, ..column.meta });
+        rel_off = rel_off
+            .checked_add(column.meta.stored_len)
             .ok_or_else(|| Error::InvalidData("PAX page payload exceeds 4 GiB".into()))?;
-        let cm = ColumnChunkMeta {
-            algo: c_algo,
-            raw_len: raw_col_len,
-            stored_len: stored_col_len,
-            crc32: crc32fast::hash(&stored_col),
-            rel_offset: rel_off,
-        };
-        rel_off = next_rel_off;
-        col_chunks.push(cm);
-        payload_chunks.push(stored_col);
+        zone_maps.push(column.zone_map);
+        blooms.push(column.bloom);
+        payload_chunks.push(column.stored);
     }
 
-    // 3. Assemble PAX-v4 frame: [header_len: u32][header_crc32: u32][header_bytes][chunks...]
+    // PAX-v4 frame: [header_len: u32][header_crc32: u32][header_bytes][chunks...]
     let header = PaxHeader {
         row_count,
         stored_col_count: num_cols,
@@ -793,6 +839,71 @@ pub fn decode_pax_page(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::ColumnDef;
+
+    /// Every worker count gives the bytes, zone maps, filters and errors of one page after another.
+    #[test]
+    fn pages_encoded_by_column_match_whole_pages() {
+        let types = [ColumnType::Integer, ColumnType::Integer, ColumnType::Real, ColumnType::Text, ColumnType::Text, ColumnType::Blob];
+        let columns = types.iter().enumerate().map(|(i, &col_type)| ColumnDef {
+            name: format!("c{i}"),
+            col_type,
+            primary_key: i == 0,
+            not_null: false,
+            unique: false,
+            default_value: None,
+        });
+        let schema = TableSchema {
+            id: 1,
+            name: "t".into(),
+            columns: columns.collect(),
+            cluster_by: Vec::new(),
+            next_rowid: 1,
+            check_constraints: Vec::new(),
+            foreign_keys: Vec::new(),
+        };
+        let row = |i: i64| {
+            let n = i.wrapping_mul(7919) % 10_007;
+            let null = |v: Value| if n % 11 == 0 { Value::Null } else { v };
+            let real = [f64::NAN, -0.0, 0.1 * n as f64, f64::NEG_INFINITY][i as usize % 4];
+            Row {
+                rowid: i,
+                values: vec![
+                    Value::Integer(i),
+                    null(Value::Integer(if n % 97 == 0 { i64::MIN } else { n })),
+                    null(Value::Real(real)),
+                    null(Value::Text(format!("name {n}"))),
+                    Value::Text("long ".repeat(n as usize % 60)),
+                    null(Value::Blob(n.to_le_bytes().to_vec())),
+                ],
+            }
+        };
+        let mut rows: Vec<Row> = (1..=9000).map(row).collect();
+        let show = |pages: Vec<Result<EncodedPaxPage>>| -> Vec<String> {
+            let page = |p: Result<EncodedPaxPage>| match p {
+                Ok(p) => format!("{:?} {:?} {:?} {:?}", p.stored_bytes, (p.crc32, p.raw_pax_len, p.min_rowid, p.max_rowid), p.zone_maps, p.blooms),
+                Err(e) => e.to_string(),
+            };
+            pages.into_iter().map(page).collect()
+        };
+        for with_errors in [false, true] {
+            if with_errors {
+                // Two pages have a value of another type, and the first of them has two.
+                rows[2500].values[5] = Value::Integer(1);
+                rows[2900].values[2] = Value::Text("x".into());
+                rows[7000].values[1] = Value::Text("y".into());
+            }
+            let mut pages: Vec<&[Row]> = rows.chunks(2000).collect();
+            pages.push(&[]);
+            let want = show(pages.iter().map(|p| encode_pax_page(&schema, p, CompressionProfile::Balanced)).collect());
+            assert_eq!(want.iter().filter(|p| p.len() < 200).count(), if with_errors { 3 } else { 1 });
+            for workers in [1, 2, 4, 8] {
+                let pool = ParallelPool::new(workers);
+                assert!(show(encode_pax_pages(&pool, &schema, &pages, CompressionProfile::Balanced)) == want, "{workers} workers");
+                assert!(show(encode_pax_pages(&pool, &schema, &pages[..1], CompressionProfile::Balanced)) == want[..1]);
+            }
+        }
+    }
 
     #[test]
     fn brotli_needs_the_exact_length() {

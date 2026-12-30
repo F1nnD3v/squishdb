@@ -294,3 +294,148 @@ fn failed_load_of_a_compacted_import_restores_the_old_state() {
     assert!(db.table_schema("fresh").is_none());
     assert_eq!(ids(&mut db, "t"), (0..110).collect::<Vec<i64>>());
 }
+
+/// Copies the database and its WAL to a new name, as a process that dies here leaves them.
+fn copy_files(from: &Path, to: &Path) {
+    let (from_wal, to_wal) = (WalFile::wal_path_for(from), WalFile::wal_path_for(to));
+    let _ = std::fs::remove_file(&to_wal);
+    std::fs::copy(from, to).unwrap();
+    if from_wal.exists() {
+        std::fs::copy(from_wal, to_wal).unwrap();
+    }
+}
+
+/// Whether the import of `import` is there. Fails if only a part of it is.
+fn is_imported(db: &mut Database, ctx: &str) -> bool {
+    let imported = db.table_schema("fresh").is_some();
+    let end = if imported { 900 } else { 110 };
+    assert_eq!(ids(db, "t"), (0..end).collect::<Vec<i64>>(), "{ctx}");
+    if imported {
+        assert_eq!(ids(db, "fresh"), (0..500).collect::<Vec<i64>>(), "{ctx}");
+    }
+    for v in [5, 105, 109, 110, 500, 899] {
+        let found = match db.execute(&format!("SELECT id FROM t WHERE v = {v};")).unwrap().remove(0) {
+            QueryResult::Rows { rows, .. } => rows.len(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(found, usize::from(v < end), "{ctx}: index lookup of {v}");
+    }
+    imported
+}
+
+fn import(db: &mut Database) -> Result<()> {
+    db.import_atomically(|db| {
+        create(db, "fresh")?;
+        load(db, "fresh", 0..500)?;
+        let rows = (110..900).map(|i| vec![Value::Integer(i), Value::Integer(i)]).collect();
+        db.bulk_insert("t", rows).map(|_| ())
+    })
+}
+
+/// Fails or kills an import at every write and sync. All rows of it are there afterwards, or none.
+#[test]
+fn an_import_is_whole_or_absent_after_a_failure_at_every_boundary() {
+    let dir = TempDir::new("sweep");
+    let (start, path, copy) = (dir.0.join("start.sqdb"), dir.0.join("a.sqdb"), dir.0.join("copy.sqdb"));
+    std::mem::forget(seed(&start));
+
+    // A process that dies.
+    copy_files(&start, &path);
+    let points = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let handler = {
+        let (points, path, copy) = (points.clone(), path.clone(), copy.clone());
+        let published = std::cell::Cell::new(false);
+        move |p, phase| {
+            points.borrow_mut().push(p);
+            copy_files(&path, &copy);
+            let ctx = format!("killed at {p:?} {phase:?}");
+            let imported = fault::with(std::rc::Rc::new(|_, _| Ok(())), || is_imported(&mut open(&copy), &ctx));
+            assert!(imported || !published.get(), "{p:?} {phase:?} lost the import");
+            published.set(imported);
+            Ok(())
+        }
+    };
+    let mut db = open(&path);
+    fault::with(std::rc::Rc::new(handler), || import(&mut db)).unwrap();
+    assert!(is_imported(&mut db, "no failure"));
+    drop(db);
+    let points = points.take();
+    assert!(points.iter().filter(|p| **p == Point::PageWrite).count() > 60, "{points:?}");
+
+    // One operation that fails, or all of them from there on.
+    for (boundary, point) in points.iter().enumerate() {
+        for sticky in [false, true] {
+            let ctx = format!("boundary {boundary} {point:?}, sticky {sticky}");
+            copy_files(&start, &path);
+            let mut db = open(&path);
+            let hits = std::cell::Cell::new(0);
+            let handler: fault::Handler = std::rc::Rc::new(move |_, _| {
+                let hit = hits.replace(hits.get() + 1);
+                if hit == boundary || sticky && hit > boundary {
+                    return Err(std::io::Error::other("injected"));
+                }
+                Ok(())
+            });
+            let done = fault::with(handler, || {
+                let done = import(&mut db).is_ok();
+                assert_eq!(is_imported(&mut db, &ctx), done, "{ctx}");
+                if sticky {
+                    drop(db);
+                } else {
+                    // Process death, so no checkpoint on close.
+                    copy_files(&path, &copy);
+                    let imported = is_imported(&mut open(&copy), &ctx);
+                    assert!(imported == done || *point == Point::SuperblockSync, "{ctx}");
+                    drop(db);
+                }
+                done
+            });
+            let mut db = open(&path);
+            let imported = is_imported(&mut db, &ctx);
+            let unknown = matches!(point, Point::SuperblockWrite | Point::SuperblockSync);
+            assert!(imported == done || sticky && unknown, "{ctx}: returned {done}, on disk {imported}");
+            if !imported {
+                import(&mut db).unwrap();
+            }
+            drop(db);
+            assert!(is_imported(&mut open(&path), &ctx), "{ctx}");
+        }
+    }
+}
+
+/// The number of workers changes no byte of the file.
+#[test]
+fn workers_do_not_change_the_file_of_a_load() {
+    let dir = TempDir::new("workers");
+    let row = |i: i64| {
+        let n = i * 7919 % 10_007;
+        let null = |v: Value| if n % 13 == 0 { Value::Null } else { v };
+        let real = [f64::NAN, -0.0, 0.25 * n as f64][i as usize % 3];
+        vec![
+            Value::Integer(i),
+            null(Value::Integer(n)),
+            null(Value::Real(real)),
+            null(Value::Text(format!("u{i}"))),
+            Value::Text("long ".repeat(n as usize % 60)),
+        ]
+    };
+    let mut want: Option<Vec<u8>> = None;
+    for workers in [1, 2, 4, 8] {
+        let path = dir.0.join(format!("{workers}.sqdb"));
+        let opts = DbOptions { page_rows: 1000, parallel_workers: workers, ..DbOptions::default() };
+        let mut db = Database::open_with_options(&path, opts).unwrap();
+        db.execute(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER, r REAL, u TEXT UNIQUE, s TEXT);
+             CREATE INDEX ix_n ON t (n, s);",
+        )
+        .unwrap();
+        db.import_atomically(|db| {
+            db.bulk_insert("t", (0..5500).map(row).collect())?;
+            db.bulk_insert("t", (5500..9100).map(row).collect())
+        })
+        .unwrap();
+        drop(db);
+        let file = std::fs::read(&path).unwrap();
+        assert!(*want.get_or_insert_with(|| file.clone()) == file, "{workers} workers");
+    }
+}
