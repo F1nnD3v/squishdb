@@ -6,7 +6,7 @@
 
 SquishDB is a single-file embedded SQL database written in Rust. It stores rows in 16,384-row columnar pages and picks the smallest lossless codec for each column on each page. On our five synthetic relational datasets, in original row order with the balanced profile, files come out 7.3x smaller overall than vacuumed SQLite files. Four datasets shrink by 5.4x to 18.7x and the UUID dataset by 1.96x. Each file is also smaller than Parquet at Zstd level 9 in the same row order, by 0.2% for article text and 1.3x to 3.8x for the rest. SquishDB has bit-exact round-trips for integers, IEEE-754 floats, text, and blobs.
 
-This release is `v0.6.0-alpha.4` (`SQSHDB05`). Existing `SQSHDB04` databases migrate forward automatically on open. Keep separate backups if you put production data in an alpha release. Read the [documentation](https://f1nnd3v.github.io/squishdb/) and [CHANGELOG.md](CHANGELOG.md).
+This release is `v0.6.0-alpha.5` (`SQSHDB05`). Existing `SQSHDB04` databases migrate forward automatically on open. Keep separate backups if you put production data in an alpha release. Read the [documentation](https://f1nnd3v.github.io/squishdb/) and [CHANGELOG.md](CHANGELOG.md).
 
 For full CLI flags, Rust API examples, SQL syntax, and tuning notes, read [docs/GUIDE.md](docs/GUIDE.md). For Python, TypeScript/JavaScript, Java/Kotlin, C#/.NET, Go, C, and C++ bindings, read [docs/BINDINGS.md](docs/BINDINGS.md).
 
@@ -30,15 +30,15 @@ You can also download release archives and binding packages (Python `.whl`, npm 
 
 ### Install with Cargo
 
-Build the released version from its Git tag. crates.io does not have `0.6.0-alpha.4`.
+Build the released version from its Git tag. crates.io does not have `0.6.0-alpha.5`.
 
 ```bash
-cargo install --git https://github.com/F1nnD3v/squishdb --tag v0.6.0-alpha.4 squishdb
+cargo install --git https://github.com/F1nnD3v/squishdb --tag v0.6.0-alpha.5 squishdb
 ```
 
 ### Run the released CLI
 
-These commands work in `v0.6.0-alpha.4`. The migration example expects your own SQLite file at `legacy.sqlite` with a `readings` table.
+These commands work in `v0.6.0-alpha.5`. The migration example expects your own SQLite file at `legacy.sqlite` with a `readings` table.
 
 <!-- smoke: released -->
 ```bash
@@ -156,7 +156,7 @@ Add the released crate to `Cargo.toml` from its Git tag:
 
 ```toml
 [dependencies]
-squishdb = { git = "https://github.com/F1nnD3v/squishdb", tag = "v0.6.0-alpha.4" }
+squishdb = { git = "https://github.com/F1nnD3v/squishdb", tag = "v0.6.0-alpha.5" }
 ```
 
 Single-handle usage:
@@ -272,7 +272,7 @@ A database lives in one `.sqdb` file with double-buffered A/B CRC32 superblocks,
 
 ## Benchmarks
 
-All datasets up to [Real workloads](#real-workloads) are synthetic. [benchmarks/bench_v2.py](benchmarks/bench_v2.py) and [benchmarks/compare_industry.py](benchmarks/compare_industry.py) generate them from fixed seeds and compare SquishDB with vacuumed SQLite C and Apache Parquet at Zstd level 9. The numbers come from one run on a GitHub Actions runner with Linux, 4 logical cores of an Intel Xeon Platinum 8573C and 16 GiB of RAM, at commit [fae3ed6](https://github.com/F1nnD3v/squishdb/tree/fae3ed632a41a0e090a83a504490099e13c2c36d) on `main`. `v0.6.0-alpha.4` is older and does not have the later query and loading changes, so its times differ. [docs/benchmarks](docs/benchmarks) has the raw reports. The third chart covers the 74 queries of the [real workloads](#real-workloads), whose five runs used the same commit:
+All datasets up to [Real workloads](#real-workloads) are synthetic. [benchmarks/bench_v2.py](benchmarks/bench_v2.py) and [benchmarks/compare_industry.py](benchmarks/compare_industry.py) generate them from fixed seeds and compare SquishDB with vacuumed SQLite C and Apache Parquet at Zstd level 9. The numbers come from one run on a GitHub Actions runner with Linux, 4 logical cores of an Intel Xeon Platinum 8573C and 16 GiB of RAM, at commit [fae3ed6](https://github.com/F1nnD3v/squishdb/tree/fae3ed632a41a0e090a83a504490099e13c2c36d). `v0.6.0-alpha.5` has the same database code. [docs/benchmarks](docs/benchmarks) has the raw reports. The third chart covers the 74 queries of the [real workloads](#real-workloads), whose five runs used the same commit:
 
 ![Disk size comparison on identical rows](docs/charts/storage-comparison.svg)
 
