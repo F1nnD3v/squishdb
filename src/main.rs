@@ -3,6 +3,8 @@ use std::env;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::num::NonZeroUsize;
 use std::path::Path;
+use std::sync::mpsc;
+use std::thread;
 use std::time::Instant;
 
 use squishdb::pax::CompressionProfile;
@@ -627,6 +629,97 @@ fn read_u8_one<R: Read>(r: &mut R) -> Result<u8> {
     Ok(b[0])
 }
 
+/// The rows of one `bulk_insert` as they are in the stream. They take less memory than `Value`s.
+struct RawBatch {
+    bytes: Vec<u8>,
+    /// Where each row starts in `bytes`.
+    rows: Vec<usize>,
+}
+
+/// Reads and checks the next rows of a stream, at most `max_rows`.
+fn read_raw_batch<R: Read>(reader: &mut R, num_cols: usize, max_rows: u64) -> Result<RawBatch> {
+    let chunk_size = squishdb::pax::DEFAULT_PAGE_ROWS * 4;
+    let mut raw = RawBatch { bytes: Vec::new(), rows: Vec::new() };
+    let mut batch_bytes = 0;
+    while (raw.rows.len() as u64) < max_rows && raw.rows.len() < chunk_size && batch_bytes < IMPORT_BATCH_BYTES {
+        raw.rows.push(raw.bytes.len());
+        for _ in 0..num_cols {
+            let tag = read_u8_one(reader)?;
+            raw.bytes.push(tag);
+            match tag {
+                0 => {}
+                1 | 2 => raw.bytes.extend_from_slice(&read_u64_le(reader)?.to_le_bytes()),
+                3 | 4 => {
+                    let len = read_u32_le(reader)?;
+                    let kind = if tag == 3 { "text" } else { "blob" };
+                    if len as usize > MAX_STREAM_ITEM_BYTES {
+                        return Err(Error::InvalidData(format!(
+                            "Stream {kind} length {len} exceeds safety cap"
+                        )));
+                    }
+                    batch_bytes += len as usize;
+                    raw.bytes.extend_from_slice(&len.to_le_bytes());
+                    let start = raw.bytes.len();
+                    raw.bytes.resize(start + len as usize, 0);
+                    reader.read_exact(&mut raw.bytes[start..])?;
+                    if tag == 3 {
+                        std::str::from_utf8(&raw.bytes[start..])
+                            .map_err(|e| Error::InvalidData(format!("Invalid UTF-8: {}", e)))?;
+                    }
+                }
+                _ => return Err(Error::InvalidData(format!("Unknown stream tag: {}", tag))),
+            }
+        }
+    }
+    Ok(raw)
+}
+
+/// Builds the values of a batch on up to 8 threads.
+fn raw_batch_values(raw: &RawBatch, num_cols: usize) -> Result<Vec<Vec<Value>>> {
+    let build = |starts: &[usize]| -> Result<Vec<Vec<Value>>> {
+        let row = |&start: &usize| {
+            let r = &mut &raw.bytes[start..];
+            let mut row = Vec::with_capacity(num_cols);
+            for _ in 0..num_cols {
+                row.push(match read_u8_one(r)? {
+                    0 => Value::Null,
+                    1 => Value::Integer(read_u64_le(r)? as i64),
+                    2 => Value::Real(f64::from_bits(read_u64_le(r)?)),
+                    tag => {
+                        let len = read_u32_le(r)? as usize;
+                        let (item, rest) = r.split_at(len);
+                        *r = rest;
+                        let buf = item.to_vec();
+                        if tag == 3 {
+                            Value::Text(String::from_utf8(buf).map_err(|e| {
+                                Error::InvalidData(format!("Invalid UTF-8: {}", e))
+                            })?)
+                        } else {
+                            Value::Blob(buf)
+                        }
+                    }
+                });
+            }
+            Ok(row)
+        };
+        starts.iter().map(row).collect()
+    };
+    let threads = thread::available_parallelism().map_or(1, |n| n.get().min(8));
+    // Starting the threads takes longer than building fewer rows.
+    if threads == 1 || raw.rows.len() < 4096 {
+        return build(&raw.rows);
+    }
+    let part = raw.rows.len().div_ceil(threads);
+    let mut rows = Vec::with_capacity(raw.rows.len());
+    thread::scope(|scope| {
+        let parts: Vec<_> = raw.rows.chunks(part).map(|starts| scope.spawn(|| build(starts))).collect();
+        for part in parts {
+            rows.append(&mut part.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))?);
+        }
+        Ok(rows)
+    })
+}
+
 fn run_import_bin(
     db_path: &Path,
     profile: CompressionProfile,
@@ -636,8 +729,7 @@ fn run_import_bin(
     opts.compression = profile;
     let mut db = Database::open_with_options(db_path, opts)?;
 
-    let stdin = io::stdin();
-    let mut reader = BufReader::with_capacity(1 << 20, stdin.lock());
+    let mut reader = BufReader::with_capacity(1 << 20, io::stdin());
 
     let name_len = read_u32_le(&mut reader)? as usize;
     if name_len == 0 || name_len > MAX_STREAM_IDENT_BYTES {
@@ -690,60 +782,37 @@ fn run_import_bin(
         }
 
         let num_rows = read_u64_le(&mut reader)?;
-        let chunk_size = squishdb::pax::DEFAULT_PAGE_ROWS * 4;
-        let mut batch: Vec<Vec<Value>> = Vec::with_capacity(chunk_size);
-        let mut batch_bytes = 0;
+        let store = |db: &mut Database, raw: RawBatch| {
+            let batch = raw_batch_values(&raw, num_cols)?;
+            drop(raw);
+            db.bulk_insert(&table_name, batch)
+        };
+        let first = read_raw_batch(&mut reader, num_cols, num_rows)?;
+        let mut left = num_rows - first.rows.len() as u64;
+        if left == 0 {
+            store(db, first)?;
+            return Ok(());
+        }
 
-        for _ in 0..num_rows {
-            let mut row = Vec::with_capacity(num_cols);
-            for _ in 0..num_cols {
-                let tag = read_u8_one(&mut reader)?;
-                let val = match tag {
-                    0 => Value::Null,
-                    1 => Value::Integer(read_u64_le(&mut reader)? as i64),
-                    2 => Value::Real(f64::from_bits(read_u64_le(&mut reader)?)),
-                    3 => {
-                        let len = read_u32_le(&mut reader)? as usize;
-                        if len > MAX_STREAM_ITEM_BYTES {
-                            return Err(Error::InvalidData(format!(
-                                "Stream text length {} exceeds safety cap",
-                                len
-                            )));
-                        }
-                        batch_bytes += len;
-                        let mut buf = vec![0u8; len];
-                        reader.read_exact(&mut buf)?;
-                        let s = String::from_utf8(buf)
-                            .map_err(|e| Error::InvalidData(format!("Invalid UTF-8: {}", e)))?;
-                        Value::Text(s)
-                    }
-                    4 => {
-                        let len = read_u32_le(&mut reader)? as usize;
-                        if len > MAX_STREAM_ITEM_BYTES {
-                            return Err(Error::InvalidData(format!(
-                                "Stream blob length {} exceeds safety cap",
-                                len
-                            )));
-                        }
-                        batch_bytes += len;
-                        let mut buf = vec![0u8; len];
-                        reader.read_exact(&mut buf)?;
-                        Value::Blob(buf)
-                    }
-                    _ => return Err(Error::InvalidData(format!("Unknown stream tag: {}", tag))),
-                };
-                row.push(val);
+        // One batch waits here while the workers encode the one before it. An error in the input ends
+        // the batches, so it comes after the errors of the rows before it.
+        let (tx, rx) = mpsc::sync_channel(0);
+        let input = thread::Builder::new().name("squishdb-input".into()).spawn(move || -> Result<()> {
+            while left > 0 {
+                let raw = read_raw_batch(&mut reader, num_cols, left)?;
+                left -= raw.rows.len() as u64;
+                if tx.send(raw).is_err() {
+                    break; // The load failed and has its own error.
+                }
             }
-            batch.push(row);
-            if batch.len() >= chunk_size || batch_bytes >= IMPORT_BATCH_BYTES {
-                batch_bytes = 0;
-                db.bulk_insert(&table_name, std::mem::take(&mut batch))?;
-            }
+            Ok(())
+        })?;
+        // On an error nobody waits for the input thread, which may be waiting for more input.
+        store(db, first)?;
+        for raw in rx {
+            store(db, raw)?;
         }
-        if !batch.is_empty() {
-            db.bulk_insert(&table_name, batch)?;
-        }
-        Ok(())
+        input.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))
     };
     if do_cluster {
         if let ((), Some(e)) = db.import_atomically_compacted(load)? {
