@@ -4163,9 +4163,14 @@ impl Database {
                 }
                 return Err(e);
             }
-            for_row_parts(&self.pool, &mut to_flush, |part| {
-                part.iter_mut().for_each(|row| row.values = Vec::new());
-            });
+            // In glibc the workers wait for each other when they free what another thread allocated. A
+            // load of 50,000 rows took 22 ms with them and 15 ms without. Windows and macOS are up to 15%
+            // faster with them.
+            if !cfg!(target_os = "linux") {
+                for_row_parts(&self.pool, &mut to_flush, |part| {
+                    part.iter_mut().for_each(|row| row.values = Vec::new());
+                });
+            }
             self.bulk_bytes = sizes[full_len..].iter().sum();
             if !remainder.is_empty() {
                 self.hot_buffers.insert(key, remainder.into());
