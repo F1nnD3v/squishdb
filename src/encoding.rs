@@ -732,6 +732,21 @@ fn encode_f64_stream(vals: &[f64], out: &mut Vec<u8>) {
     }
 }
 
+/// Whether the codec of a REAL column says that some value is no whole number. The encoder takes the
+/// smallest scale that keeps all values.
+pub(crate) fn has_fraction(buf: &[u8], row_count: usize) -> bool {
+    let codec = match buf.first() {
+        Some(0) => 1,
+        Some(2) => 1 + row_count.div_ceil(8),
+        _ => return false,
+    };
+    match buf.get(codec..) {
+        Some([1, scale, ..]) => *scale > 0,
+        Some([2, ..]) => true,
+        _ => false,
+    }
+}
+
 fn decode_f64_stream(buf: &[u8], pos: &mut usize, count: usize, buffers: &Buffers) -> Result<Vec<f64>> {
     let tag = read_u8(buf, pos)?;
     if count == 0 {
@@ -1486,6 +1501,37 @@ pub(crate) fn decode_column_with(
 mod tests {
     use super::*;
     use crate::index::splitmix64;
+
+    #[test]
+    fn the_codec_of_a_real_column_shows_a_fraction() {
+        let whole: Vec<f64> = (0..100).map(|i| (i % 7) as f64).collect();
+        let with = |v: f64| [&whole[..], &[v]].concat();
+        let cases = [
+            (whole.clone(), false),
+            (vec![3.0; 100], false),
+            (with(-5e6), false),
+            (with(2.5), true),
+            (with(0.000_001), true),
+            (with(1.0 / 3.0), true),
+            (with(f64::NAN), true),
+        ];
+        for (reals, want) in cases {
+            for every in [usize::MAX, 9, 2] {
+                // The first value is a NULL too, unless there are none.
+                let value = |(i, &v): (usize, &f64)| if every < 100 && i % every == 0 && i < 100 { Value::Null } else { Value::Real(v) };
+                let values: Vec<Value> = reals.iter().enumerate().map(value).collect();
+                let mut buf = Vec::new();
+                encode_column(ColumnType::Real, &values, &mut buf).unwrap();
+                assert_eq!(has_fraction(&buf, values.len()), want, "{:?}, NULL every {every}", reals.last());
+                for end in 0..buf.len().min(40) {
+                    has_fraction(&buf[..end], values.len());
+                }
+            }
+        }
+        let mut nulls = Vec::new();
+        encode_column(ColumnType::Real, &vec![Value::Null; 20], &mut nulls).unwrap();
+        assert!(!has_fraction(&nulls, 20));
+    }
 
     /// A scaled stream maps its integers while it reads them. It must give the bits that a division
     /// of the decoded integers gives, end at the same byte and fail in the same cases.

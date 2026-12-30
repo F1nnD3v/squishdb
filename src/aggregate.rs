@@ -7,7 +7,9 @@
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
-use std::sync::{Arc, Mutex};
+use std::ops::Range;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::buffers::{Buffers, Reuse};
 use crate::index::splitmix64;
@@ -34,6 +36,28 @@ const EXACT_F64: u128 = 1 << 53;
 
 /// Pages that are decoded before their rows are added up, for each worker.
 const PAGES_PER_WORKER: usize = 4;
+
+/// Whether some additions of a scan round.
+enum Rounding {
+    Some,
+    /// None of them, if these REAL columns have whole numbers only.
+    NoneIfWhole(Vec<usize>),
+}
+
+/// Whether a sum of such numbers is exact in every order up to `EXACT_F64`. -0.0 is not one of them,
+/// because its sum can be 0.0 or -0.0.
+fn is_whole(v: f64) -> bool {
+    ((v as i64) as f64).to_bits() == v.to_bits()
+}
+
+/// Whether the rows `sel` have whole numbers only in the REAL columns `slots`.
+fn are_whole(batch: &ColumnBatch, sel: &[usize], slots: &[usize]) -> bool {
+    slots.iter().all(|&slot| match &batch.columns[slot] {
+        Some(ColumnVector::Float64 { data, valid: None }) => sel.iter().all(|&row| is_whole(data[row])),
+        Some(ColumnVector::Float64 { data, valid: Some(valid) }) => sel.iter().all(|&row| !valid[row] || is_whole(data[row])),
+        _ => false,
+    })
+}
 
 /// Keys or groups from which merging or ordering them on all workers beats one thread.
 const MERGE_TOGETHER: usize = if cfg!(debug_assertions) { 64 } else { 16_384 };
@@ -477,43 +501,50 @@ impl<'a> Plan<'a> {
         self.aggs.iter().map(state).collect()
     }
 
-    /// Whether some sum may round, which makes its result depend on the order of the additions.
-    fn rounds(&self, db: &Database, pages: &[&Shared<PageMeta>]) -> bool {
+    /// Whether the result of a sum depends on the order of the additions, because some of them round.
+    fn rounding(&self, db: &Database, pages: &[&Shared<PageMeta>]) -> Rounding {
         let columns = self.schema.columns.len();
         let slot_type = |slot: usize| match slot.checked_sub(columns) {
             Some(pos) => self.computed[pos].1,
             None => self.schema.columns[slot].col_type,
         };
-        self.aggs.iter().any(|agg| match *agg {
-            AggPlan::Plain(VecAggKind::Sum(slot)) => slot_type(slot) == ColumnType::Real,
-            AggPlan::Plain(VecAggKind::Avg(slot)) => {
-                slot_type(slot) == ColumnType::Real
-                    || slot >= columns
-                    || self
-                        .largest_sum(db, pages, slot)
-                        .map_or(true, |sum| sum > EXACT_F64)
+        let mut whole = Vec::new();
+        for agg in &self.aggs {
+            let (slot, is_sum) = match *agg {
+                AggPlan::Plain(VecAggKind::Sum(slot)) => (slot, true),
+                AggPlan::Plain(VecAggKind::Avg(slot)) => (slot, false),
+                _ => continue,
+            };
+            let is_real = slot_type(slot) == ColumnType::Real;
+            if is_sum && !is_real {
+                continue;
             }
-            _ => false,
-        })
+            if slot >= columns || self.largest_sum(db, pages, slot).is_none_or(|sum| sum > EXACT_F64) {
+                return Rounding::Some;
+            }
+            if is_real && !whole.contains(&slot) {
+                whole.push(slot);
+            }
+        }
+        Rounding::NoneIfWhole(whole)
     }
 
-    /// Upper bound for the sum of the absolute values of an INTEGER column.
+    /// Upper bound for the sum of the absolute values of a column. `None` if a value that the zone
+    /// maps or the row buffer name is no whole number.
     fn largest_sum(&self, db: &Database, pages: &[&Shared<PageMeta>], col: usize) -> Option<u128> {
+        let size = |value: &Value| match *value {
+            Value::Integer(v) => Some(v.unsigned_abs() as u128),
+            Value::Real(v) if is_whole(v) => Some(v.abs() as u128),
+            _ => None,
+        };
         let mut sum = 0u128;
         for page in pages {
             let zone = page.zone_maps.get(col)?;
-            let (Some(Value::Integer(lo)), Some(Value::Integer(hi))) =
-                (&zone.min_val, &zone.max_val)
-            else {
-                return None;
-            };
-            sum += lo.unsigned_abs().max(hi.unsigned_abs()) as u128 * page.row_count as u128;
+            sum += size(zone.min_val.as_ref()?)?.max(size(zone.max_val.as_ref()?)?) * page.row_count as u128;
         }
         if let Some(hot) = db.hot_buffers.get(&self.schema.name.to_ascii_lowercase()) {
-            for row in hot.iter() {
-                if let Value::Integer(v) = row.values[col] {
-                    sum += v.unsigned_abs() as u128;
-                }
+            for row in hot.iter().filter(|row| !row.values[col].is_null()) {
+                sum += size(&row.values[col])?;
             }
         }
         Some(sum)
@@ -2443,7 +2474,7 @@ impl Database {
             let sel = plan.prepare(&mut batch, &page.deleted_slots)?;
             Ok((batch, sel))
         };
-        let rounds = plan.rounds(self, &pages);
+        let rounding = plan.rounding(self, &pages);
         let (path, cache, memory) = (&self.path, &self.cache, &self.memory);
         let largest = || pages.iter().map(|p| page_bytes(p)).max().unwrap_or(0);
         let rows: usize = pages.iter().map(|p| p.row_count as usize).sum();
@@ -2472,6 +2503,11 @@ impl Database {
             Ok(())
         };
 
+        let in_order = |groups: &mut Groups, groups_held: &mut Held, pages: &[&Shared<PageMeta>]| {
+            let load = |page: &&Shared<PageMeta>| load(&mut PageReader::new(path, cache), page);
+            self.group_in_order(plan, groups, groups_held, &what, pages, workers, &|page| page_bytes(page), load)
+        };
+
         let mut groups = Groups::new(plan);
         let mut groups_held = memory.hold();
         if workers == 1 {
@@ -2484,44 +2520,85 @@ impl Database {
                 plan.give(batch, sel);
                 groups_held.set(&what, || groups.mem_bytes())?;
             }
-        } else if rounds {
-            let load = |page: &&Shared<PageMeta>| load(&mut PageReader::new(path, cache), page);
-            self.group_in_order(plan, &mut groups, &mut groups_held, &what, &pages, workers, &|page| page_bytes(page), load)?;
-        } else {
+        } else if let Rounding::NoneIfWhole(whole) = &rounding {
+            // The first page with a value that is not whole after all. The workers find it themselves
+            // if the cache does not have the pages.
+            let reader = PageReader::new(path, cache);
+            let known = pages.iter().position(|page| whole.iter().any(|&slot| reader.has_fraction(page, slot)));
+            // Too few pages before it leave workers without one.
+            let end = known.map_or(pages.len(), |at| if at < workers { 0 } else { at });
+            let fraction = AtomicUsize::new(end);
             let by_shares = !plan.keys.is_empty() && plan.aggs.iter().all(|agg| matches!(agg, AggPlan::Plain(_)));
-            let shard_len = pages.len().div_ceil(workers);
-            let shards: Vec<&[&Shared<PageMeta>]> = pages.chunks(shard_len).collect();
+            let shard_len = end.div_ceil(workers).max(1);
+            let starts: Vec<usize> = (0..end).step_by(shard_len).collect();
+            let runs = Runs::new(starts.iter().map(|&start| start..(start + shard_len).min(end)).collect());
             let parts = self
                 .pool
-                .execute_indexed(&shards, |_, shard| -> Result<Vec<(Groups, Held)>> {
-                    let mut parts = Vec::new();
-                    let (mut part, mut rows) = (Groups::new(plan), 0);
-                    let (mut page_held, mut held) = (memory.hold(), memory.hold());
+                .execute_indexed(&starts, |run, _| -> std::result::Result<Vec<Part>, (usize, Error)> {
+                    let (mut parts, mut run) = (Vec::new(), Some(run));
+                    let mut page_held = memory.hold();
                     let mut reader = PageReader::new(path, cache);
-                    for page in *shard {
-                        page_held.set(&what, || page_bytes(page))?;
-                        let (batch, sel) = load(&mut reader, page)?;
-                        part.ingest(&batch, &sel);
-                        rows += sel.len();
-                        plan.give(batch, sel);
-                        held.set(&what, || part.mem_bytes())?;
-                        if by_shares && part.len() >= PART_GROUPS && part.len() > rows / 2 {
-                            let full = std::mem::replace(&mut part, Groups::new(plan));
-                            parts.push((full, std::mem::replace(&mut held, memory.hold())));
-                            rows = 0;
+                    while let Some(own) = run {
+                        let (mut part, mut rows, mut held) = (Groups::new(plan), 0, memory.hold());
+                        let mut first = None;
+                        while let Some(at) = runs.next(own) {
+                            let page = pages[at];
+                            let mut add = || -> Result<()> {
+                                page_held.set(&what, || page_bytes(page))?;
+                                let (batch, sel) = load(&mut reader, page)?;
+                                if !are_whole(&batch, &sel, whole) {
+                                    fraction.fetch_min(at, Relaxed);
+                                    runs.stop_at(at);
+                                    return Ok(());
+                                }
+                                part.ingest(&batch, &sel);
+                                rows += sel.len();
+                                plan.give(batch, sel);
+                                held.set(&what, || part.mem_bytes())
+                            };
+                            add().map_err(|err| (at, err))?;
+                            let first_page = *first.get_or_insert(at);
+                            if by_shares && part.len() >= PART_GROUPS && part.len() > rows / 2 {
+                                let full = std::mem::replace(&mut part, Groups::new(plan));
+                                parts.push((first_page, full, std::mem::replace(&mut held, memory.hold())));
+                                (rows, first) = (0, None);
+                            }
                         }
+                        if let Some(first) = first {
+                            parts.push((first, part, held));
+                        }
+                        run = runs.split();
                     }
-                    parts.push((part, held));
                     Ok(parts)
                 });
-            let parts = parts.into_iter().collect::<Result<Vec<_>>>()?;
-            let parts: Vec<(Groups, Held)> = parts.into_iter().flatten().collect();
+            let (mut found, mut failed): (Vec<Part>, Vec<(usize, Error)>) = (Vec::new(), Vec::new());
+            for part in parts {
+                match part {
+                    Ok(parts) => found.extend(parts),
+                    Err(err) => failed.push(err),
+                }
+            }
+            let mut fraction = fraction.into_inner();
+            // The pages in order need less memory than a part for each worker.
+            if !whole.is_empty() && !failed.is_empty() {
+                (found, failed, fraction) = (Vec::new(), Vec::new(), 0);
+            }
+            // The first page that fails decides the message, on any number of workers.
+            if let Some((_, err)) = failed.into_iter().min_by_key(|&(page, _)| page) {
+                return Err(err);
+            }
+            // The sums of the pages before a fraction are exact. The others follow in order.
+            found.retain(|&(page, ..)| page < fraction);
+            // Groups are in the order of their first row.
+            found.sort_unstable_by_key(|&(page, ..)| page);
+            let parts: Vec<(Groups, Held)> = found.into_iter().map(|(_, part, held)| (part, held)).collect();
             let distinct = |agg: &AggState| if let AggState::Distinct(values, _) = agg { values.map.pairs.len() } else { 0 };
             let entries = key_entries(parts.iter().map(|(part, _)| &part.keys[..]))
                 + parts.iter().flat_map(|(part, _)| &part.aggs).map(distinct).sum::<usize>();
             let mut merge_held = memory.hold();
             let fits = merge_held.add(&what, || entries * MERGE_ENTRY_BYTES).is_ok();
-            if entries >= MERGE_TOGETHER && fits {
+            let together = entries >= MERGE_TOGETHER && fits;
+            let before = if together && fraction == pages.len() {
                 let (mut parts, held): (Vec<Groups>, Vec<Held>) = parts.into_iter().unzip();
                 if hot.is_some_and(|hot| hot.len() > 0) {
                     let mut part = Groups::new(plan);
@@ -2537,18 +2614,74 @@ impl Database {
                 drop((merge_held, held));
                 groups_held.set(&what, || merged.mem_bytes())?;
                 return Ok((merged, metrics));
+            } else if together && plan.aggs.iter().all(|agg| matches!(agg, AggPlan::Plain(_))) {
+                let (parts, _held): (Vec<Groups>, Vec<Held>) = parts.into_iter().unzip();
+                groups.merge_all(&self.pool, &parts);
+                groups_held.set(&what, || groups.mem_bytes())
             } else {
                 merge_held.shrink_to(0);
                 for (part, held) in parts {
                     groups.merge(part);
                     groups_held.absorb(held);
                 }
+                Ok(())
+            };
+            drop(merge_held);
+            match before.and_then(|()| in_order(&mut groups, &mut groups_held, &pages[fraction..])) {
+                // All pages in order need less memory.
+                Err(Error::MemoryLimit(_)) if fraction > 0 && fraction < pages.len() => {
+                    groups = Groups::new(plan);
+                    groups_held.shrink_to(0);
+                    in_order(&mut groups, &mut groups_held, &pages)?;
+                }
+                other => other?,
             }
+        } else {
+            in_order(&mut groups, &mut groups_held, &pages)?;
         }
 
         ingest_hot(&mut groups)?;
         groups_held.set(&what, || groups.mem_bytes())?;
         Ok((Merged::one(groups), metrics))
+    }
+}
+
+/// Groups of some pages in a row, with the number of the first one.
+type Part = (usize, Groups, Held);
+
+/// Runs of pages, one for each worker. Pages differ in the time they take, so a worker without pages
+/// takes the second half of the longest run that is left.
+struct Runs(Mutex<Vec<Range<usize>>>);
+
+impl Runs {
+    fn new(runs: Vec<Range<usize>>) -> Self {
+        Runs(Mutex::new(runs))
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Vec<Range<usize>>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The next page of run `run`.
+    fn next(&self, run: usize) -> Option<usize> {
+        self.lock()[run].next()
+    }
+
+    /// Leaves out page `page` and all later ones.
+    fn stop_at(&self, page: usize) {
+        for run in self.lock().iter_mut() {
+            run.end = run.end.min(page.max(run.start));
+        }
+    }
+
+    /// Splits the longest run and returns the number of the new one, or `None` if no page is left.
+    fn split(&self) -> Option<usize> {
+        let mut runs = self.lock();
+        let longest = runs.iter_mut().max_by_key(|run| run.len()).filter(|run| run.start < run.end)?;
+        let half = longest.start + longest.len() / 2;
+        let new = half..std::mem::replace(&mut longest.end, half);
+        runs.push(new);
+        Some(runs.len() - 1)
     }
 }
 
@@ -3017,6 +3150,28 @@ mod tests {
     use crate::DbOptions;
 
     #[test]
+    fn runs_stop_before_a_page_and_keep_all_earlier_ones() {
+        for stop in 0..=12 {
+            let runs = Runs::new(vec![0..4, 4..8, 8..12]);
+            let mut taken = vec![runs.next(1).unwrap(), runs.next(2).unwrap()];
+            runs.stop_at(stop);
+            runs.stop_at(12);
+            let mut run = Some(0);
+            while let Some(own) = run {
+                taken.extend(runs.next(own));
+                run = runs.split();
+            }
+            let count = runs.lock().len();
+            for own in 0..count {
+                taken.extend(std::iter::from_fn(|| runs.next(own)));
+            }
+            taken.sort_unstable();
+            let want: Vec<usize> = (0..12).filter(|&page| page < stop || page == 4 || page == 8).collect();
+            assert_eq!(taken, want, "stop at {stop}");
+        }
+    }
+
+    #[test]
     fn entries_with_one_hash_keep_their_own_numbers() {
         let parts = [vec![7, 3, 9], vec![], vec![3, 8, 7]];
         let lens = parts.each_ref().map(Vec::len);
@@ -3199,6 +3354,66 @@ mod tests {
         assert!(!shared(binary(i(), BinOp::Mul, int(3))));
         let real = binary(column("r".into()), BinOp::Add, int(3));
         assert!(!shared(real.clone()) && !shared_in(&buffered, real));
+        drop(db);
+        for suffix in ["", "-wal", ".lock"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
+
+    #[test]
+    fn workers_take_every_page_once_in_runs() {
+        for (pages, workers) in [(1, 1), (2, 4), (7, 3), (400, 4)] {
+            let len = usize::div_ceil(pages, workers);
+            let starts: Vec<usize> = (0..pages).step_by(len).collect();
+            let runs = Runs::new(starts.iter().map(|&start| start..(start + len).min(pages)).collect());
+            let taken: Vec<Vec<usize>> = std::thread::scope(|scope| {
+                let worker = |run| {
+                    let runs = &runs;
+                    scope.spawn(move || {
+                        let (mut taken, mut run) = (Vec::new(), Some(run));
+                        while let Some(own) = run {
+                            let part: Vec<usize> = std::iter::from_fn(|| {
+                                let page = runs.next(own);
+                                // The first pages are slow.
+                                if page.is_some_and(|page| page < 50) {
+                                    std::thread::sleep(std::time::Duration::from_millis(1));
+                                }
+                                page
+                            })
+                            .collect();
+                            assert!(part.windows(2).all(|two| two[1] == two[0] + 1), "{part:?}");
+                            taken.push(part);
+                            run = runs.split();
+                        }
+                        taken
+                    })
+                };
+                let threads: Vec<_> = (0..starts.len()).map(worker).collect();
+                threads.into_iter().flat_map(|thread| thread.join().unwrap()).collect()
+            });
+            let mut all = taken.concat();
+            all.sort_unstable();
+            assert_eq!(all, (0..pages).collect::<Vec<_>>());
+            assert!(pages < 400 || taken.len() > workers, "no worker took a part of another run");
+        }
+    }
+
+    #[test]
+    fn the_first_damaged_page_gives_the_error() {
+        let path = std::env::temp_dir().join(format!("squishdb_first_damaged_{}.sqdb", std::process::id()));
+        let opts = DbOptions { page_rows: 50, parallel_workers: 4, ..DbOptions::default() };
+        let mut db = Database::open_with_options(&path, opts).unwrap();
+        db.execute("CREATE TABLE t (id INTEGER, k INTEGER)").unwrap();
+        let row = |id| vec![Value::Integer(id), Value::Integer(id % 7)];
+        db.bulk_insert("t", (0..5000).map(row).collect()).unwrap();
+        // The message names the number of rows, which differs from the one in the file.
+        for (page, rows) in [(95, 41), (60, 42), (30, 43)] {
+            db.catalog.tables[0].pages[page].row_count = rows;
+        }
+        for _ in 0..50 {
+            let err = db.execute("SELECT k, id, COUNT(*) FROM t GROUP BY k, id").unwrap_err().to_string();
+            assert!(err.contains("PageMeta (43)"), "{err}");
+        }
         drop(db);
         for suffix in ["", "-wal", ".lock"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));

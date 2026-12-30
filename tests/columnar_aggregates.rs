@@ -1877,3 +1877,217 @@ fn a_limit_gives_one_result_whatever_the_workers_do_first() {
         }
     }
 }
+
+/// The first pages take much longer than the others, so workers take pages of each other, at other
+/// places in each run. Groups stay in the order of their first row.
+#[test]
+fn a_worker_that_takes_pages_of_another_changes_no_result() {
+    let file = TempDb::new("uneven");
+    let queries = [
+        "SELECT u, COUNT(*), MIN(id), MAX(id), SUM(n), COUNT(DISTINCT k) FROM t GROUP BY u",
+        "SELECT k, u, COUNT(*), AVG(n) FROM t GROUP BY k, u",
+        "SELECT k, COUNT(DISTINCT u), COUNT(DISTINCT n), SUM(n) FROM t GROUP BY k",
+        "SELECT k + 1, r, COUNT(*), MAX(u) FROM t WHERE id > 150 GROUP BY k + 1, r",
+        "SELECT COUNT(DISTINCT u), COUNT(*), SUM(n), MIN(u) FROM t",
+        "SELECT k, SUM(r), AVG(r), COUNT(DISTINCT u) FROM t GROUP BY k",
+        // Fails on the last pages only.
+        "SELECT k, u, SUM(big + 1) FROM t GROUP BY k, u",
+        "SELECT k + 1, SUM(big * 2) FROM t GROUP BY k + 1",
+    ];
+    let mut want: Vec<String> = Vec::new();
+    for workers in [1, 2, 4, 8] {
+        let mut db = file.open(50, workers);
+        if workers == 1 {
+            db.execute("CREATE TABLE t (id INTEGER, k INTEGER, n INTEGER, r REAL, u TEXT, big INTEGER)").unwrap();
+            let row = |id: i64| {
+                let n = id * 7919 % 10_007;
+                let text = if id < 1000 { format!("{n} {}", "long text ".repeat(300)) } else { format!("u{}", n % 60) };
+                let null = |every: i64, v: Value| if n % every == 0 { Value::Null } else { v };
+                vec![
+                    Value::Integer(id),
+                    null(11, Value::Integer(n % 90)),
+                    null(7, Value::Integer(n - 5000)),
+                    null(5, Value::Real([0.0, -0.0, f64::NAN, 0.1][n as usize % 4])),
+                    null(13, Value::Text(text)),
+                    Value::Integer(if id == 5900 { i64::MAX } else { 1 }),
+                ]
+            };
+            db.bulk_insert("t", (0..6000).map(row).collect()).unwrap();
+            db.execute("DELETE FROM t WHERE id BETWEEN 2000 AND 2120; INSERT INTO t VALUES (9000, 3, 1, 0.5, 'hot', 1)").unwrap();
+        }
+        for (i, sql) in queries.iter().enumerate() {
+            // EXPLAIN runs the query, so it fails for the last two.
+            assert!(i > 5 || is_columnar(&mut db, sql), "{sql}");
+            for _ in 0..10 {
+                let got = format!("{:?}", run(&mut db, sql));
+                if want.len() == i {
+                    let reference = sql.replace("FROM t", "FROM (SELECT * FROM t) AS t");
+                    assert_eq!(got, format!("{:?}", run(&mut db, &reference)), "{sql}");
+                    want.push(got.clone());
+                }
+                assert!(got == want[i], "{workers} workers: {sql}");
+            }
+        }
+    }
+    assert!(want[6].starts_with("Err") && want[7].starts_with("Err"), "{want:?}");
+}
+
+/// Sums of whole REAL numbers are exact in any order, so workers add them up on their own. One other
+/// number changes that, and the zone maps do not show it if it lies between two whole ones.
+#[test]
+fn sums_of_whole_reals_keep_every_digit() {
+    let big = (1u64 << 53) as f64;
+    // A value for some rows, and which rows. The page of row 4,100 also has larger and smaller values.
+    let cases: [(&str, Option<f64>, fn(i64) -> bool); 10] = [
+        ("whole", None, |_| false),
+        ("fraction", Some(2.1), |id| id == 4100),
+        ("many fractions", Some(0.1), |id| id > 4100),
+        ("fractions between whole numbers", Some(0.1), |id| id % 3 == 0),
+        ("negative zero", Some(-0.0), |id| id % 3 == 0),
+        ("nan", Some(f64::NAN), |id| id == 4100),
+        ("infinity", Some(f64::INFINITY), |id| id == 4100),
+        ("beyond 53 bits", Some(big), |id| id % 1000 == 7),
+        ("beyond an integer", Some(1e300), |id| id % 1000 == 7),
+        ("deleted fraction", Some(0.1), |id| (2000..2100).contains(&id)),
+    ];
+    let queries = [
+        // The typed path does not take this filter.
+        "SELECT k, few, SUM(r), AVG(r), COUNT(r), MIN(r), MAX(r) FROM t WHERE id + n >= 0 GROUP BY k, few",
+        "SELECT few + 1, SUM(r), COUNT(DISTINCT k), AVG(n) FROM t GROUP BY few + 1",
+        "SELECT few + 1, SUM(r), AVG(s), COUNT(DISTINCT k) FROM t WHERE id <> 4100 GROUP BY few + 1",
+        "SELECT few, k, SUM(r + 1), SUM(s) FROM t GROUP BY few, k",
+        // s has no NULL in the pages.
+        "SELECT few + 1, SUM(s), COUNT(DISTINCT k) FROM t GROUP BY few + 1",
+        "SELECT SUM(r), AVG(r), COUNT(DISTINCT few) FROM t",
+    ];
+    for (name, value, at) in cases {
+        let file = TempDb::new("whole");
+        let mut want: Vec<String> = Vec::new();
+        for workers in [1, 2, 8] {
+            let mut db = file.open(50, workers);
+            if workers == 1 {
+                db.execute("CREATE TABLE t (id INTEGER, k INTEGER, few INTEGER, n INTEGER, r REAL, s REAL)").unwrap();
+                let row = |id: i64| {
+                    let n = id * 7919 % 10_007;
+                    let null = |every: i64, v: Value| if n % every == 0 { Value::Null } else { v };
+                    let r = value.filter(|_| at(id)).unwrap_or((n % 101 - 50) as f64);
+                    let few = if n % 97 == 0 { 100 + id } else { n % 5 };
+                    vec![
+                        Value::Integer(id),
+                        null(11, Value::Integer(n % 9000)),
+                        Value::Integer(few),
+                        Value::Integer(n),
+                        if at(id) { Value::Real(r) } else { null(7, Value::Real(r)) },
+                        Value::Real(value.filter(|_| at(id)).unwrap_or((n % 7) as f64)),
+                    ]
+                };
+                db.bulk_insert("t", (0..6000).map(row).collect()).unwrap();
+                db.execute("DELETE FROM t WHERE id BETWEEN 2000 AND 2100").unwrap();
+            }
+            for (i, sql) in queries.iter().enumerate() {
+                for _ in 0..2 {
+                    let got = format!("{:?}", rows(&mut db, sql));
+                    if want.len() == i {
+                        let reference = sql.replace("FROM t", "FROM (SELECT * FROM t) AS t");
+                        assert_eq!(got, format!("{:?}", rows(&mut db, &reference)), "{name}: {sql}");
+                        want.push(got.clone());
+                    }
+                    assert!(got == want[i], "{name}, {workers} workers: {sql}");
+                }
+                // EXPLAIN reads the pages too, so it comes last.
+                assert!(is_columnar(&mut db, sql), "{sql}");
+            }
+            // Buffered rows of one group, all whole and then with fractions.
+            for v in [4.0, 0.1] {
+                let buffered: String = (9001..9030).map(|id| format!(", ({id}, 1, 2, 3, {v:?}, {v:?})")).collect();
+                db.execute(&format!("BEGIN; INSERT INTO t VALUES (9000, 1, 2, 3, NULL, NULL){buffered}")).unwrap();
+                for sql in queries {
+                    assert!(check(&mut db, sql), "{name}: {sql}");
+                }
+                db.execute("ROLLBACK").unwrap();
+            }
+        }
+    }
+}
+
+/// The pages before the first fraction are added up on their own and the others in order. The first
+/// query after opening finds the fraction while it reads, the next ones see it in the cached page.
+#[test]
+fn a_fraction_in_any_page_keeps_every_digit() {
+    let queries = [
+        "SELECT k, SUM(r), AVG(r), COUNT(r), MIN(id) FROM t WHERE id + few >= 0 GROUP BY k",
+        "SELECT few + 1, SUM(r), AVG(r), COUNT(DISTINCT k) FROM t GROUP BY few + 1",
+        "SELECT SUM(r), AVG(r), COUNT(DISTINCT few) FROM t",
+    ];
+    // 60 pages of 100 rows. From the first number to the second, every third row has a
+    // fraction, and one table has NULLs. The zone maps show only whole numbers.
+    let last = 5999;
+    for (from, to) in [(3, 3), (150, 150), (799, 799), (850, 850), (2999, 2999), (3000, 3000), (5950, 5950), (700, last), (4500, last)] {
+        let file = TempDb::new("any_page");
+        let mut db = file.open(100, 1);
+        db.execute("CREATE TABLE t (id INTEGER, k INTEGER, few INTEGER, r REAL)").unwrap();
+        let row = |id: i64| {
+            let n = id * 7919 % 10_007;
+            let r = if (from..=to).contains(&id) && (from == to || id % 3 == 0) { 0.1 } else { (n % 101 - 50) as f64 };
+            let r = if from == 700 && n % 7 == 0 { Value::Null } else { Value::Real(r) };
+            vec![Value::Integer(id), Value::Integer(n % 2500), Value::Integer(n % 5), r]
+        };
+        db.bulk_insert("t", (0..=last).map(row).collect()).unwrap();
+        db.execute("BEGIN; INSERT INTO t VALUES (6000, 1, 2, 7.0), (6001, 9000, 2, 7.0); COMMIT").unwrap();
+        let ask = |db: &mut Database, sql: &str| format!("{:?}", rows(db, sql));
+        let want = queries.map(|sql| ask(&mut db, &sql.replace("FROM t", "FROM (SELECT * FROM t) AS t")));
+        drop(db);
+        for workers in [2, 8] {
+            for (sql, want) in queries.iter().zip(&want) {
+                let mut db = file.open(100, workers);
+                for read in ["first", "second"] {
+                    assert!(ask(&mut db, sql) == *want, "{from}, {workers} workers, {read} read: {sql}");
+                }
+                // EXPLAIN reads the pages too, so it comes last.
+                assert!(is_columnar(&mut db, sql), "{sql}");
+            }
+        }
+    }
+}
+
+/// The sums of the pages before a fraction take memory while the others are added up in order.
+#[test]
+fn a_fraction_needs_no_more_memory_than_one_worker_in_order() {
+    // The first row has a fraction in one table, so all its pages are added up in order.
+    let smallest = |sql: &str, fraction: i64| {
+        let file = TempDb::new("fraction_memory");
+        let mut db = file.open(500, 8);
+        db.execute("CREATE TABLE t (id INTEGER, k INTEGER, w INTEGER, r REAL)").unwrap();
+        let row = |id: i64| {
+            let r = if id == fraction { 0.5 } else { (id % 9) as f64 };
+            vec![Value::Integer(id), Value::Integer(id / 2), Value::Integer(id % 2000), Value::Real(r)]
+        };
+        db.bulk_insert("t", (0..30_000).map(row).collect()).unwrap();
+        let want = rows(&mut db, sql);
+        let (mut low, mut high) = (0, 64 << 20);
+        while high - low > 4 << 10 {
+            let limit = (low + high) / 2;
+            db.execute(&format!("SET memory_limit = {limit}")).unwrap();
+            match run(&mut db, sql) {
+                Ok(got) => {
+                    assert!(same(&got.1, &want));
+                    high = limit;
+                }
+                Err(err) if err.contains("memory_limit") => low = limit,
+                Err(err) => panic!("{err}"),
+            }
+        }
+        high
+    };
+    for sql in [
+        "SELECT k, SUM(r) FROM t WHERE id + k >= 0 GROUP BY k",
+        // All workers have the same groups.
+        "SELECT w, SUM(r) FROM t WHERE id + k >= 0 GROUP BY w",
+    ] {
+        let in_order = smallest(sql, 1);
+        for fraction in [-1, 15_000, 29_990] {
+            let got = smallest(sql, fraction);
+            assert!(got <= in_order + (32 << 10), "{fraction}: {got} bytes, in order {in_order}: {sql}");
+        }
+    }
+}
