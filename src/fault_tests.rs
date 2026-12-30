@@ -77,7 +77,10 @@ impl TestDir {
                 "db.sqdb-mvcc.snap.lock",
                 SENTINEL,
             ];
-            assert!(known.contains(&name.as_str()), "{ctx}: left {name} behind");
+            // Security software on Windows may copy a file that a program empties, for example the
+            // WAL to DB.SQDB-WAL.tmp, and delete the copy right after. SquishDB writes lower case.
+            let copy = cfg!(windows) && name.starts_with("DB.SQDB") && name.ends_with(".tmp");
+            assert!(copy || known.contains(&name.as_str()), "{ctx}: left {name} behind");
         }
         let kept = std::fs::read(self.0.join(SENTINEL)).unwrap();
         assert_eq!(kept, b"untouched", "{ctx}: changed a user file");
