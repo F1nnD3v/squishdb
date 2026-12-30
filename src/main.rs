@@ -674,8 +674,8 @@ fn read_raw_batch<R: Read>(reader: &mut R, num_cols: usize, max_rows: u64) -> Re
     Ok(raw)
 }
 
-/// Builds the values of a batch, on Windows on up to 8 threads. On Linux threads save 4% of the time
-/// at most, and the allocator keeps up to 180 MiB more for them.
+/// Builds the values of a batch, on Windows on up to 8 threads. With glibc they save 4% of a load at
+/// most, but the peak of the ClickBench load is 586 MiB with 4 threads and 403 MiB with one.
 fn raw_batch_values(raw: &RawBatch, num_cols: usize) -> Result<Vec<Vec<Value>>> {
     let build = |starts: &[usize]| -> Result<Vec<Vec<Value>>> {
         let row = |&start: &usize| {
