@@ -674,9 +674,14 @@ fn read_raw_batch<R: Read>(reader: &mut R, num_cols: usize, max_rows: u64) -> Re
     Ok(raw)
 }
 
-/// Builds the values of a batch, on Windows on up to 8 threads. With glibc they save 4% of a load at
-/// most, but the peak of the ClickBench load is 586 MiB with 4 threads and 403 MiB with one.
-fn raw_batch_values(raw: &RawBatch, num_cols: usize) -> Result<Vec<Vec<Value>>> {
+/// The threads that build the values of a batch. With glibc 4 of them save 4% of a load at most, but
+/// the peak of the ClickBench load is 586 MiB with them and 403 MiB with one.
+fn build_threads() -> usize {
+    if cfg!(windows) { thread::available_parallelism().map_or(1, |n| n.get().min(8)) } else { 1 }
+}
+
+/// Builds the values of a batch on `threads` threads.
+fn raw_batch_values(raw: &RawBatch, num_cols: usize, threads: usize) -> Result<Vec<Vec<Value>>> {
     let build = |starts: &[usize]| -> Result<Vec<Vec<Value>>> {
         let row = |&start: &usize| {
             let r = &mut &raw.bytes[start..];
@@ -705,7 +710,6 @@ fn raw_batch_values(raw: &RawBatch, num_cols: usize) -> Result<Vec<Vec<Value>>> 
         };
         starts.iter().map(row).collect()
     };
-    let threads = if cfg!(windows) { thread::available_parallelism().map_or(1, |n| n.get().min(8)) } else { 1 };
     // Starting the threads takes longer than building fewer rows.
     if threads == 1 || raw.rows.len() < 4096 {
         return build(&raw.rows);
@@ -784,7 +788,7 @@ fn run_import_bin(
 
         let num_rows = read_u64_le(&mut reader)?;
         let store = |db: &mut Database, raw: RawBatch| {
-            let batch = raw_batch_values(&raw, num_cols)?;
+            let batch = raw_batch_values(&raw, num_cols, build_threads())?;
             drop(raw);
             db.bulk_insert(&table_name, batch)
         };
@@ -1206,5 +1210,37 @@ fn main() {
     if let Err(e) = res {
         eprintln!("Error: {}", e);
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One system uses one thread and another one more, so each of them tests both.
+    #[test]
+    fn any_number_of_threads_builds_the_same_values() {
+        let row = |i: i64| {
+            let text = if i % 7 == 0 { Value::Null } else { Value::Text(format!("t\u{e9}xt {i}")) };
+            vec![Value::Integer(i - 3000), Value::Real(i as f64 / 8.0), text, Value::Blob(vec![i as u8; i as usize % 5])]
+        };
+        for rows in [0, 1, 4095, 4096, 9001] {
+            let want: Vec<Vec<Value>> = (0..rows).map(row).collect();
+            let mut stream = Vec::new();
+            for value in want.iter().flatten() {
+                match value {
+                    Value::Null => stream.push(0),
+                    Value::Integer(i) => { stream.push(1); stream.extend(i.to_le_bytes()) }
+                    Value::Real(r) => { stream.push(2); stream.extend(r.to_le_bytes()) }
+                    Value::Text(s) => { stream.push(3); stream.extend((s.len() as u32).to_le_bytes()); stream.extend(s.bytes()) }
+                    Value::Blob(b) => { stream.push(4); stream.extend((b.len() as u32).to_le_bytes()); stream.extend(b) }
+                }
+            }
+            let raw = read_raw_batch(&mut &stream[..], 4, rows as u64).unwrap();
+            for threads in [1, 3, 8] {
+                let got = raw_batch_values(&raw, 4, threads).unwrap();
+                assert_eq!(format!("{got:?}"), format!("{want:?}"), "{rows} rows, {threads} threads");
+            }
+        }
     }
 }
