@@ -797,15 +797,15 @@ fn run_import_bin(
         }
 
         let num_rows = read_u64_le(&mut reader)?;
-        // Two batches take turns. macOS keeps large blocks that a thread frees, so new ones for each batch
-        // took the peak of a taxi data load from 134 to 568 MiB.
+        // macOS keeps large blocks that a thread frees. There the memory of two batches takes turns, and the
+        // peak of the ClickBench load is 503 MiB instead of 1,132. On Linux it would be 460 instead of 418.
         let (used_tx, used) = mpsc::channel();
         let store = |db: &mut Database, raw: RawBatch| {
             let batch = raw_batch_values(&raw, num_cols, build_threads())?;
-            if raw.has_huge_item(num_cols) {
-                drop(raw);
-            } else {
+            if cfg!(target_os = "macos") && !raw.has_huge_item(num_cols) {
                 let _ = used_tx.send(raw); // Frees it if no batch follows.
+            } else {
+                drop(raw);
             }
             db.bulk_insert(&table_name, batch)
         };
