@@ -674,7 +674,8 @@ fn read_raw_batch<R: Read>(reader: &mut R, num_cols: usize, max_rows: u64) -> Re
     Ok(raw)
 }
 
-/// Builds the values of a batch on up to 8 threads.
+/// Builds the values of a batch, on Windows on up to 8 threads. On Linux threads save 4% of the time
+/// at most, and the allocator keeps up to 180 MiB more for them.
 fn raw_batch_values(raw: &RawBatch, num_cols: usize) -> Result<Vec<Vec<Value>>> {
     let build = |starts: &[usize]| -> Result<Vec<Vec<Value>>> {
         let row = |&start: &usize| {
@@ -704,7 +705,7 @@ fn raw_batch_values(raw: &RawBatch, num_cols: usize) -> Result<Vec<Vec<Value>>> 
         };
         starts.iter().map(row).collect()
     };
-    let threads = thread::available_parallelism().map_or(1, |n| n.get().min(8));
+    let threads = if cfg!(windows) { thread::available_parallelism().map_or(1, |n| n.get().min(8)) } else { 1 };
     // Starting the threads takes longer than building fewer rows.
     if threads == 1 || raw.rows.len() < 4096 {
         return build(&raw.rows);
