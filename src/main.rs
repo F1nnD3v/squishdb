@@ -674,10 +674,10 @@ fn read_raw_batch<R: Read>(reader: &mut R, num_cols: usize, max_rows: u64) -> Re
     Ok(raw)
 }
 
-/// The threads that build the values of a batch. With glibc 4 of them save 4% of a load at most, but
-/// the peak of the ClickBench load is 586 MiB with them and 403 MiB with one.
+/// The threads that build the values of a batch. On Linux 4 of them save 4% of a load at most, but the
+/// peak of the ClickBench load is 586 MiB with them and 403 MiB with one.
 fn build_threads() -> usize {
-    if cfg!(windows) { thread::available_parallelism().map_or(1, |n| n.get().min(8)) } else { 1 }
+    if cfg!(target_os = "linux") { 1 } else { thread::available_parallelism().map_or(1, |n| n.get().min(8)) }
 }
 
 /// Builds the values of a batch on `threads` threads.
@@ -1217,7 +1217,7 @@ fn main() {
 mod tests {
     use super::*;
 
-    /// One system uses one thread and another one more, so each of them tests both.
+    /// Linux uses one thread and other systems use more, so each of them tests both.
     #[test]
     fn any_number_of_threads_builds_the_same_values() {
         let row = |i: i64| {
