@@ -360,7 +360,7 @@ Export writes to a temporary `.squishdb-export-N.tmp` file in the destination di
 
 In Rust, `export_csv_file`, `arrow_io::export_arrow_file`, and `arrow_io::export_parquet_file` follow these rules. `export_csv`, `export_arrow`, and `export_parquet` accept any writer, and the caller must discard partial output after an error.
 
-Imports outside a transaction pass rows on in batches of about 16 MiB, and write pages once about 64 MiB of rows wait. This also holds for `import-bin` and the SQLite migration. `import-bin` reads the next batch while the workers encode the current one, so it holds both. An indexed table still collects its new index entries in memory until the checkpoint at the end.
+Imports outside a transaction pass rows on in batches of about 16 MiB, and write pages once about 64 MiB of rows wait. This also holds for `import-bin` and the SQLite migration. `import-bin` reads the next batch while the workers encode the current one, so it holds both. It loads a table without keys, indexes, constraints, `CLUSTER BY` and `BLOB` columns as columns instead of rows, up to four pages in a batch. An indexed table still collects its new index entries in memory until the checkpoint at the end.
 
 Exports, `export-bin` included, read the table page by page, so memory use does not grow with the row count. These buffers set the limit:
 
@@ -585,6 +585,7 @@ INTEGER arithmetic never wraps. `+`, `-`, `*`, `/` and unary minus fail with an 
 
 - `SUM` over integers fails only if the exact total does not fit. Partial sums may leave the range and come back, so row order does not matter. A running `SUM(...) OVER (ORDER BY ...)` fails if one of its rows has a total that does not fit.
 - `AVG` adds REAL values, so it rounds and never overflows. An expression inside it can, as in `AVG(a + 1)`.
+- The last digits of `AVG`, and of `SUM` over REAL values, can change when pages end at other rows, for example after `VACUUM`.
 - An expression in the `SELECT` list, `GROUP BY`, `ORDER BY` or an aggregate fails only for rows that `WHERE` keeps. NULL operands give NULL, and a `CASE` branch that is not taken is not computed.
 - In `WHERE`, a condition that fails does not matter for a row that another condition joined with `AND` removes, in either order. The same holds for `OR` if another condition is true.
 - An `UPDATE`, `INSERT` or `DELETE` that fails changes no rows. An open transaction stays open and keeps its earlier changes.

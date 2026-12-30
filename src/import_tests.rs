@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use crate::fault::{self, Phase, Point};
 use crate::storage::StorageFile;
+use crate::stream_load::{load_columns, load_rows};
 use crate::types::{ColumnDef, ColumnType, Error, Result, Value};
 use crate::wal::WalFile;
 use crate::{Database, DbOptions, QueryResult};
@@ -332,18 +333,114 @@ fn import(db: &mut Database) -> Result<()> {
     })
 }
 
-/// Fails or kills an import at every write and sync. All rows of it are there afterwards, or none.
 #[test]
 fn an_import_is_whole_or_absent_after_a_failure_at_every_boundary() {
     let dir = TempDir::new("sweep");
+    std::mem::forget(seed(&dir.0.join("start.sqdb")));
+    fail_at_every_boundary(&dir, import, is_imported);
+}
+
+/// A stream of rows from 110 on for a table of two columns.
+fn stream(table: &str, rows: std::ops::Range<i64>) -> Vec<u8> {
+    let mut stream = Vec::new();
+    let name = |stream: &mut Vec<u8>, name: &str| {
+        stream.extend((name.len() as u32).to_le_bytes());
+        stream.extend(name.as_bytes());
+    };
+    name(&mut stream, table);
+    stream.extend(2u32.to_le_bytes());
+    for col in ["id", "v"] {
+        name(&mut stream, col);
+        stream.extend([ColumnType::Integer as u8, 0]);
+    }
+    stream.extend(((rows.end - rows.start) as u64).to_le_bytes());
+    for i in rows {
+        stream.push(1);
+        stream.extend(i.to_le_bytes());
+        stream.push(0);
+    }
+    stream
+}
+
+fn import_columns(db: &mut Database, table: &str) -> Result<()> {
+    let rows = if table == "plain" { 110..1500 } else { 0..1390 };
+    let input = std::io::Cursor::new(stream(table, rows));
+    assert!(db.import_stream(input, Vec::new())?.is_none());
+    Ok(())
+}
+
+/// The same for `import_stream` with a table that it loads as columns, an old one or a new one.
+#[test]
+fn a_stream_of_columns_is_whole_or_absent_after_a_failure_at_every_boundary() {
+    for table in ["plain", "new"] {
+        let dir = TempDir::new(&format!("columns_{table}"));
+        let mut db = open(&dir.0.join("start.sqdb"));
+        create(&mut db, "plain").unwrap();
+        db.import_atomically(|db| {
+            assert!(db.takes_columns("plain", 2, 1390));
+            load(db, "plain", 0..110)
+        })
+        .unwrap();
+        std::mem::forget(db);
+        let is_imported = move |db: &mut Database, ctx: &str| {
+            let old = ids(db, "plain");
+            let imported = if table == "plain" { old.len() > 110 } else { db.table_schema("new").is_some() };
+            let end = if imported && table == "plain" { 1500 } else { 110 };
+            assert_eq!(old, (0..end).collect::<Vec<i64>>(), "{ctx}");
+            if imported && table == "new" {
+                assert_eq!(ids(db, "new"), (0..1390).collect::<Vec<i64>>(), "{ctx}");
+            }
+            imported
+        };
+        fail_at_every_boundary(&dir, |db| import_columns(db, table), is_imported);
+    }
+}
+
+/// The two ways to load a stream write and sync the same things in the same order.
+#[test]
+fn columns_and_rows_sync_in_the_same_order() {
+    let points = |columns: bool| {
+        let dir = TempDir::new(&format!("order_{columns}"));
+        let mut db = open(&dir.0.join("a.sqdb"));
+        create(&mut db, "t").unwrap();
+        let points = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let seen = points.clone();
+        let handler: fault::Handler = std::rc::Rc::new(move |point, phase| {
+            seen.borrow_mut().push((point, phase));
+            Ok(())
+        });
+        let body = stream("t", 0..790).split_off(4 + 1 + 4 + 2 * 4 + 3 + 2 * 2 + 8);
+        let input = std::io::BufReader::new(std::io::Cursor::new(body));
+        fault::with(handler, || {
+            db.import_atomically(|db| match columns {
+                true => load_columns(db, "t", input, 790),
+                false => load_rows(db, "t", input, 2, 790),
+            })
+        })
+        .unwrap();
+        assert_eq!(ids(&mut db, "t").len(), 790);
+        points.take()
+    };
+    let rows = points(false);
+    assert!(rows.iter().any(|(point, _)| *point == Point::SuperblockSync), "{rows:?}");
+    assert_eq!(points(true), rows);
+}
+
+/// Fails or kills an import into `start.sqdb` at every write and sync. All rows of it are there
+/// afterwards, or none. `is_imported` tells which, and fails if only a part of them is.
+fn fail_at_every_boundary(
+    dir: &TempDir,
+    import: impl Fn(&mut Database) -> Result<()>,
+    is_imported: impl Fn(&mut Database, &str) -> bool + Clone + 'static,
+) {
     let (start, path, copy) = (dir.0.join("start.sqdb"), dir.0.join("a.sqdb"), dir.0.join("copy.sqdb"));
-    std::mem::forget(seed(&start));
 
     // A process that dies.
     copy_files(&start, &path);
     let points = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
     let handler = {
         let (points, path, copy) = (points.clone(), path.clone(), copy.clone());
+        let is_imported = is_imported.clone();
         let published = std::cell::Cell::new(false);
         move |p, phase| {
             points.borrow_mut().push(p);

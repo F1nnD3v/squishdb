@@ -486,8 +486,8 @@ struct EncodedChunk {
 
 /// The values of a column that are not NULL. Loops over them are shorter than over `Value`s.
 enum ColumnValues<'a> {
-    Ints(Vec<i64>),
-    Reals(Vec<f64>),
+    Ints(Cow<'a, [i64]>),
+    Reals(Cow<'a, [f64]>),
     Texts(Vec<&'a str>),
     /// All values of a BLOB column, or of a column that has a value of another type.
     Any(&'a [&'a Value]),
@@ -505,9 +505,11 @@ impl<'a> ColumnValues<'a> {
         }
         match col_type {
             ColumnType::Integer => {
-                collect(values, |v| if let Value::Integer(i) = v { Some(*i) } else { None }).map(Self::Ints)
+                collect(values, |v| if let Value::Integer(i) = v { Some(*i) } else { None }).map(|v| Self::Ints(v.into()))
             }
-            ColumnType::Real => collect(values, |v| if let Value::Real(r) = v { Some(*r) } else { None }).map(Self::Reals),
+            ColumnType::Real => {
+                collect(values, |v| if let Value::Real(r) = v { Some(*r) } else { None }).map(|v| Self::Reals(v.into()))
+            }
             ColumnType::Text => {
                 collect(values, |v| if let Value::Text(s) = v { Some(s.as_str()) } else { None }).map(Self::Texts)
             }
@@ -582,8 +584,8 @@ impl<'a> ColumnValues<'a> {
 }
 
 /// Encodes and compresses the rowids of a page.
-fn encode_rowids_chunk(rows: &[Row], profile: CompressionProfile) -> Result<EncodedChunk> {
-    let rowids: Vec<i64> = rows.iter().map(|r| r.rowid).collect();
+fn encode_rowids_chunk(rowids: impl Iterator<Item = i64>, profile: CompressionProfile) -> Result<EncodedChunk> {
+    let rowids: Vec<i64> = rowids.collect();
     let mut raw = Vec::new();
     encode_i64_stream(&rowids, &mut raw);
     let (algo, stored) = compress_bytes(&raw, profile)?;
@@ -659,57 +661,161 @@ pub fn encode_pax_page(
     rows: &[Row],
     profile: CompressionProfile,
 ) -> Result<EncodedPaxPage> {
-    let rowids = encode_rowids_chunk(rows, profile);
-    assemble_pax_page(rows, rowids, (0..schema.columns.len()).map(|c| encode_column_chunk(schema, rows, c, profile)))
+    let rowids = encode_rowids_chunk(rows.iter().map(|r| r.rowid), profile);
+    assemble_pax_page(rowid_range(rows), rowids, (0..schema.columns.len()).map(|c| encode_column_chunk(schema, rows, c, profile)))
 }
 
 /// Pages with fewer values than this take less time than waking the workers.
 const PARALLEL_VALUES: usize = if cfg!(debug_assertions) { 16 } else { 16_384 };
 
-/// `encode_pax_page` for each of `pages`, on all workers. A worker takes one column of one page at a
-/// time, so even one page keeps all of them busy.
+/// `encode_pax_page` for each of `pages`, on all workers.
 pub(crate) fn encode_pax_pages(
     pool: &ParallelPool,
     schema: &TableSchema,
     pages: &[&[Row]],
     profile: CompressionProfile,
 ) -> Vec<Result<EncodedPaxPage>> {
-    // The rowids come before the columns.
-    let chunks_per_page = schema.columns.len() + 1;
-    if pages.iter().map(|rows| rows.len()).sum::<usize>() * chunks_per_page < PARALLEL_VALUES {
-        return pages.iter().map(|rows| encode_pax_page(schema, rows, profile)).collect();
+    let ranges: Vec<_> = pages.iter().map(|rows| rowid_range(rows)).collect();
+    encode_pages(pool, schema.columns.len(), &ranges, |page, column| match column {
+        None => encode_rowids_chunk(pages[page].iter().map(|r| r.rowid), profile),
+        Some(col) => encode_column_chunk(schema, pages[page], col, profile),
+    })
+}
+
+/// The rows of a page as columns, without the rowids.
+pub(crate) struct ColumnPage {
+    pub rows: usize,
+    pub columns: Vec<PageColumn>,
+}
+
+/// One flag for each row, and the values that are not NULL.
+pub(crate) struct PageColumn {
+    pub valid: Vec<bool>,
+    pub values: PageValues,
+}
+
+pub(crate) enum PageValues {
+    Ints(Vec<i64>),
+    Reals(Vec<f64>),
+    Texts(Vec<TextBlock>),
+}
+
+/// Texts one after another, and where each of them ends.
+#[derive(Default)]
+pub(crate) struct TextBlock {
+    all: String,
+    ends: Vec<usize>,
+}
+
+/// More texts than this go into another block, so that no large block grows and moves.
+const TEXT_BLOCK_BYTES: usize = 1 << 20;
+
+impl PageValues {
+    pub fn push_text(blocks: &mut Vec<TextBlock>, text: &str) {
+        if !blocks.last().is_some_and(|b| b.all.len() + text.len() <= TEXT_BLOCK_BYTES) {
+            blocks.push(TextBlock::default());
+        }
+        let block = blocks.last_mut().expect("there is a block");
+        block.all.push_str(text);
+        block.ends.push(block.all.len());
     }
-    let chunks: Vec<(usize, usize)> =
-        (0..pages.len()).flat_map(|page| (0..chunks_per_page).map(move |chunk| (page, chunk))).collect();
-    let mut encoded = pool
-        .execute_each(&chunks, |&(page, chunk)| match chunk.checked_sub(1) {
-            None => encode_rowids_chunk(pages[page], profile),
-            Some(col) => encode_column_chunk(schema, pages[page], col, profile),
-        })
-        .into_iter();
+
+    /// `push_text` that does not copy a large text.
+    pub fn push_owned_text(blocks: &mut Vec<TextBlock>, text: String) {
+        if text.len() > TEXT_BLOCK_BYTES {
+            blocks.push(TextBlock { ends: vec![text.len()], all: text });
+        } else {
+            Self::push_text(blocks, &text);
+        }
+    }
+
+    fn as_column(&self) -> ColumnValues<'_> {
+        match self {
+            Self::Ints(ints) => ColumnValues::Ints(ints.into()),
+            Self::Reals(reals) => ColumnValues::Reals(reals.into()),
+            Self::Texts(blocks) => {
+                let mut texts = Vec::with_capacity(blocks.iter().map(|b| b.ends.len()).sum());
+                for TextBlock { all, ends } in blocks {
+                    let starts = std::iter::once(0).chain(ends.iter().copied());
+                    texts.extend(starts.zip(ends).map(|(start, &end)| &all[start..end]));
+                }
+                ColumnValues::Texts(texts)
+            }
+        }
+    }
+}
+
+/// `encode_pax_pages` for pages whose rows have the rowids from `rowid` on.
+pub(crate) fn encode_column_pages(
+    pool: &ParallelPool,
+    schema: &TableSchema,
+    pages: &[ColumnPage],
+    mut rowid: i64,
+    profile: CompressionProfile,
+) -> Vec<Result<EncodedPaxPage>> {
+    let range = |page: &ColumnPage| {
+        let first = rowid;
+        rowid += page.rows as i64;
+        (page.rows, first, rowid - 1)
+    };
+    let ranges: Vec<_> = pages.iter().map(range).collect();
+    encode_pages(pool, schema.columns.len(), &ranges, |page, column| match column {
+        None => encode_rowids_chunk(ranges[page].1..=ranges[page].2, profile),
+        Some(col) => {
+            let column = &pages[page].columns[col];
+            encode_values_chunk(schema, col, column.valid.iter().copied(), &column.values.as_column(), profile)
+        }
+    })
+}
+
+/// The number of rows, and the smallest and the largest rowid.
+fn rowid_range(rows: &[Row]) -> (usize, i64, i64) {
+    let min_rowid = rows.iter().map(|r| r.rowid).min().unwrap_or(i64::MAX);
+    let max_rowid = rows.iter().map(|r| r.rowid).max().unwrap_or(i64::MIN);
+    (rows.len(), min_rowid, max_rowid)
+}
+
+/// Encodes pages with the `rowid_range`s of `pages`. `encode` gets a page and a column of it, or None
+/// for its rowids. A worker takes one column of one page at a time, so even one page keeps all of them
+/// busy.
+fn encode_pages(
+    pool: &ParallelPool,
+    num_cols: usize,
+    pages: &[(usize, i64, i64)],
+    encode: impl Fn(usize, Option<usize>) -> Result<EncodedChunk> + Sync,
+) -> Vec<Result<EncodedPaxPage>> {
+    // The rowids come before the columns.
+    let chunks_per_page = num_cols + 1;
+    let chunks: Vec<(usize, Option<usize>)> = (0..pages.len())
+        .flat_map(|page| (0..chunks_per_page).map(move |chunk| (page, chunk.checked_sub(1))))
+        .collect();
+    let encode = |&(page, column): &(usize, Option<usize>)| encode(page, column);
+    let encoded: Vec<_> = if pages.iter().map(|page| page.0).sum::<usize>() * chunks_per_page < PARALLEL_VALUES {
+        chunks.iter().map(encode).collect()
+    } else {
+        pool.execute_each(&chunks, encode)
+    };
+    let mut encoded = encoded.into_iter();
     pages
         .iter()
-        .map(|rows| {
+        .map(|&range| {
             let mut page = encoded.by_ref().take(chunks_per_page).collect::<Vec<_>>().into_iter();
             let rowids = page.next().expect("each page has rowids");
-            assemble_pax_page(rows, rowids, page)
+            assemble_pax_page(range, rowids, page)
         })
         .collect()
 }
 
 /// Joins the chunks of a page. Its first chunk with an error decides the error of the page.
 fn assemble_pax_page(
-    rows: &[Row],
+    (row_count, min_rowid, max_rowid): (usize, i64, i64),
     rowids: Result<EncodedChunk>,
     columns: impl ExactSizeIterator<Item = Result<EncodedChunk>>,
 ) -> Result<EncodedPaxPage> {
-    if rows.is_empty() {
+    if row_count == 0 {
         return Err(Error::InvalidData("Cannot encode empty PAX page".into()));
     }
-    let row_count = rows.len();
     let num_cols = columns.len();
-    let min_rowid = rows.iter().map(|r| r.rowid).min().unwrap_or(i64::MAX);
-    let max_rowid = rows.iter().map(|r| r.rowid).max().unwrap_or(i64::MIN);
 
     let rowids = rowids?;
     let rowids_chunk = rowids.meta;
