@@ -637,6 +637,14 @@ struct RawBatch {
     rows: Vec<usize>,
 }
 
+impl RawBatch {
+    /// Whether one very large text or blob takes most of the memory. A batch ends at
+    /// `IMPORT_BATCH_BYTES` of them, so only its last one can take it far beyond that.
+    fn has_huge_item(&self, num_cols: usize) -> bool {
+        self.bytes.len() > self.rows.len() * num_cols * 9 + 2 * IMPORT_BATCH_BYTES
+    }
+}
+
 /// Reads and checks the next rows of a stream, at most `max_rows`. They replace those in `raw`.
 fn read_raw_batch<R: Read>(reader: &mut R, num_cols: usize, max_rows: u64, mut raw: RawBatch) -> Result<RawBatch> {
     let chunk_size = squishdb::pax::DEFAULT_PAGE_ROWS * 4;
@@ -794,7 +802,11 @@ fn run_import_bin(
         let (used_tx, used) = mpsc::channel();
         let store = |db: &mut Database, raw: RawBatch| {
             let batch = raw_batch_values(&raw, num_cols, build_threads())?;
-            let _ = used_tx.send(raw); // Frees it if no batch follows.
+            if raw.has_huge_item(num_cols) {
+                drop(raw);
+            } else {
+                let _ = used_tx.send(raw); // Frees it if no batch follows.
+            }
             db.bulk_insert(&table_name, batch)
         };
         let first = read_raw_batch(&mut reader, num_cols, num_rows, RawBatch::default())?;
@@ -1222,6 +1234,24 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_huge_item_frees_the_memory_of_a_batch() {
+        let batch = |texts: &[usize]| {
+            let mut stream = Vec::new();
+            for &len in texts {
+                stream.push(3);
+                stream.extend((len as u32).to_le_bytes());
+                stream.resize(stream.len() + len, b'x');
+            }
+            read_raw_batch(&mut &stream[..], 1, texts.len() as u64, RawBatch::default()).unwrap()
+        };
+        let mib = 1 << 20;
+        assert!(!batch(&[1; 65_536]).has_huge_item(1));
+        assert!(!batch(&[mib; 16]).has_huge_item(1));
+        assert!(!batch(&[15 * mib, 16 * mib]).has_huge_item(1));
+        assert!(batch(&[1, 40 * mib]).has_huge_item(1));
+    }
 
     /// Linux uses one thread and other systems use more, so each of them tests both.
     #[test]
