@@ -67,7 +67,7 @@ use crate::index::{
 use crate::lock::OsFileLock;
 use crate::memory::{Held, MemoryBudget};
 use crate::parallel::ParallelPool;
-use crate::pax::{encode_pax_page, CompressionProfile, DEFAULT_PAGE_ROWS};
+use crate::pax::{encode_pax_pages, CompressionProfile, DEFAULT_PAGE_ROWS};
 use crate::shared::{HotRows, Shared};
 use crate::sql::{
     eval_bool, eval_expr_fast, execute_statement, extract_column_predicates, keeps_row,
@@ -4105,23 +4105,12 @@ impl Database {
 
             let chunks = memory::page_chunks(&to_flush, page_rows, page_bytes);
             let write_res: Result<()> = (|| {
-                if chunks.len() >= 2 && self.pool.worker_count() > 1 {
-                    let encoded_pages: Vec<Result<_>> = self
-                        .pool
-                        .execute_indexed(&chunks, |_, chunk| encode_pax_page(&schema, chunk, profile));
-                    for (chunk, enc_res) in chunks.into_iter().zip(encoded_pages) {
-                        let meta = self.storage.write_encoded_pax_page(enc_res?)?;
-                        let pid = meta.page_id;
-                        self.catalog.tables[idx].pages.push(meta.into());
-                        self.update_indexes_for_new_page_unsorted(&schema, pid, chunk);
-                    }
-                } else {
-                    for chunk in chunks {
-                        let meta = self.storage.write_pax_page(&schema, chunk, profile)?;
-                        let pid = meta.page_id;
-                        self.catalog.tables[idx].pages.push(meta.into());
-                        self.update_indexes_for_new_page_unsorted(&schema, pid, chunk);
-                    }
+                let encoded = encode_pax_pages(&self.pool, &schema, &chunks, profile);
+                for (chunk, page) in chunks.into_iter().zip(encoded) {
+                    let meta = self.storage.write_encoded_pax_page(page?)?;
+                    let pid = meta.page_id;
+                    self.catalog.tables[idx].pages.push(meta.into());
+                    self.update_indexes_for_new_page_unsorted(&schema, pid, chunk);
                 }
                 self.sort_pending_indexes_for_table(&schema.name);
                 Ok(())
@@ -5338,25 +5327,12 @@ impl Database {
                 }
                 let page_bytes = self.memory.share(memory::PAGE_BYTES);
                 let chunks = memory::page_chunks(&pending, page_rows, page_bytes);
-                if chunks.len() >= 2 && self.pool.worker_count() > 1 {
-                    let encoded: Vec<Result<_>> = self
-                        .pool
-                        .execute_indexed(&chunks, |_, chunk| {
-                            encode_pax_page(&schema, chunk, profile)
-                        });
-                    for (chunk, enc_res) in chunks.into_iter().zip(encoded) {
-                        let meta = self.storage.write_encoded_pax_page(enc_res?)?;
-                        let pid = meta.page_id;
-                        self.catalog.tables[t_idx].pages.push(meta.into());
-                        self.update_indexes_for_new_page_unsorted(&schema, pid, chunk);
-                    }
-                } else {
-                    for chunk in chunks {
-                        let meta = self.storage.write_pax_page(&schema, chunk, profile)?;
-                        let pid = meta.page_id;
-                        self.catalog.tables[t_idx].pages.push(meta.into());
-                        self.update_indexes_for_new_page_unsorted(&schema, pid, chunk);
-                    }
+                let encoded = encode_pax_pages(&self.pool, &schema, &chunks, profile);
+                for (chunk, page) in chunks.into_iter().zip(encoded) {
+                    let meta = self.storage.write_encoded_pax_page(page?)?;
+                    let pid = meta.page_id;
+                    self.catalog.tables[t_idx].pages.push(meta.into());
+                    self.update_indexes_for_new_page_unsorted(&schema, pid, chunk);
                 }
             }
         }
