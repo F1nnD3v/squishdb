@@ -35,6 +35,8 @@ const FIXTURES: &[Fixture] = &[
     fixture("v0.6.0-alpha.2-wal", 5, 200),
     fixture("v0.6.0-alpha.3", 5, 4200),
     fixture("v0.6.0-alpha.3-wal", 5, 200),
+    fixture("v0.6.0-alpha.4", 5, 4200),
+    fixture("v0.6.0-alpha.4-wal", 5, 200),
 ];
 
 const SLOT: usize = SUPERBLOCK_SIZE as usize;
