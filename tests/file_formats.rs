@@ -942,7 +942,7 @@ fn import_reports_the_first_bad_row_of_a_stream() {
         (&[(BATCH + 100, DuplicateKey)], "UNIQUE", true),
         (&[(BATCH + 5, DuplicateKey), (2 * BATCH, Utf8)], "UNIQUE", true),
         (&[(2 * BATCH + 9, DuplicateKey)], "UNIQUE", false),
-        // The third batch has the memory of the first one and waits when the second one fails.
+        // The third batch waits, on macOS in the memory of the first one, when the second one fails.
         (&[(BATCH + 100, DuplicateKey)], "UNIQUE", false),
         (&[(2 * BATCH + 3, Utf8)], "Invalid UTF-8", true),
         (&[(BATCH + 5, Utf8), (BATCH + 9, Tag)], "Invalid UTF-8", true),
