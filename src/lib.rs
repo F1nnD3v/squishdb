@@ -79,6 +79,7 @@ use crate::storage::{
     read_pax_page_from_file, Catalog, PageReader, StorageFile, TableEntry,
     FORMAT_VERSION,
 };
+use crate::stored_size::ColumnTries;
 use crate::types::{
     CheckConstraint, ColumnDef, ColumnType, Error, FkAction, ForeignKeyDef, Result, Row, TableSchema, Value,
 };
@@ -4212,7 +4213,13 @@ impl Database {
 
     /// `bulk_insert` for a table that `takes_columns`. The rows take `bytes` as `memory::row_bytes`
     /// counts them. After an error the caller must roll the import back.
-    pub(crate) fn append_column_pages(&mut self, table: &str, pages: Vec<ColumnPage>, bytes: usize) -> Result<()> {
+    pub(crate) fn append_column_pages(
+        &mut self,
+        table: &str,
+        pages: Vec<ColumnPage>,
+        bytes: usize,
+        tries: &mut [ColumnTries],
+    ) -> Result<()> {
         self.require_writable()?;
         let idx = self
             .find_table_idx(table)
@@ -4221,7 +4228,7 @@ impl Database {
         let mut held = self.memory.hold();
         held.add(&format!("Loading rows into '{}'", schema.name), || 2 * bytes)?;
         let profile = self.options.compression;
-        for page in encode_column_pages(&self.pool, &schema, &pages, schema.next_rowid, profile) {
+        for page in encode_column_pages(&self.pool, &schema, &pages, schema.next_rowid, profile, tries) {
             let meta = self.storage.write_encoded_pax_page(page?)?;
             self.catalog.tables[idx].pages.push(meta.into());
         }

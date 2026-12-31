@@ -13,7 +13,7 @@ use crate::encoding::{
 };
 use crate::index::BloomFilter;
 use crate::parallel::ParallelPool;
-use crate::stored_size::compress_column;
+use crate::stored_size::{compress_column, ColumnTries};
 use crate::types::{
     read_exact, read_u8, read_uvarint, write_uvarint, ColumnType, Error, Result, Row, TableSchema,
     Value,
@@ -611,7 +611,7 @@ fn encode_column_chunk(
 ) -> Result<EncodedChunk> {
     let refs: Vec<&Value> = rows.iter().map(|r| &r.values[c_idx]).collect();
     let values = ColumnValues::of_column(schema.columns[c_idx].col_type, &refs);
-    encode_values_chunk(schema, c_idx, refs.iter().map(|v| !v.is_null()), &values, profile)
+    encode_values_chunk(schema, c_idx, refs.iter().map(|v| !v.is_null()), &values, profile, None)
 }
 
 /// `encode_column_chunk` for values that are together already. `valid` tells which rows are not NULL.
@@ -621,6 +621,7 @@ fn encode_values_chunk(
     valid: impl ExactSizeIterator<Item = bool> + Clone,
     values: &ColumnValues,
     profile: CompressionProfile,
+    tries: Option<(&ColumnTries, usize)>,
 ) -> Result<EncodedChunk> {
     let (col_def, row_count) = (&schema.columns[c_idx], valid.len());
     let zone_map = values.zone_map(col_def.col_type, row_count);
@@ -637,7 +638,7 @@ fn encode_values_chunk(
 
     let mut raw = Vec::new();
     values.encode(col_def.col_type, valid, &mut raw)?;
-    let (algo, stored) = compress_column(col_def.col_type, &mut raw, row_count, profile)?;
+    let (algo, stored) = compress_column(col_def.col_type, &mut raw, row_count, profile, tries)?;
     let meta = ColumnChunkMeta {
         algo,
         raw_len: u32::try_from(raw.len())
@@ -745,13 +746,15 @@ impl PageValues {
     }
 }
 
-/// `encode_pax_pages` for pages whose rows have the rowids from `rowid` on.
+/// `encode_pax_pages` for pages whose rows have the rowids from `rowid` on. `tries` has one entry for
+/// each column and goes from batch to batch of a load.
 pub(crate) fn encode_column_pages(
     pool: &ParallelPool,
     schema: &TableSchema,
     pages: &[ColumnPage],
     mut rowid: i64,
     profile: CompressionProfile,
+    tries: &mut [ColumnTries],
 ) -> Vec<Result<EncodedPaxPage>> {
     let range = |page: &ColumnPage| {
         let first = rowid;
@@ -759,13 +762,18 @@ pub(crate) fn encode_column_pages(
         (page.rows, first, rowid - 1)
     };
     let ranges: Vec<_> = pages.iter().map(range).collect();
-    encode_pages(pool, schema.columns.len(), &ranges, |page, column| match column {
+    let now = &*tries;
+    let encoded = encode_pages(pool, schema.columns.len(), &ranges, |page, column| match column {
         None => encode_rowids_chunk(ranges[page].1..=ranges[page].2, profile),
         Some(col) => {
             let column = &pages[page].columns[col];
-            encode_values_chunk(schema, col, column.valid.iter().copied(), &column.values.as_column(), profile)
+            // `Max` is for the smallest file.
+            let tries = (profile != CompressionProfile::Max).then_some((&now[col], page));
+            encode_values_chunk(schema, col, column.valid.iter().copied(), &column.values.as_column(), profile, tries)
         }
-    })
+    });
+    tries.iter_mut().for_each(|t| t.end_batch(pages.len()));
+    encoded
 }
 
 /// The number of rows, and the smallest and the largest rowid.

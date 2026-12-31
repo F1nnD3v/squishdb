@@ -6,6 +6,7 @@ use std::thread;
 
 use crate::memory::{value_heap_bytes, ALLOC_BYTES, LOAD_BATCH_BYTES, PAGE_BYTES};
 use crate::pax::{ColumnPage, PageColumn, PageValues, DEFAULT_PAGE_ROWS};
+use crate::stored_size::ColumnTries;
 use crate::types::{ColumnDef, ColumnType, Error, Result, Row, Value};
 use crate::Database;
 
@@ -318,6 +319,7 @@ pub(crate) fn load_columns(
 ) -> Result<()> {
     const BATCH_PAGES: usize = 4;
     let types: Vec<ColumnType> = db.table_schema(table).iter().flat_map(|s| &s.columns).map(|c| c.col_type).collect();
+    let mut tries: Vec<ColumnTries> = types.iter().map(|_| ColumnTries::default()).collect();
     let (page_rows, page_bytes) = (db.options.page_rows, db.memory.share(PAGE_BYTES));
     // 400,000 texts of 1 KB peak at 122 MiB with this and at 160 with all of `page_bytes`. A load of the
     // TPC-H tables takes 24% longer with a quarter of it.
@@ -334,7 +336,7 @@ pub(crate) fn load_columns(
         }
         Ok((pages, bytes))
     };
-    load_batches(num_rows, read, |(pages, bytes)| db.append_column_pages(table, pages, bytes))
+    load_batches(num_rows, read, |(pages, bytes)| db.append_column_pages(table, pages, bytes, &mut tries))
 }
 
 impl Database {
@@ -416,6 +418,8 @@ impl Database {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::index::splitmix64;
+    use crate::pax::CompressionProfile;
     use crate::DbOptions;
 
     #[test]
@@ -592,6 +596,47 @@ mod tests {
             assert_eq!(pages, rows_pages, "loads of {size} rows");
             assert!(file == rows_file, "the file of loads of {size} rows");
         }
+    }
+
+    /// The column changes every 12 pages between values that no other stream makes smaller and repeats
+    /// that the first stream hides.
+    #[test]
+    fn paused_streams_do_not_depend_on_the_threads() {
+        const PAGE: usize = 4096;
+        const ROWS: usize = 40 * PAGE;
+        let value = |i: usize, repeats: bool| {
+            let from = if !repeats && i / PAGE / 12 % 2 == 0 { i } else { splitmix64(i as u64 / 3) as usize % 1000 * 3 + i % 3 };
+            vec![Value::Integer((splitmix64(from as u64) % 8192) as i64)]
+        };
+        let load = |workers, compression, columns, repeats| {
+            let opts = DbOptions { page_rows: PAGE, parallel_workers: workers, compression, ..DbOptions::default() };
+            let path = std::env::temp_dir().join(format!("squishdb_stream_pause_{}.sqdb", std::process::id()));
+            let files = ["", "-wal", ".lock"].map(|suffix| format!("{}{suffix}", path.display()));
+            files.iter().for_each(|f| drop(std::fs::remove_file(f)));
+            let mut db = Database::open_with_options(&path, opts).unwrap();
+            db.execute("CREATE TABLE t (a INTEGER);").unwrap();
+            let input = BufReader::new(std::io::Cursor::new(stream_of((0..ROWS).map(|i| value(i, repeats)))));
+            db.import_atomically(|db| match columns {
+                true => load_columns(db, "t", input, ROWS as u64),
+                false => load_rows(db, "t", input, 1, ROWS as u64),
+            })
+            .unwrap();
+            let rows = db.scan_all("t").unwrap();
+            assert!(rows.len() == ROWS && rows.iter().enumerate().all(|(i, r)| format!("{:?}", r.values) == format!("{:?}", value(i, repeats))));
+            drop(db);
+            let file = std::fs::read(&path).unwrap();
+            files.iter().for_each(|f| drop(std::fs::remove_file(f)));
+            file
+        };
+        let balanced = CompressionProfile::Balanced;
+        let one = load(1, balanced, true, false);
+        for workers in [2, 3, 8, 16] {
+            assert!(load(workers, balanced, true, false) == one, "{workers} threads");
+        }
+        let all = load(1, balanced, false, false);
+        assert!(one.len() > all.len() && one.len() < all.len() / 10 * 11, "{} and {} bytes", one.len(), all.len());
+        assert!(load(1, CompressionProfile::Max, true, false) == load(1, CompressionProfile::Max, false, false), "Max never pauses");
+        assert!(load(1, balanced, true, true) == load(1, balanced, false, true), "a stream that wins never pauses");
     }
 
     /// Both paths refuse the same streams and leave nothing of them.
