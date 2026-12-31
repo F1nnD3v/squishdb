@@ -518,8 +518,8 @@ impl<'a> ColumnValues<'a> {
         .unwrap_or(Self::Any(values))
     }
 
-    /// The same as `ColumnZoneMap::from_value_refs`.
-    fn zone_map(&self, col_type: ColumnType, row_count: usize) -> ColumnZoneMap {
+    /// The same as `ColumnZoneMap::from_value_refs`. `distinct` comes from `encode`.
+    fn zone_map(&self, distinct: Option<&[&str]>, col_type: ColumnType, row_count: usize) -> ColumnZoneMap {
         let (count, bounds) = match self {
             Self::Ints(ints) => {
                 let bounds = ints.iter().min().zip(ints.iter().max());
@@ -535,9 +535,11 @@ impl<'a> ColumnValues<'a> {
                 (reals.len(), bounds.map(|(lo, hi)| (Value::Real(lo), Value::Real(hi))))
             }
             Self::Texts(texts) => {
+                let count = texts.len();
+                let texts = distinct.unwrap_or(texts);
                 let long = texts.iter().any(|t| t.len() > MAX_BOUND_BYTES);
                 let bounds = texts.iter().min().zip(texts.iter().max()).filter(|_| !long);
-                (texts.len(), bounds.map(|(lo, hi)| (Value::Text(lo.to_string()), Value::Text(hi.to_string()))))
+                (count, bounds.map(|(lo, hi)| (Value::Text(lo.to_string()), Value::Text(hi.to_string()))))
             }
             Self::Any(values) => return ColumnZoneMap::from_value_refs(col_type, values),
         };
@@ -546,14 +548,16 @@ impl<'a> ColumnValues<'a> {
     }
 
     /// The same as `encode_column_refs`. `valid` tells which rows are not NULL.
+    /// Returns the distinct texts if the encoder had to find them.
     fn encode(
         &self,
         col_type: ColumnType,
         valid: impl ExactSizeIterator<Item = bool> + Clone,
         out: &mut Vec<u8>,
-    ) -> Result<()> {
+    ) -> Result<Option<Vec<&'a str>>> {
         if let Self::Any(values) = self {
-            return encode_column_refs(col_type, values, out);
+            encode_column_refs(col_type, values, out)?;
+            return Ok(None);
         }
         if encode_validity(valid, out) {
             match self {
@@ -561,23 +565,23 @@ impl<'a> ColumnValues<'a> {
                     encode_i64_stream(ints, out);
                 }
                 Self::Reals(reals) => encode_f64_stream(reals, out),
-                Self::Texts(texts) => {
-                    encode_bytes_stream(&texts.iter().map(|t| t.as_bytes()).collect::<Vec<_>>(), out)
-                }
+                Self::Texts(texts) => return Ok(encode_bytes_stream(texts, out)),
                 Self::Any(_) => unreachable!(),
             }
         }
-        Ok(())
+        Ok(None)
     }
 
     /// The Bloom filter of an INTEGER or TEXT column. Zone maps are enough for a sorted one.
-    fn bloom(&self, max_bytes: usize) -> Option<BloomFilter> {
+    fn bloom(&self, distinct: Option<&[&str]>, max_bytes: usize) -> Option<BloomFilter> {
         fn is_sorted<T: PartialOrd>(values: &[T]) -> bool {
             values.is_sorted() || values.is_sorted_by(|a, b| a >= b)
         }
         match self {
             Self::Ints(ints) if !is_sorted(ints) => BloomFilter::build_for_ints_budgeted(ints, max_bytes),
-            Self::Texts(texts) if !is_sorted(texts) => BloomFilter::build_for_texts_budgeted(texts, max_bytes),
+            Self::Texts(texts) if !is_sorted(texts) => {
+                BloomFilter::build_for_texts_budgeted(distinct.unwrap_or(texts), texts.len(), max_bytes)
+            }
             _ => None,
         }
     }
@@ -624,7 +628,6 @@ fn encode_values_chunk(
     tries: Option<(&ColumnTries, usize)>,
 ) -> Result<EncodedChunk> {
     let (col_def, row_count) = (&schema.columns[c_idx], valid.len());
-    let zone_map = values.zone_map(col_def.col_type, row_count);
     if Some(c_idx) == schema.integer_pk_col() {
         let meta = ColumnChunkMeta {
             algo: CompressionAlgo::None,
@@ -633,11 +636,13 @@ fn encode_values_chunk(
             crc32: 0,
             rel_offset: 0,
         };
+        let zone_map = values.zone_map(None, col_def.col_type, row_count);
         return Ok(EncodedChunk { stored: Vec::new(), meta, zone_map, bloom: None });
     }
 
     let mut raw = Vec::new();
-    values.encode(col_def.col_type, valid, &mut raw)?;
+    let distinct = values.encode(col_def.col_type, valid, &mut raw)?;
+    let zone_map = values.zone_map(distinct.as_deref(), col_def.col_type, row_count);
     let (algo, stored) = compress_column(col_def.col_type, &mut raw, row_count, profile, tries)?;
     let meta = ColumnChunkMeta {
         algo,
@@ -651,7 +656,7 @@ fn encode_values_chunk(
 
     // Bound per-column Bloom filter overhead to at most ~6.25% of the compressed column chunk
     // (with a 256-byte floor for small pages) so catalog metadata stays compact.
-    let bloom = if col_def.primary_key { None } else { values.bloom((stored.len() / 16).max(256)) };
+    let bloom = if col_def.primary_key { None } else { values.bloom(distinct.as_deref(), (stored.len() / 16).max(256)) };
     Ok(EncodedChunk { stored, meta, zone_map, bloom })
 }
 
@@ -1165,6 +1170,7 @@ mod tests {
             (ColumnType::Text, (0..3000).map(|i| text(&format!("{:05}", i))).collect()),
             (ColumnType::Text, (0..3000).map(|i| text(&format!("{:05}", 3000 - i))).collect()),
             (ColumnType::Text, (0..3000).map(|i| text(&format!("k{}", mix(i % 900)))).collect()),
+            (ColumnType::Text, (0..3000).map(|i| text(&format!("k{}", mix(i % 40)))).collect()),
             (ColumnType::Text, (0..3000).map(|i| text(&"z".repeat((mix(i) & 63) as usize + 2))).collect()),
             (ColumnType::Text, (0..3000).map(|i| if i % 7 == 0 { Value::Null } else { text(&mix(i).to_string()) }).collect()),
         ];
@@ -1174,17 +1180,17 @@ mod tests {
             assert!(!matches!(typed, ColumnValues::Any(_)));
             let show = |z: ColumnZoneMap| format!("{:?}", z);
             let want = ColumnZoneMap::from_value_refs(*col_type, &refs);
-            assert_eq!(show(typed.zone_map(*col_type, values.len())), show(want));
-            let (mut got, mut want) = (Vec::new(), Vec::new());
-            encode_column_refs(*col_type, &refs, &mut want).unwrap();
-            typed.encode(*col_type, values.iter().map(|v| !v.is_null()), &mut got).unwrap();
-            assert!(got == want, "{values:?}");
+            let (mut got, mut want_bytes) = (Vec::new(), Vec::new());
+            encode_column_refs(*col_type, &refs, &mut want_bytes).unwrap();
+            let distinct = typed.encode(*col_type, values.iter().map(|v| !v.is_null()), &mut got).unwrap();
+            assert!(got == want_bytes, "{values:?}");
+            assert_eq!(show(typed.zone_map(distinct.as_deref(), *col_type, values.len())), show(want));
             let present: Vec<&Value> = refs.iter().filter(|v| !v.is_null()).copied().collect();
             let sorted = present.is_sorted_by(|a, b| a.sql_cmp(b).is_le()) || present.is_sorted_by(|a, b| a.sql_cmp(b).is_ge());
             for budget in [256, 2000] {
                 let want = BloomFilter::build_for_column_refs_budgeted(&refs, Some(budget))
                     .filter(|_| !sorted && *col_type != ColumnType::Real);
-                assert_eq!(format!("{:?}", typed.bloom(budget)), format!("{want:?}"));
+                assert_eq!(format!("{:?}", typed.bloom(distinct.as_deref(), budget)), format!("{want:?}"));
             }
         }
         let any = |col_type, value| matches!(ColumnValues::of_column(col_type, &[&value]), ColumnValues::Any(_));

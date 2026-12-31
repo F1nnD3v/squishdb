@@ -362,32 +362,34 @@ impl BloomFilter {
             }
             hashes.extend(hash_value(v));
         }
-        Self::from_hashes(hashes, all_int.then_some((min_int, max_int)), max_bytes)
+        let non_null = hashes.len();
+        Self::from_hashes(hashes, non_null, all_int.then_some((min_int, max_int)), max_bytes)
     }
 
     /// `build_for_column_refs_budgeted` for the INTEGER values of a column that are not NULL.
     pub(crate) fn build_for_ints_budgeted(ints: &[i64], max_bytes: usize) -> Option<Self> {
         let range = ints.iter().min().copied().zip(ints.iter().max().copied());
-        Self::from_hashes(ints.iter().map(|&i| hash_i64(i)).collect(), range, Some(max_bytes))
+        Self::from_hashes(ints.iter().map(|&i| hash_i64(i)).collect(), ints.len(), range, Some(max_bytes))
     }
 
-    /// `build_for_column_refs_budgeted` for the TEXT values of a column that are not NULL.
-    pub(crate) fn build_for_texts_budgeted(texts: &[&str], max_bytes: usize) -> Option<Self> {
+    /// `build_for_column_refs_budgeted` for a TEXT column with `non_null` values that are not NULL.
+    /// `texts` has each different one at least once.
+    pub(crate) fn build_for_texts_budgeted(texts: &[&str], non_null: usize, max_bytes: usize) -> Option<Self> {
         if texts.iter().any(|t| t.len() > BLOOM_MAX_VALUE_BYTES) {
             return None;
         }
         // Without a value the column has less than 16 of them either way.
-        Self::from_hashes(texts.iter().map(|t| hash_str(t)).collect(), None, Some(max_bytes))
+        Self::from_hashes(texts.iter().map(|t| hash_str(t)).collect(), non_null, None, Some(max_bytes))
     }
 
-    /// `hashes` has one hash for each value that is not NULL. `int_range` is the smallest and the
+    /// `hashes` has the hash of each of the `non_null` values, or of each different one. `int_range` is the smallest and the
     /// largest value if all are integers.
     fn from_hashes(
         mut hashes: Vec<u64>,
+        non_null: usize,
         int_range: Option<(i64, i64)>,
         max_bytes: Option<usize>,
     ) -> Option<Self> {
-        let non_null = hashes.len();
         // For one page this takes less time than a set that crafted values cannot slow down.
         hashes.sort_unstable();
         hashes.dedup();

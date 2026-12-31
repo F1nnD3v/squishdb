@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::hash::{BuildHasher, RandomState};
+use std::hash::{BuildHasher, Hash, RandomState};
 
 use crate::buffers::{Buffers, Reuse, NO_BUFFERS};
 use crate::index::splitmix64;
@@ -766,32 +766,33 @@ fn common_prefix_len(a: &[u8], b: &[u8]) -> usize {
     a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
 }
 
-pub(crate) fn encode_bytes_stream<'a>(vals: &[&'a [u8]], out: &mut Vec<u8>) {
+/// Returns the distinct values if it had to find all of them.
+pub(crate) fn encode_bytes_stream<T: AsRef<[u8]> + Copy + Eq + Hash>(vals: &[T], out: &mut Vec<u8>) -> Option<Vec<T>> {
     if vals.is_empty() {
         out.push(BytesCodec::RawSplit as u8);
-        return;
+        return None;
     }
 
     // 1. Constant
-    let first = vals[0];
-    if vals.iter().all(|&v| v == first) {
+    let first = vals[0].as_ref();
+    if vals.iter().all(|v| v.as_ref() == first) {
         out.push(BytesCodec::Constant as u8);
         write_uvarint(first.len() as u64, out);
         out.extend_from_slice(first);
-        return;
+        return None;
     }
 
     // 2. Try sorted front-coded Dictionary + int-encoded indices before materializing RawSplit.
     // Record raw insertion IDs in a single pass so we never hash every string twice.
-    let total_payload_bytes: usize = vals.iter().map(|v| v.len()).sum();
+    let total_payload_bytes: usize = vals.iter().map(|v| v.as_ref().len()).sum();
     if vals.len() >= 4 {
         let max_dict = (vals.len() * 3 / 4).min(8192);
-        let mut uniq_map: HashMap<&'a [u8], u32> = HashMap::new();
-        let mut uniq_vals: Vec<&'a [u8]> = Vec::new();
+        let mut uniq_map: HashMap<T, u32> = HashMap::new();
+        let mut uniq_vals: Vec<T> = Vec::new();
         let mut raw_ids: Vec<u32> = Vec::with_capacity(vals.len());
         let mut ok = true;
         for &v in vals {
-            if let Some(&id) = uniq_map.get(v) {
+            if let Some(&id) = uniq_map.get(&v) {
                 raw_ids.push(id);
             } else {
                 if uniq_vals.len() >= max_dict {
@@ -807,7 +808,7 @@ pub(crate) fn encode_bytes_stream<'a>(vals: &[&'a [u8]], out: &mut Vec<u8>) {
         if ok && uniq_vals.len() < vals.len() {
             // Sort dictionary indices lexicographically so front-coding maximizes shared prefixes.
             let mut order: Vec<u32> = (0..uniq_vals.len() as u32).collect();
-            order.sort_unstable_by(|&a, &b| uniq_vals[a as usize].cmp(uniq_vals[b as usize]));
+            order.sort_unstable_by(|&a, &b| uniq_vals[a as usize].as_ref().cmp(uniq_vals[b as usize].as_ref()));
             let mut remap: Vec<i64> = vec![0; uniq_vals.len()];
             for (sorted_idx, &orig_id) in order.iter().enumerate() {
                 remap[orig_id as usize] = sorted_idx as i64;
@@ -817,7 +818,7 @@ pub(crate) fn encode_bytes_stream<'a>(vals: &[&'a [u8]], out: &mut Vec<u8>) {
             write_uvarint(order.len() as u64, &mut dict_cand);
             let mut prev: &[u8] = &[];
             for &orig_id in &order {
-                let entry = uniq_vals[orig_id as usize];
+                let entry = uniq_vals[orig_id as usize].as_ref();
                 let pfx = common_prefix_len(prev, entry);
                 let suffix = &entry[pfx..];
                 write_uvarint(pfx as u64, &mut dict_cand);
@@ -833,35 +834,36 @@ pub(crate) fn encode_bytes_stream<'a>(vals: &[&'a [u8]], out: &mut Vec<u8>) {
             if dict_cand.len() < total_payload_bytes {
                 out.push(BytesCodec::DictionaryFrontCoded as u8);
                 out.extend_from_slice(&dict_cand);
-                return;
+                return Some(uniq_vals);
             }
 
             // Close call: compare against exact RawSplit size.
             let mut len_buf = Vec::new();
-            let lengths: Vec<i64> = vals.iter().map(|v| v.len() as i64).collect();
+            let lengths: Vec<i64> = vals.iter().map(|v| v.as_ref().len() as i64).collect();
             encode_i64_stream(&lengths, &mut len_buf);
             if dict_cand.len() < len_buf.len() + total_payload_bytes {
                 out.push(BytesCodec::DictionaryFrontCoded as u8);
                 out.extend_from_slice(&dict_cand);
-                return;
+                return Some(uniq_vals);
             }
             out.push(BytesCodec::RawSplit as u8);
             out.extend_from_slice(&len_buf);
             out.reserve(total_payload_bytes);
             for &v in vals {
-                out.extend_from_slice(v);
+                out.extend_from_slice(v.as_ref());
             }
-            return;
+            return Some(uniq_vals);
         }
     }
 
     out.push(BytesCodec::RawSplit as u8);
-    let lengths: Vec<i64> = vals.iter().map(|v| v.len() as i64).collect();
+    let lengths: Vec<i64> = vals.iter().map(|v| v.as_ref().len() as i64).collect();
     encode_i64_stream(&lengths, out);
     out.reserve(total_payload_bytes);
     for &v in vals {
-        out.extend_from_slice(v);
+        out.extend_from_slice(v.as_ref());
     }
+    None
 }
 
 fn decode_bytes_stream(buf: &[u8], pos: &mut usize, count: usize) -> Result<Vec<Vec<u8>>> {
