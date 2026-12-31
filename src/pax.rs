@@ -1,7 +1,8 @@
 use std::borrow::Cow;
 use std::io::{Read, Write};
 
-use brotli::enc::BrotliEncoderParams;
+use brotli::enc::{BrotliEncoderParams, StandardAlloc};
+use brotli::{Allocator, CombiningAllocator, SliceWrapper, SliceWrapperMut};
 use brotli::{BrotliDecompressStream, BrotliResult, BrotliState, HeapAlloc, HuffmanCode};
 use flate2::read::DeflateDecoder;
 use flate2::write::DeflateEncoder;
@@ -267,6 +268,48 @@ pub struct EncodedPaxPage {
     pub blooms: Vec<Option<BloomFilter>>,
 }
 
+/// Entries of the hash table that Brotli allocates for each input under 1 MiB at quality 4.
+const BROTLI_TABLE: usize = 131_072 + 8;
+
+thread_local! {
+    static TABLE: std::cell::Cell<Option<BrotliTable>> = const { std::cell::Cell::new(None) };
+}
+
+type BrotliTable = <StandardAlloc as Allocator<u32>>::AllocatedMemory;
+
+/// Allocates for Brotli and, with `true`, keeps one hash table of 512 KiB for each thread.
+struct TableAlloc(bool);
+
+impl Allocator<u32> for TableAlloc {
+    type AllocatedMemory = BrotliTable;
+
+    fn alloc_cell(&mut self, len: usize) -> BrotliTable {
+        if self.0 && len == BROTLI_TABLE {
+            // A database that closes while its thread ends may come here after `TABLE` is gone.
+            if let Ok(Some(mut table)) = TABLE.try_with(|t| t.take()) {
+                table.slice_mut().fill(0);
+                return table;
+            }
+        }
+        StandardAlloc::default().alloc_cell(len)
+    }
+
+    fn free_cell(&mut self, table: BrotliTable) {
+        if self.0 && table.slice().len() == BROTLI_TABLE {
+            let _ = TABLE.try_with(|t| t.set(Some(table)));
+        }
+    }
+}
+
+fn brotli_compress(raw: &[u8], params: &BrotliEncoderParams, keep_table: bool) -> std::io::Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(raw.len() / 2);
+    let s = StandardAlloc::default();
+    let alloc = CombiningAllocator::new(s, s, s, TableAlloc(keep_table), s, s, s, s, s, s, s, s, s, s, s, s, s, s);
+    let (mut input, mut output) = ([0; 4096], [0; 4096]);
+    brotli::BrotliCompressCustomAlloc(&mut &raw[..], &mut out, &mut input, &mut output, params, alloc)?;
+    Ok(out)
+}
+
 fn brotli_lgwin_for_len(len: usize, max_lgwin: i32) -> i32 {
     if len <= 1024 {
         return 10;
@@ -288,26 +331,22 @@ pub fn compress_bytes(raw: &[u8], profile: CompressionProfile) -> Result<(Compre
             (CompressionAlgo::Deflate, enc.finish()?)
         }
         CompressionProfile::Balanced => {
-            let mut out = Vec::with_capacity(raw.len() / 2);
             let params = BrotliEncoderParams {
                 quality: 4,
                 lgwin: brotli_lgwin_for_len(raw.len(), 20),
                 size_hint: raw.len(),
                 ..Default::default()
             };
-            brotli::BrotliCompress(&mut std::io::Cursor::new(raw), &mut out, &params)?;
-            (CompressionAlgo::Brotli, out)
+            (CompressionAlgo::Brotli, brotli_compress(raw, &params, KEEP_BROTLI_TABLE)?)
         }
         CompressionProfile::Max => {
-            let mut out = Vec::with_capacity(raw.len() / 2);
             let params = BrotliEncoderParams {
                 quality: 6,
                 lgwin: brotli_lgwin_for_len(raw.len(), 22),
                 size_hint: raw.len(),
                 ..Default::default()
             };
-            brotli::BrotliCompress(&mut std::io::Cursor::new(raw), &mut out, &params)?;
-            (CompressionAlgo::Brotli, out)
+            (CompressionAlgo::Brotli, brotli_compress(raw, &params, KEEP_BROTLI_TABLE)?)
         }
     };
 
@@ -317,6 +356,10 @@ pub fn compress_bytes(raw: &[u8], profile: CompressionProfile) -> Result<(Compre
         Ok((CompressionAlgo::None, raw.to_vec()))
     }
 }
+
+/// Windows takes a block of this size from the system and back each time. Loads on 4 CPUs take up to 20%
+/// less time if the threads keep it. Linux and macOS keep freed memory themselves.
+const KEEP_BROTLI_TABLE: bool = cfg!(windows);
 
 /// First output buffer for a length that a damaged file may have made up.
 const MAX_FIRST_OUTPUT: usize = 16 * 1024 * 1024;
@@ -1195,6 +1238,49 @@ mod tests {
         }
         let any = |col_type, value| matches!(ColumnValues::of_column(col_type, &[&value]), ColumnValues::Any(_));
         assert!(any(ColumnType::Real, int(1)) && any(ColumnType::Text, int(1)) && any(ColumnType::Blob, Value::Null));
+    }
+
+    #[test]
+    fn a_kept_table_does_not_change_the_output() {
+        let noise = |i: usize| crate::index::splitmix64(i as u64);
+        let inputs: Vec<Vec<u8>> = vec![
+            (0..200_000).map(|i| noise(i / 7 % 900) as u8).collect(),
+            (0..40).map(|i| i as u8).collect(),
+            (0..70_000).map(|i| noise(i) as u8 & 15).collect(),
+            // This one takes a larger table.
+            (0..1_100_000).map(|i| noise(i / 9 % 5000) as u8).collect(),
+            (0..200_000).map(|i| noise(i / 7 % 900) as u8).collect(),
+        ];
+        for quality in [4, 6] {
+            for raw in &inputs {
+                let params = BrotliEncoderParams { quality, lgwin: 20, size_hint: raw.len(), ..Default::default() };
+                let kept = brotli_compress(raw, &params, true).unwrap();
+                assert!(kept == brotli_compress(raw, &params, false).unwrap(), "{} bytes", raw.len());
+                assert!(decompress_brotli(&kept, raw.len()).unwrap() == *raw);
+            }
+            let table = TABLE.take();
+            assert_eq!(table.as_ref().map(|t| t.slice().len()), Some(BROTLI_TABLE), "quality {quality}");
+            TABLE.set(table);
+        }
+    }
+
+    #[test]
+    fn a_thread_can_compress_while_it_ends() {
+        fn compress() {
+            let raw = [7; 5000];
+            let params = BrotliEncoderParams { quality: 4, size_hint: raw.len(), ..Default::default() };
+            assert!(decompress_brotli(&brotli_compress(&raw, &params, true).unwrap(), raw.len()).unwrap() == raw);
+        }
+        struct AtEnd;
+        impl Drop for AtEnd {
+            fn drop(&mut self) {
+                compress();
+            }
+        }
+        thread_local! { static AT_END: AtEnd = const { AtEnd }; }
+        // The system decides which of the two values goes first.
+        std::thread::spawn(|| { AT_END.with(|_| ()); compress(); }).join().unwrap();
+        std::thread::spawn(|| { compress(); AT_END.with(|_| ()); }).join().unwrap();
     }
 
     #[test]
