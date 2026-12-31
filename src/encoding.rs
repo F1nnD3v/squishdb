@@ -21,48 +21,24 @@ enum ValidityMode {
     Bitmap = 2,
 }
 
-fn encode_validity_refs(values: &[&Value], out: &mut Vec<u8>) -> (usize, bool) {
-    let null_count = values.iter().filter(|v| v.is_null()).count();
-    if null_count == 0 {
+/// Writes which rows have a value, one flag for each row. Returns whether any has one.
+pub(crate) fn encode_validity(valid: impl ExactSizeIterator<Item = bool> + Clone, out: &mut Vec<u8>) -> bool {
+    let (rows, present) = (valid.len(), valid.clone().filter(|v| *v).count());
+    if present == rows {
         out.push(ValidityMode::AllValid as u8);
-        return (0, false);
+        return rows > 0;
     }
-    if null_count == values.len() {
+    if present == 0 {
         out.push(ValidityMode::AllNull as u8);
-        return (null_count, true);
+        return false;
     }
     out.push(ValidityMode::Bitmap as u8);
-    let byte_len = values.len().div_ceil(8);
     let start = out.len();
-    out.resize(start + byte_len, 0);
-    for (i, v) in values.iter().enumerate() {
-        if !v.is_null() {
-            out[start + (i >> 3)] |= 1 << (i & 7);
-        }
+    out.resize(start + rows.div_ceil(8), 0);
+    for (i, v) in valid.enumerate() {
+        out[start + (i >> 3)] |= (v as u8) << (i & 7);
     }
-    (null_count, false)
-}
-
-fn encode_validity(values: &[Value], out: &mut Vec<u8>) -> (usize, bool) {
-    let null_count = values.iter().filter(|v| v.is_null()).count();
-    if null_count == 0 {
-        out.push(ValidityMode::AllValid as u8);
-        return (0, false);
-    }
-    if null_count == values.len() {
-        out.push(ValidityMode::AllNull as u8);
-        return (null_count, true);
-    }
-    out.push(ValidityMode::Bitmap as u8);
-    let byte_len = values.len().div_ceil(8);
-    let start = out.len();
-    out.resize(start + byte_len, 0);
-    for (i, v) in values.iter().enumerate() {
-        if !v.is_null() {
-            out[start + (i >> 3)] |= 1 << (i & 7);
-        }
-    }
-    (null_count, false)
+    true
 }
 
 pub(crate) fn decode_validity(buf: &[u8], pos: &mut usize, row_count: usize) -> Result<(Vec<bool>, usize)> {
@@ -669,7 +645,7 @@ fn try_scaled_decimal(vals: &[f64]) -> Option<(u8, Vec<i64>)> {
     None
 }
 
-fn encode_f64_stream(vals: &[f64], out: &mut Vec<u8>) {
+pub(crate) fn encode_f64_stream(vals: &[f64], out: &mut Vec<u8>) {
     if vals.is_empty() {
         out.push(RealCodec::Raw as u8);
         return;
@@ -790,7 +766,7 @@ fn common_prefix_len(a: &[u8], b: &[u8]) -> usize {
     a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
 }
 
-fn encode_bytes_stream<'a>(vals: &[&'a [u8]], out: &mut Vec<u8>) {
+pub(crate) fn encode_bytes_stream<'a>(vals: &[&'a [u8]], out: &mut Vec<u8>) {
     if vals.is_empty() {
         out.push(BytesCodec::RawSplit as u8);
         return;
@@ -964,8 +940,7 @@ fn decode_bytes_stream(buf: &[u8], pos: &mut usize, count: usize) -> Result<Vec<
 // ============================================================================
 
 pub fn encode_column_refs(col_type: ColumnType, values: &[&Value], out: &mut Vec<u8>) -> Result<()> {
-    let (_nulls, all_null) = encode_validity_refs(values, out);
-    if all_null || values.is_empty() {
+    if !encode_validity(values.iter().map(|v| !v.is_null()), out) {
         return Ok(());
     }
 
@@ -1039,25 +1014,8 @@ pub fn encode_column_refs(col_type: ColumnType, values: &[&Value], out: &mut Vec
     Ok(())
 }
 
-/// `encode_column_refs` for an INTEGER column whose values that are not NULL are `ints`.
-pub(crate) fn encode_int_column(values: &[&Value], ints: &[i64], out: &mut Vec<u8>) {
-    encode_validity_refs(values, out);
-    if !ints.is_empty() {
-        encode_i64_stream(ints, out);
-    }
-}
-
-/// `encode_column_refs` for a REAL column whose values that are not NULL are `reals`.
-pub(crate) fn encode_real_column(values: &[&Value], reals: &[f64], out: &mut Vec<u8>) {
-    encode_validity_refs(values, out);
-    if !reals.is_empty() {
-        encode_f64_stream(reals, out);
-    }
-}
-
 pub fn encode_column(col_type: ColumnType, values: &[Value], out: &mut Vec<u8>) -> Result<()> {
-    let (_nulls, all_null) = encode_validity(values, out);
-    if all_null || values.is_empty() {
+    if !encode_validity(values.iter().map(|v| !v.is_null()), out) {
         return Ok(());
     }
 
