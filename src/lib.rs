@@ -18,6 +18,8 @@ pub mod ffi;
 #[cfg(test)]
 mod import_tests;
 pub mod index;
+#[allow(static_mut_refs, dead_code)]
+pub mod keep;
 mod join_columns;
 mod join_scan;
 mod join_stats;
