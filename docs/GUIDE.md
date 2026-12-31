@@ -360,7 +360,7 @@ Export writes to a temporary `.squishdb-export-N.tmp` file in the destination di
 
 In Rust, `export_csv_file`, `arrow_io::export_arrow_file`, and `arrow_io::export_parquet_file` follow these rules. `export_csv`, `export_arrow`, and `export_parquet` accept any writer, and the caller must discard partial output after an error.
 
-Imports outside a transaction pass rows on in batches of about 16 MiB, and write pages once about 64 MiB of rows wait. This also holds for `import-bin` and the SQLite migration. `import-bin` reads the next batch while the workers encode the current one, so it holds both. It loads a table without keys, indexes, constraints, `CLUSTER BY` and `BLOB` columns as columns instead of rows, up to four pages in a batch. An indexed table still collects its new index entries in memory until the checkpoint at the end.
+Imports outside a transaction pass rows on in batches of about 16 MiB, and write pages once about 64 MiB of rows wait. This also holds for `import-bin` and the SQLite migration. `import-bin` reads the next batch while the workers encode the current one, so it holds both. It loads a table without keys, indexes, constraints, `CLUSTER BY` and `BLOB` columns as columns instead of rows, up to four pages in a batch. In such a load an INTEGER codec that has not made the last eight pages smaller is tried on one page in four, unless the size of the column changes. This can make a file larger than `VACUUM` or the `max` profile would, which always try every codec. An indexed table still collects its new index entries in memory until the checkpoint at the end.
 
 Exports, `export-bin` included, read the table page by page, so memory use does not grow with the row count. These buffers set the limit:
 
