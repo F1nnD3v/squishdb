@@ -35,6 +35,7 @@ pub mod sql;
 pub mod sqlite_import;
 pub mod storage;
 mod stored_size;
+mod stream_load;
 mod top_rows;
 pub mod types;
 mod vacuum;
