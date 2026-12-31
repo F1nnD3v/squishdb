@@ -924,12 +924,14 @@ fn import_reports_the_first_bad_row_of_a_stream() {
     const BATCH: usize = 65_536;
     let db_path = temp_path("import_first_error", "sqdb");
     let mut db = Database::open(&db_path).unwrap();
-    db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, s TEXT); INSERT INTO t VALUES (-1, 'old');")
+    db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, s TEXT); INSERT INTO t VALUES (-1, 'old');
+         CREATE TABLE u (id INTEGER, s TEXT); INSERT INTO u VALUES (-1, 'old');")
         .unwrap();
     drop(db);
 
     #[derive(Clone, Copy)]
     enum Bad {
+        /// Table `u` has no key and is loaded as columns. There it is a value of another type.
         DuplicateKey,
         Utf8,
         Tag,
@@ -950,11 +952,12 @@ fn import_reports_the_first_bad_row_of_a_stream() {
         (&[(10, Tag)], "Unknown stream tag", true),
         (&[], "failed to fill whole buffer", true),
     ];
-    for (bad, message, more) in cases {
+    for (table, (bad, message, more)) in cases.iter().map(|c| ("t", *c)).chain(cases.iter().map(|c| ("u", *c))) {
+        let message = if table == "u" { message.replace("UNIQUE", "Type mismatch") } else { message.into() };
         let rows = 2 * BATCH + 10;
         let mut stream = Vec::new();
         stream.extend(1u32.to_le_bytes());
-        stream.extend(b"t");
+        stream.extend(table.as_bytes());
         stream.extend(2u32.to_le_bytes());
         for (name, col_type) in [("id", ColumnType::Integer), ("s", ColumnType::Text)] {
             stream.extend((name.len() as u32).to_le_bytes());
@@ -964,8 +967,9 @@ fn import_reports_the_first_bad_row_of_a_stream() {
         stream.extend((if more { 3 * BATCH } else { rows } as u64).to_le_bytes());
         for i in 0..rows {
             let bad = bad.iter().find(|(row, _)| *row == i).map(|(_, bad)| *bad);
-            let id = if matches!(bad, Some(DuplicateKey)) { -1 } else { i as i64 };
-            stream.push(1);
+            let duplicate = matches!(bad, Some(DuplicateKey));
+            let id = if duplicate { -1 } else { i as i64 };
+            stream.push(if duplicate && table == "u" { 2 } else { 1 });
             stream.extend(id.to_le_bytes());
             stream.push(if matches!(bad, Some(Tag)) { 9 } else { 3 });
             stream.extend(1u32.to_le_bytes());
@@ -998,10 +1002,10 @@ fn import_reports_the_first_bad_row_of_a_stream() {
         let mut stderr = String::new();
         child.stderr.take().unwrap().read_to_string(&mut stderr).unwrap();
         assert!(!status.success());
-        assert!(stderr.contains(message), "'{message}' expected: {stderr}");
+        assert!(stderr.contains(&message), "'{message}' expected: {stderr}");
         let mut db = Database::open(&db_path).unwrap();
         assert_rows_eq(
-            &query(&mut db, "SELECT id, s FROM t;"),
+            &query(&mut db, &format!("SELECT id, s FROM {table};")),
             &[vec![Value::Integer(-1), Value::Text("old".into())]],
         );
     }

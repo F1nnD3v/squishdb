@@ -68,7 +68,7 @@ use crate::index::{
 use crate::lock::OsFileLock;
 use crate::memory::{Held, MemoryBudget};
 use crate::parallel::ParallelPool;
-use crate::pax::{encode_pax_pages, CompressionProfile, DEFAULT_PAGE_ROWS};
+use crate::pax::{encode_column_pages, encode_pax_pages, ColumnPage, CompressionProfile, DEFAULT_PAGE_ROWS};
 use crate::shared::{HotRows, Shared};
 use crate::sql::{
     eval_bool, eval_expr_fast, execute_statement, extract_column_predicates, keeps_row,
@@ -80,7 +80,7 @@ use crate::storage::{
     FORMAT_VERSION,
 };
 use crate::types::{
-    CheckConstraint, ColumnDef, Error, FkAction, ForeignKeyDef, Result, Row, TableSchema, Value,
+    CheckConstraint, ColumnDef, ColumnType, Error, FkAction, ForeignKeyDef, Result, Row, TableSchema, Value,
 };
 use crate::vector::{
     ColumnBatch, ColumnVector, TypedGroups, VecAggKind, VecFilter, VecGroupKey, VectorGroupTable,
@@ -4183,6 +4183,53 @@ impl Database {
         Ok(count)
     }
 
+    /// Whether `append_column_pages` can load `rows` rows of `num_cols` columns. Tables with a key, an
+    /// index, a constraint, `CLUSTER BY` or a BLOB column take rows, and so do those with rows that wait
+    /// for a page. So does a load below a page that the checkpoint joins with the last page. An import
+    /// must be able to roll the pages back.
+    pub(crate) fn takes_columns(&self, table: &str, num_cols: usize, rows: u64) -> bool {
+        let Some(idx) = self.find_table_idx(table) else { return false };
+        let schema = &self.catalog.tables[idx].schema;
+        let joins_last_page = rows < self.options.page_rows as u64
+            && self.catalog.tables[idx].pages.last().is_some_and(|p| self.has_room(p));
+        let plain = |c: &ColumnDef| !(c.primary_key || c.not_null || c.unique || c.col_type == ColumnType::Blob);
+        !joins_last_page
+            && schema.columns.len() == num_cols
+            && schema.columns.iter().all(plain)
+            && schema.cluster_by.is_empty()
+            && schema.check_constraints.is_empty()
+            && schema.foreign_keys.is_empty()
+            && !self.catalog.indexes.iter().any(|ix| ix.table_name.eq_ignore_ascii_case(table))
+            && self.hot_buffers.get(&table.to_ascii_lowercase()).is_none_or(|b| b.len() == 0)
+            && self.active_tx.as_ref().is_some_and(|tx| tx.staged_import)
+            && i64::try_from(rows).is_ok_and(|rows| schema.next_rowid.checked_add(rows).is_some())
+    }
+
+    /// Whether a checkpoint writes `page`, the last one of a table, again with the rows that wait.
+    fn has_room(&self, page: &crate::storage::PageMeta) -> bool {
+        (page.live_rows() as usize) < self.options.page_rows / 2
+    }
+
+    /// `bulk_insert` for a table that `takes_columns`. The rows take `bytes` as `memory::row_bytes`
+    /// counts them. After an error the caller must roll the import back.
+    pub(crate) fn append_column_pages(&mut self, table: &str, pages: Vec<ColumnPage>, bytes: usize) -> Result<()> {
+        self.require_writable()?;
+        let idx = self
+            .find_table_idx(table)
+            .ok_or_else(|| Error::Schema(format!("No such table: '{}'", table)))?;
+        let schema = self.catalog.tables[idx].schema.clone();
+        let mut held = self.memory.hold();
+        held.add(&format!("Loading rows into '{}'", schema.name), || 2 * bytes)?;
+        let profile = self.options.compression;
+        for page in encode_column_pages(&self.pool, &schema, &pages, schema.next_rowid, profile) {
+            let meta = self.storage.write_encoded_pax_page(page?)?;
+            self.catalog.tables[idx].pages.push(meta.into());
+        }
+        self.catalog.tables[idx].schema.next_rowid += pages.iter().map(|p| p.rows as i64).sum::<i64>();
+        self.dirty = true;
+        Ok(())
+    }
+
     pub fn count_rows(&self, table: &str) -> Result<u64> {
         let idx = self
             .find_table_idx(table)
@@ -5320,7 +5367,7 @@ impl Database {
 
             if !pending.is_empty() {
                 if let Some(last) = self.catalog.tables[t_idx].pages.last().cloned() {
-                    if (last.live_rows() as usize) < page_rows / 2 {
+                    if self.has_room(&last) {
                         let old_rows = self.storage.read_pax_page(&schema, &last, None)?;
                         let mut merged: Vec<Row> = old_rows
                             .into_iter()
