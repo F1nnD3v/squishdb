@@ -4,6 +4,24 @@ All notable changes to SquishDB are listed here. The format follows Keep a Chang
 
 ## [Unreleased]
 
+## [0.6.0-alpha.6] - 2026-12-31
+
+This release makes `import-bin` faster and use less memory. It writes format 5 (`SQSHDB05`), as every release since `v0.5.0-alpha.1` does, and those releases can open its files. It upgrades `SQSHDB04` files when it opens them for writing. That upgrade cannot be reversed, so copy such a file first.
+
+Loaded files can now cut their pages at other rows than before. The last digits of `AVG` and of `SUM` over REAL values can differ for that reason.
+
+### Changed
+
+- `import-bin` loads tables without keys, indexes, constraints, `CLUSTER BY` or `BLOB` columns as columns instead of rows. For the five real workload presets it takes 37 to 59% less time than in `v0.6.0-alpha.5` on the same Linux runners with 4 CPUs. The peak of the ClickBench load went from 412 to 92 MiB (#256).
+- These loads pause INTEGER codecs that do not make a column smaller. Files of columns that change often can be a few percent larger than after `VACUUM`. The largest growth in a test made to provoke it was 7.9%, and the files of the five presets did not grow (#258).
+- Loads encode integers and texts with less work, because they write only the shortest integer stream and reuse the distinct values of a dictionary (#251, #261).
+- On Windows, loads take up to 20% less time, because each thread keeps the hash table of Brotli between chunks (#262).
+- On macOS, `import-bin` needs less memory. The peak of the taxi data load had gone up to about 560 MiB in `v0.6.0-alpha.5` and is now about 70 MiB (#252, #256).
+- Loads with large texts can use more memory on Windows and macOS. A load of 200 texts of 2 MB went from 161 to 204 MiB on Windows and from 276 to 294 MiB on macOS (#256).
+- A few queries take longer. Grouping the taxi data by payment type takes up to 2% longer. On some CPUs, ClickBench Q37 takes up to 3 ms longer in the first runs of a connection, and Q25 up to 0.6 ms longer, because the ClickBench file has fuller pages.
+- If a batch of `import-bin` has a value of the wrong type and damage after it, the error now names the wrong type.
+- The README, guide and site have benchmark results measured at commit 03d243e. SquishDB beats SQLite on all 74 real workload queries that ran and DuckDB on 45 of them.
+
 ## [0.6.0-alpha.5] - 2026-12-30
 
 This release makes loading and some aggregates faster and does not change query results. It writes format 5 (`SQSHDB05`), as every release since `v0.5.0-alpha.1` does, and those releases can open its files. It upgrades `SQSHDB04` files when it opens them for writing. That upgrade cannot be reversed, so copy such a file first.
