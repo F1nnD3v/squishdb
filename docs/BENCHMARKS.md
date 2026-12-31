@@ -54,6 +54,8 @@ Commit your changes first, run on an idle machine, and then run `update_charts.p
 
 The "Real workloads" workflow in GitHub Actions runs every preset on a separate Linux runner and keeps each report as an artifact for 90 days. Another runner measures the main benchmark twice, with the four commands of the [full comparison](#run-on-a-new-machine). The `main-benchmark` artifact has both runs and a description of the machine. Publish `run-1`, and use `run-2` only to see how much the times vary. To publish the results, start the workflow with `gh workflow run real-workloads.yml`, download the reports to `benchmarks/`, and run `update_charts.py` and `generate_social_assets.py`.
 
+GitHub picks the CPU of each runner, so two published runs can differ in the machine alone. In the published run at 03d243e, TPC-H ran on an Intel Xeon 6975P-C, after an AMD EPYC 7763 at fae3ed6. All engines were faster on it, but DuckDB gained more than SquishDB, and SquishDB beat it on 3 of 11 queries instead of 7. Control runs measured fae3ed6 and 03d243e in turns on the same runners, for the [presets](https://github.com/F1nnD3v/squishdb/actions/runs/53036769223) and the [main benchmark](https://github.com/F1nnD3v/squishdb/actions/runs/53036869624), and found the queries of both commits level. They did not get a Xeon 6975P-C, so they do not prove that the CPU is the cause.
+
 | Preset | Data | Rows | Source and licence |
 |---|---|---:|---|
 | `flights` | Real, flights from New York City in 2013 | 336,776 | [nycflights13 0.0.3](https://pypi.org/project/nycflights13/), CC0 |

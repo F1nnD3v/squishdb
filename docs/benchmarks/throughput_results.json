@@ -1,13 +1,13 @@
 {
   "run": {
     "mode": "full",
-    "started_utc": "2026-12-30T18:11:57+00:00",
-    "commit": "fae3ed632a41a0e090a83a504490099e13c2c36d",
+    "started_utc": "2026-12-31T20:44:28+00:00",
+    "commit": "03d243e45e9e58539484f4f5cf32cab87db57ef3",
     "uncommitted_changes": false,
     "hardware": {
-      "cpu": "INTEL(R) XEON(R) PLATINUM 8573C",
+      "cpu": "AMD EPYC 9V74 80-Core Processor",
       "logical_cores": 4,
-      "ram_bytes": 16758362112
+      "ram_bytes": 16759402496
     },
     "os": "Linux-7.0.0-1024-azure-x86_64-with-glibc2.43",
     "versions": {
@@ -43,36 +43,36 @@
   },
   "samples": {
     "single_row_fsync_rps": [
-      3039,
-      3061,
-      2982,
-      3400,
-      3416
+      4423,
+      3029,
+      5008,
+      5538,
+      5327
     ],
     "single_row_buffered_rps": [
-      668229,
-      675413,
-      666617,
-      670589,
-      668311
+      410371,
+      420530,
+      415330,
+      410265,
+      414189
     ],
     "batched_1k_fsync_rps": [
-      1137434,
-      1126512,
-      1171643,
-      1193869,
-      1195853
+      1541551,
+      1191391,
+      1593437,
+      1527627,
+      1548567
     ],
     "bulk_pax_checkpoint_rps": [
-      2510497,
-      2628826,
-      2555255,
-      2550991,
-      2688596
+      3712223,
+      3683631,
+      3579112,
+      3588396,
+      3498534
     ]
   },
-  "single_row_fsync_rps": 3061,
-  "single_row_buffered_rps": 668311,
-  "batched_1k_fsync_rps": 1171643,
-  "bulk_pax_checkpoint_rps": 2555255
+  "single_row_fsync_rps": 5008,
+  "single_row_buffered_rps": 414189,
+  "batched_1k_fsync_rps": 1541551,
+  "bulk_pax_checkpoint_rps": 3588396
 }
