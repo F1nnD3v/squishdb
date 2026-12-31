@@ -715,7 +715,7 @@ def build_social_preview_html(v2: dict, industry: dict, tp: dict) -> str:
       <div class="pills">
         <div class="pill"><span class="pill-dot"></span>PAX-v4 columnar</div>
         <div class="pill"><span class="pill-dot"></span>Bit-exact lossless</div>
-        <div class="pill"><span class="pill-dot"></span>~4.5 MB Rust library</div>
+        <div class="pill"><span class="pill-dot"></span>~5 MB Rust library</div>
         <div class="pill"><span class="pill-dot"></span>Pure-Rust SQLite migrate</div>
       </div>
 
