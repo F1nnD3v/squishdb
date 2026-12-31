@@ -936,12 +936,15 @@ fn import_reports_the_first_bad_row_of_a_stream() {
     }
     use Bad::*;
     // Rows that are bad, the message, and whether the stream says that it has more rows.
-    let cases: [(&[(usize, Bad)], &str, bool); 9] = [
+    let cases: [(&[(usize, Bad)], &str, bool); 11] = [
         (&[(BATCH - 1, DuplicateKey), (BATCH + 5, Tag)], "UNIQUE", true),
         (&[(100, DuplicateKey)], "UNIQUE", true),
         (&[(BATCH + 100, DuplicateKey)], "UNIQUE", true),
         (&[(BATCH + 5, DuplicateKey), (2 * BATCH, Utf8)], "UNIQUE", true),
         (&[(2 * BATCH + 9, DuplicateKey)], "UNIQUE", false),
+        // The third batch waits, on macOS in the memory of the first one, when the second one fails.
+        (&[(BATCH + 100, DuplicateKey)], "UNIQUE", false),
+        (&[(2 * BATCH + 3, Utf8)], "Invalid UTF-8", true),
         (&[(BATCH + 5, Utf8), (BATCH + 9, Tag)], "Invalid UTF-8", true),
         (&[(BATCH + 5, Tag), (BATCH + 6, DuplicateKey)], "Unknown stream tag", true),
         (&[(10, Tag)], "Unknown stream tag", true),
