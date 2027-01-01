@@ -1,0 +1,23 @@
+name: Docs command
+on:
+  push:
+    branches: [bench/layout]
+    paths: [lay/docs.txt]
+permissions:
+  contents: read
+jobs:
+  docs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: |
+          for seed in 1 2; do
+            RUSTFLAGS="-C link-arg=-Wl,--shuffle-sections=.text*=$seed" cargo build --release --target-dir target/order-$seed 2>&1 | tail -1
+          done
+          for s in 1 2; do nm target/order-$s/release/libsquishdb.so | grep -E "8sql_like|18update_batch_range"; done
+          python3 - <<'P'
+          import ctypes
+          for s in 1, 2: print(ctypes.CDLL(f"target/order-{s}/release/libsquishdb.so").squishdb_open)
+          P
