@@ -79,11 +79,8 @@ def profile():
             if WIN: hits = sampler_windows(w, 2)
             else:
                 e = subprocess.run(["perf", "record", "-q", "-F", "4999", "-e", os.environ.get("EVENT", "cpu-clock:u"), "-p", str(w.pid_), "-o", "p.data", "--", "sleep", "2"], capture_output=True, text=True)
-                e = subprocess.run(["perf", "script", "-i", "p.data", "-F", "ip,sym,symoff,dso"], capture_output=True, text=True); hits = collections.Counter(); at = {}
-                for a, n in S: at.setdefault(n, a)
-                for l in e.stdout.splitlines():
-                    m = re.match(r"\s*([0-9a-f]+) (.*?)(?:\+0x([0-9a-f]+))? \((.*)\)$", l)
-                    if m: hits[at[m[2]] + int(m[3] or "0", 16) if FILE in m[4] and m[2] in at else -1] += 1
+                base = min(int(l.split("-")[0], 16) for l in open(f"/proc/{w.pid_}/maps") if FILE in l)
+                e = subprocess.run(["perf", "script", "-i", "p.data", "-F", "ip"], capture_output=True, text=True); hits = collections.Counter(int(x, 16) - base for x in e.stdout.split())
             ms = json.loads(w.stdout.readline())[0]; stop(w)
             for a, c in hits.items():
                 i = bisect.bisect_right(A, a) - 1

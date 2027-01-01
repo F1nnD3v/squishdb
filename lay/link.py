@@ -14,13 +14,13 @@ def link(name, extra, tool=real):
     else: cmd = tool + [f"{d}/libsquishdb.so" if x.endswith("libsquishdb.so") else x for x in a] + extra
     p = subprocess.run(cmd, capture_output=True, text=True)
     if p.returncode: print(name, p.stdout[-3000:], p.stderr[-3000:], file=sys.stderr); sys.exit(1)
-name = os.environ["LAY_NAME"]; link(name, [])
+name = os.environ["LAY_NAME"]; pre = os.environ.get("PRE", "s"); link(name, [])
 if os.environ.get("SEEDS"):
     if WIN:
         # Any function can be named: the linker of Rust takes an order file with local names too.
-        lld = [os.environ["LLD"], "-flavor", "link"]; link("s0", [], lld)
+        lld = [os.environ["LLD"], "-flavor", "link"]; link(f"{pre}0", [], lld)
         names = sorted({m[1] for m in re.finditer(r"^\s*0001:[0-9a-f]{8}\s+(\S+)", open(f"{dest}/{name}/map.txt").read(), re.M)})
         for s in range(1, int(os.environ["SEEDS"]) + 1):
-            random.Random(s).shuffle(names); o = f"{dest}/order{s}.txt"; open(o, "w").write("\n".join(names)); link(f"s{s}", [f"/ORDER:@{o}", "/ignore:4037"], lld)
+            random.Random(s).shuffle(names); o = f"{dest}/order{pre}{s}.txt"; open(o, "w").write("\n".join(names)); link(f"{pre}{s}", [f"/ORDER:@{o}", "/ignore:4037"], lld)
     else:
-        for s in range(1, int(os.environ["SEEDS"]) + 1): link(f"s{s}", [f"-Wl,--shuffle-sections=.text*={s}"])
+        for s in range(1, int(os.environ["SEEDS"]) + 1): link(f"{pre}{s}", [f"-Wl,--shuffle-sections=.text*={s}"])
