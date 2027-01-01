@@ -1,3 +1,2 @@
-clickbench/Q7
-clickbench/Q3
-gharchive/count events and actors
+clickbench/Q21
+clickbench/Q22
