@@ -9,30 +9,29 @@ jobs:
   measure:
     strategy:
       fail-fast: false
-      matrix: { include: [{os: ubuntu-latest, n: 1}, {os: ubuntu-latest, n: 2}, {os: windows-latest, n: 3}, {os: macos-latest, n: 4}] }
+      matrix: { include: [{os: windows-latest, n: 1}, {os: windows-2022, n: 2}, {os: windows-latest, n: 3}, {os: ubuntu-latest, n: 4}, {os: macos-latest, n: 5}] }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     defaults: { run: { shell: bash } }
     env: { PYTHONUTF8: 1, CARGO_INCREMENTAL: 0 }
     steps:
       - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
       - uses: dtolnay/rust-toolchain@stable
       - uses: actions/setup-python@v5
         with: { python-version: "3.12" }
       - run: python -m pip install -q pyarrow==27.0.0 duckdb==2.0.1
       - name: Build
         run: |
-          for v in base keep trace; do
-            [ $v = trace ] && [ ${{ matrix.n }} != 1 ] && continue
-            f=""; [ $v != base ] && f="--cfg $v"; [ $v = trace ] && export CARGO_PROFILE_RELEASE_DEBUG=1
+          cargo test --release --locked --lib --target-dir t_test -- buffers encoding vector 2>&1 | grep -E "^error|test result|FAILED|panicked" -A6
+          for v in text keep base; do
+            [ $v = base ] && git checkout -q origin/main -- src/buffers.rs src/encoding.rs src/vector.rs src/aggregate.rs
+            [ $v = keep ] && f="--cfg keep" || f=""
             RUSTFLAGS="$f" cargo build --release --locked --target-dir t_$v 2>&1 | grep -E "^error|Finished" -A6
             mkdir -p out/$v; for x in squishdb squishdb.exe libsquishdb.so libsquishdb.dylib squishdb.dll; do [ -f t_$v/release/$x ] && cp t_$v/release/$x out/$v/; done
           done; cp -r out/base out/copy; ls -la out/*
       - name: Files
         run: python col/prep.py
-      - name: Trace
-        if: matrix.n == 1
-        run: python col/m.py trace
       - name: Measure
         run: |
           [ -f /proc/cpuinfo ] && grep -m1 "model name" /proc/cpuinfo; nproc || sysctl -n machdep.cpu.brand_string hw.ncpu

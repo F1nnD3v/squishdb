@@ -2,8 +2,8 @@
 import ctypes, hashlib, json, math, os, random, statistics as st, subprocess, sys, time
 WIN, LINUX = os.name == "nt", sys.platform == "linux"
 KEEP = {"MALLOC_MMAP_THRESHOLD_": "1000000000", "MALLOC_TRIM_THRESHOLD_": "4000000000"}
-VAR = {"base": ("base", {}), "copy": ("copy", {}), "keep": ("keep", {}), **({"glibc": ("base", KEEP)} if LINUX else {})}
-ROUNDS, SAMPLES = 9, 10
+VAR = {"base": ("base", {}), "copy": ("copy", {}), "text": ("text", {}), "keep": ("keep", {})}
+ROUNDS, SAMPLES = 7, 9
 if sys.argv[1:2] == ["w"]:
     sys.path[:0] = ["benchmarks", "bindings/python"]; from latency import open_engine, own_peak_rss
     if WIN:
@@ -22,7 +22,7 @@ if sys.argv[1:2] == ["w"]:
         if trace: trace(1 if q.get("print") else 0)
         a = faults(); t = time.perf_counter(); r = execute(q["sql"]); rows = fetch(r); ms = (time.perf_counter() - t) * 1e3; b = faults(); del r
         if trace: trace(1 if q.get("trace") else 0)
-        print(json.dumps([ms, b - a, hashlib.sha1(repr(rows).encode()).hexdigest(), own_peak_rss() / 2**20, kept() / 2**20 if kept else 0]), flush=True)
+        print(json.dumps([ms, b - a, hashlib.sha1(repr(sorted(map(repr, rows))).encode()).hexdigest(), own_peak_rss() / 2**20, kept() / 2**20 if kept else 0]), flush=True)
     sys.exit()
 def start(v, lib, env, db): return subprocess.Popen([sys.executable, "col/m.py", "w", db, v], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env={**os.environ, **env, "SQUISHDB_LIB_PATH": os.path.abspath(f"out/{lib}")})
 def ask(p, q): p.stdin.write(json.dumps(q) + "\n"); p.stdin.flush(); return json.loads(p.stdout.readline())
