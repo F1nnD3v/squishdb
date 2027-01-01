@@ -667,6 +667,20 @@ fn wrapped_sum(exact: i128) -> (i64, f64) {
     (sum, ((exact - sum as i128) >> 64) as f64)
 }
 
+/// The smallest or largest value, as `pick` decides. `data` must not be empty. Eight values per
+/// round, because a loop over one value took up to 50% longer if it crossed a cache line (#269).
+fn fold_ints(data: &[i64], pick: impl Fn(i64, i64) -> i64) -> i64 {
+    let mut best = [data[0]; 8];
+    let blocks = data.chunks_exact(8);
+    let rest = blocks.remainder();
+    for block in blocks {
+        for (b, &v) in best.iter_mut().zip(block) {
+            *b = pick(*b, v);
+        }
+    }
+    best.iter().chain(rest).fold(data[0], |m, &v| pick(m, v))
+}
+
 #[inline]
 pub fn eval_int_arith_i64(v: i64, op: VecIntOp, rhs: i64) -> Result<i64> {
     match op {
@@ -1106,12 +1120,7 @@ impl VecAggAcc {
                 if let (VecAggAcc::Min(best), Some(cv)) = (self, &batch.columns[ci]) {
                     match cv {
                         ColumnVector::Int64 { data, valid: None } => {
-                            let mut m = data[start];
-                            for &v in &data[start + 1..end] {
-                                if v < m {
-                                    m = v;
-                                }
-                            }
+                            let m = fold_ints(&data[start..end], i64::min);
                             match best {
                                 None => *best = Some(Value::Integer(m)),
                                 Some(Value::Integer(cur)) if m < *cur => {
@@ -1159,12 +1168,7 @@ impl VecAggAcc {
                 if let (VecAggAcc::Max(best), Some(cv)) = (self, &batch.columns[ci]) {
                     match cv {
                         ColumnVector::Int64 { data, valid: None } => {
-                            let mut m = data[start];
-                            for &v in &data[start + 1..end] {
-                                if v > m {
-                                    m = v;
-                                }
-                            }
+                            let m = fold_ints(&data[start..end], i64::max);
                             match best {
                                 None => *best = Some(Value::Integer(m)),
                                 Some(Value::Integer(cur)) if m > *cur => {
@@ -4646,6 +4650,51 @@ impl TypedGroups {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn min_and_max_of_blocks_match_a_plain_loop() {
+        // The extreme value stands at every row, and a NULL at every row or at none.
+        for len in [1, 2, 7, 8, 9, 15, 16, 17, 27] {
+            for (at, null) in (0..len).flat_map(|at| (0..=len).map(move |null| (at, null))) {
+                for extreme in [i64::MIN, i64::MAX, -1000, 1000] {
+                    // Values that must not count surround the range.
+                    let mut data = vec![i64::MIN; len + 2];
+                    data[len + 1] = i64::MAX;
+                    for i in 0..len {
+                        data[i + 1] = (i as i64 * 37) % 23 - 11;
+                    }
+                    data[at + 1] = extreme;
+                    let valid: Option<Vec<bool>> = (null < len).then(|| (0..len + 2).map(|i| i != null + 1).collect());
+                    let (mut low, mut high) = (None::<i64>, None::<i64>);
+                    for i in 1..=len {
+                        if valid.as_ref().map_or(true, |v| v[i]) {
+                            low = Some(low.map_or(data[i], |m| if data[i] < m { data[i] } else { m }));
+                            high = Some(high.map_or(data[i], |m| if data[i] > m { data[i] } else { m }));
+                        }
+                    }
+                    let batch = ColumnBatch {
+                        row_count: len + 2,
+                        rowids: Vec::new(),
+                        columns: vec![Some(ColumnVector::Int64 { data, valid })],
+                    };
+                    let (mut min, mut max) = (VecAggAcc::Min(None), VecAggAcc::Max(None));
+                    min.update_batch_range(VecAggKind::Min(0), &batch, 1, len + 1);
+                    max.update_batch_range(VecAggKind::Max(0), &batch, 1, len + 1);
+                    // An empty range changes nothing.
+                    min.update_batch_range(VecAggKind::Min(0), &batch, 0, 0);
+                    max.update_batch_range(VecAggKind::Max(0), &batch, len + 2, len + 2);
+                    let result = |acc| match acc {
+                        VecAggAcc::Min(v) | VecAggAcc::Max(v) => v.map(|v| match v {
+                            Value::Integer(i) => i,
+                            v => panic!("{v:?}"),
+                        }),
+                        _ => unreachable!(),
+                    };
+                    assert_eq!((result(min), result(max)), (low, high), "len {len}, {extreme} at {at}, NULL at {null}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn sums_in_registers_have_the_digits_of_sums_in_memory() {
