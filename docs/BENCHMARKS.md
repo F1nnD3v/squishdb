@@ -54,7 +54,12 @@ Commit your changes first, run on an idle machine, and then run `update_charts.p
 
 The "Real workloads" workflow in GitHub Actions runs every preset on a separate Linux runner and keeps each report as an artifact for 90 days. Another runner measures the main benchmark twice, with the four commands of the [full comparison](#run-on-a-new-machine). The `main-benchmark` artifact has both runs and a description of the machine. Publish `run-1`, and use `run-2` only to see how much the times vary. To publish the results, start the workflow with `gh workflow run real-workloads.yml`, download the reports to `benchmarks/`, and run `update_charts.py` and `generate_social_assets.py`.
 
-GitHub picks the CPU of each runner, so two published runs can differ in the machine alone. In the published run at 03d243e, TPC-H ran on an Intel Xeon 6975P-C, after an AMD EPYC 7763 at fae3ed6. All engines were faster on it, but DuckDB gained more than SquishDB, and SquishDB beat it on 3 of 11 queries instead of 7. Control runs measured fae3ed6 and 03d243e in turns on the same runners, for the [presets](https://github.com/F1nnD3v/squishdb/actions/runs/53036769223) and the [main benchmark](https://github.com/F1nnD3v/squishdb/actions/runs/53036869624), and found the queries of both commits level. They did not get a Xeon 6975P-C, so they do not prove that the CPU is the cause.
+GitHub picks the CPU of each runner, so two published runs can differ in the machine alone. In the published run at 04f6ffa, all five presets and the main benchmark ran on other CPU models than at 03d243e. So [control runs](https://github.com/F1nnD3v/squishdb/actions/runs/53203534170) measured both commits in turns on the same runners, twice each for the presets and six times each for the main benchmark.
+
+- SquishDB needed about 4% less time over the 74 queries, by the geometric mean. DuckDB, which did not change, stayed level.
+- The gain comes from a few queries. ClickBench Q21, Q22, Q23 and Q24 took 19% to 42% less time, Q7 20%, the search for repository names in the GitHub events 14%, the text comparison on the taxi trips 12%, and TPC-H Q13 10%.
+- ClickBench Q35 took 8% longer, Q33 6%, Q20 5%, Q40 4%, and the full scan of the flights 4%. Differences this small can come from the build or from noise, so they do not prove a slowdown.
+- SquishDB beats DuckDB on 8 of 11 TPC-H queries in the published run, after 3 at 03d243e. The control runs found 6 wins for 03d243e and 6 or 7 for 04f6ffa, so most of that difference does not come from the code.
 
 | Preset | Data | Rows | Source and licence |
 |---|---|---:|---|
