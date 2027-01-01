@@ -1,6 +1,17 @@
 //! Measurement only. `keep`: large blocks never go back to the system. `trace`: counts large blocks per call site.
 use std::alloc::{GlobalAlloc, Layout, System};
 const MIN: usize = 32 << 10;
+const fn kib(s: Option<&str>, default: usize) -> usize {
+    let Some(s) = s else { return default };
+    let (b, mut n, mut i) = (s.as_bytes(), 0, 0);
+    while i < b.len() { n = n * 10 + (b[i] - b'0') as usize; i += 1; }
+    n << 10
+}
+/// Kept sizes and the cap, in KiB at build time.
+#[allow(dead_code)] const LOW: usize = kib(option_env!("KEEP_LOW"), MIN);
+#[allow(dead_code)] const HIGH: usize = kib(option_env!("KEEP_HIGH"), usize::MAX);
+#[allow(dead_code)] const CAP: usize = kib(option_env!("KEEP_CAP"), usize::MAX);
+#[allow(dead_code)] fn other(l: Layout) -> bool { l.size() < LOW || l.size() >= HIGH || l.align() > 16 }
 fn class(size: usize) -> (usize, usize) {
     let p = usize::BITS as usize - 1 - size.leading_zeros() as usize;
     let step = (1usize << p) / 8;
@@ -23,28 +34,31 @@ pub mod on {
     pub struct Keep;
     unsafe impl GlobalAlloc for Keep {
         unsafe fn alloc(&self, l: Layout) -> *mut u8 {
-            if l.size() < MIN || l.align() > 16 { return System.alloc(l); }
+            if other(l) { return System.alloc(l); }
             let (c, size) = class(l.size());
             let p = locked(|| { let p = LISTS[c]; if !p.is_null() { LISTS[c] = *(p as *mut *mut u8); } p });
             if !p.is_null() { KEPT.fetch_sub(size, Ordering::Relaxed); return p; }
             System.alloc(Layout::from_size_align_unchecked(size, l.align()))
         }
         unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
-            if l.size() < MIN || l.align() > 16 { return System.alloc_zeroed(l); }
+            if other(l) { return System.alloc_zeroed(l); }
             let p = self.alloc(l);
             if !p.is_null() { p.write_bytes(0, l.size()); }
             p
         }
         unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
-            if l.size() < MIN || l.align() > 16 { return System.dealloc(p, l); }
+            if other(l) { return System.dealloc(p, l); }
             let (c, size) = class(l.size());
-            KEPT.fetch_add(size, Ordering::Relaxed);
+            if KEPT.fetch_add(size, Ordering::Relaxed) + size > CAP {
+                KEPT.fetch_sub(size, Ordering::Relaxed);
+                return System.dealloc(p, Layout::from_size_align_unchecked(size, l.align()));
+            }
             locked(|| { *(p as *mut *mut u8) = LISTS[c]; LISTS[c] = p; });
         }
         unsafe fn realloc(&self, p: *mut u8, l: Layout, new: usize) -> *mut u8 {
-            if l.align() > 16 || l.size() < MIN && new < MIN { return System.realloc(p, l, new); }
-            if l.size() >= MIN && new >= MIN && class(l.size()).0 == class(new).0 { return p; }
             let nl = Layout::from_size_align_unchecked(new, l.align());
+            if other(l) && other(nl) { return System.realloc(p, l, new); }
+            if !other(l) && !other(nl) && class(l.size()).0 == class(new).0 { return p; }
             let q = self.alloc(nl);
             if !q.is_null() { std::ptr::copy_nonoverlapping(p, q, l.size().min(new)); self.dealloc(p, l); }
             q

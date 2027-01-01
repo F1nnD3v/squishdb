@@ -9,7 +9,7 @@ jobs:
   measure:
     strategy:
       fail-fast: false
-      matrix: { include: [{os: windows-latest, n: 1}, {os: windows-2022, n: 2}, {os: windows-latest, n: 3}, {os: ubuntu-latest, n: 4}, {os: macos-latest, n: 5}] }
+      matrix: { include: [{os: windows-latest, n: 1}, {os: windows-2022, n: 2}, {os: ubuntu-latest, n: 3}] }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     defaults: { run: { shell: bash } }
@@ -24,11 +24,12 @@ jobs:
       - name: Build
         run: |
           cargo test --release --locked --lib --target-dir t_test -- buffers encoding vector 2>&1 | grep -E "^error|test result|FAILED|panicked" -A6
-          for v in text keep base; do
-            [ $v = base ] && git checkout -q origin/main -- src/buffers.rs src/encoding.rs src/vector.rs src/aggregate.rs
-            [ $v = keep ] && f="--cfg keep" || f=""
+          for v in text keep big small cap16 cap64 base; do
+            unset KEEP_LOW KEEP_HIGH KEEP_CAP; f="--cfg keep"
+            case $v in base) git checkout -q origin/main -- src/buffers.rs src/encoding.rs src/vector.rs src/aggregate.rs; f="";; text) f="";;
+              big) export KEEP_LOW=512;; small) export KEEP_HIGH=512;; cap16) export KEEP_CAP=16384;; cap64) export KEEP_CAP=65536;; esac
             RUSTFLAGS="$f" cargo build --release --locked --target-dir t_$v 2>&1 | grep -E "^error|Finished" -A6
-            mkdir -p out/$v; for x in squishdb squishdb.exe libsquishdb.so libsquishdb.dylib squishdb.dll; do [ -f t_$v/release/$x ] && cp t_$v/release/$x out/$v/; done
+            mkdir -p out/$v; for x in squishdb squishdb.exe libsquishdb.so libsquishdb.dylib squishdb.dll; do [ -f t_$v/release/$x ] && cp t_$v/release/$x out/$v/; done; rm -rf t_$v
           done; cp -r out/base out/copy; ls -la out/*
       - name: Files
         run: python col/prep.py
