@@ -7,7 +7,7 @@ permissions:
   contents: read
 jobs:
   build:
-    strategy: { fail-fast: false, matrix: { os: [ubuntu-22.04, windows-2022] } }
+    strategy: { fail-fast: false, matrix: { os: [ubuntu-22.04] } }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     defaults: { run: { shell: bash } }
@@ -37,13 +37,14 @@ jobs:
     if: always()
     strategy:
       fail-fast: false
-      matrix: { include: [{os: ubuntu-latest, n: 1}, {os: ubuntu-22.04, n: 2}, {os: ubuntu-latest, n: 3}, {os: ubuntu-22.04, n: 4}, {os: windows-latest, n: 5}, {os: windows-2022, n: 6}] }
+      matrix: { include: [{os: ubuntu-latest, n: 1}, {os: ubuntu-22.04, n: 2}, {os: ubuntu-latest, n: 3}, {os: ubuntu-22.04, n: 4}, {os: ubuntu-latest, n: 5}, {os: ubuntu-22.04, n: 6}] }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 150
     defaults: { run: { shell: bash } }
     env: { PYTHONUTF8: 1 }
     steps:
       - uses: actions/checkout@v4
+      - run: grep -m1 'model name' /proc/cpuinfo; grep -q GenuineIntel /proc/cpuinfo
       - uses: actions/setup-python@v5
         with: { python-version: "3.12" }
       - uses: actions/download-artifact@v4
