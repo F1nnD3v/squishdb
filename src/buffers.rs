@@ -5,7 +5,7 @@
 
 use std::sync::Mutex;
 
-use crate::vector::ColumnVector;
+use crate::vector::{ColumnVector, TextBuffer};
 
 /// Smaller buffers go to the allocator, which keeps them. Debug builds also reuse the buffers of the
 /// small pages that tests have.
@@ -17,6 +17,7 @@ pub(crate) struct Lists {
     reals: Vec<Vec<f64>>,
     codes: Vec<Vec<u32>>,
     rows: Vec<Vec<usize>>,
+    texts: Vec<Vec<u8>>,
     bytes: usize,
 }
 
@@ -34,7 +35,7 @@ macro_rules! reuse {
         })*
     };
 }
-reuse!(i64: ints, f64: reals, u32: codes, usize: rows);
+reuse!(i64: ints, f64: reals, u32: codes, usize: rows, u8: texts);
 
 fn pop<T>(list: &mut Vec<Vec<T>>) -> Option<(Vec<T>, usize)> {
     let buffer = list.pop()?;
@@ -50,7 +51,7 @@ pub(crate) struct Buffers {
 
 /// Keeps nothing.
 pub(crate) static NO_BUFFERS: Buffers = Buffers {
-    lists: Mutex::new(Lists { ints: Vec::new(), reals: Vec::new(), codes: Vec::new(), rows: Vec::new(), bytes: 0 }),
+    lists: Mutex::new(Lists { ints: Vec::new(), reals: Vec::new(), codes: Vec::new(), rows: Vec::new(), texts: Vec::new(), bytes: 0 }),
     max_bytes: 0,
 };
 
@@ -91,9 +92,10 @@ impl Buffers {
         let mut same = std::mem::take(T::list(&mut lists));
         // Buffers of a type that no query needs any more must not fill the space.
         while lists.bytes + bytes > self.max_bytes {
-            let Lists { ints, reals, codes, rows, .. } = &mut *lists;
+            let Lists { ints, reals, codes, rows, texts, .. } = &mut *lists;
             let dropped = pop(ints).map(|b| b.1).or_else(|| pop(reals).map(|b| b.1));
             let dropped = dropped.or_else(|| pop(codes).map(|b| b.1)).or_else(|| pop(rows).map(|b| b.1));
+            let dropped = dropped.or_else(|| pop(texts).map(|b| b.1));
             let Some(dropped) = dropped else { break };
             lists.bytes -= dropped;
         }
@@ -104,13 +106,23 @@ impl Buffers {
         *T::list(&mut lists) = same;
     }
 
+    fn give_texts(&self, texts: TextBuffer) {
+        let (bytes, offsets) = texts.into_raw_parts();
+        self.give(bytes);
+        self.give(offsets);
+    }
+
     pub(crate) fn give_columns(&self, columns: impl IntoIterator<Item = Option<ColumnVector>>) {
         for column in columns.into_iter().flatten() {
             match column {
                 ColumnVector::Int64 { data, .. } => self.give(data),
                 ColumnVector::Float64 { data, .. } => self.give(data),
-                ColumnVector::DictText { codes, .. } => self.give(codes),
-                ColumnVector::Text { .. } | ColumnVector::Blob { .. } => {}
+                ColumnVector::DictText { dict, codes, .. } => {
+                    self.give(codes);
+                    self.give_texts(dict);
+                }
+                ColumnVector::Text { data, .. } => self.give_texts(data),
+                ColumnVector::Blob { .. } => {}
             }
         }
     }
@@ -128,7 +140,8 @@ mod tests {
         let bytes = sum(lists.ints.iter().map(Vec::capacity).collect(), 8)
             + sum(lists.reals.iter().map(Vec::capacity).collect(), 8)
             + sum(lists.codes.iter().map(Vec::capacity).collect(), 4)
-            + sum(lists.rows.iter().map(Vec::capacity).collect(), std::mem::size_of::<usize>());
+            + sum(lists.rows.iter().map(Vec::capacity).collect(), std::mem::size_of::<usize>())
+            + sum(lists.texts.iter().map(Vec::capacity).collect(), 1);
         assert_eq!(bytes, lists.bytes);
         assert!(bytes <= buffers.max_bytes);
         bytes

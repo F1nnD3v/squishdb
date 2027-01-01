@@ -119,6 +119,10 @@ impl TextBuffer {
         TextBuffer { data, offsets }
     }
 
+    pub(crate) fn into_raw_parts(self) -> (Vec<u8>, Vec<usize>) {
+        (self.data.into_bytes(), self.offsets)
+    }
+
     pub fn with_capacity(count: usize, bytes: usize) -> Self {
         let mut offsets = Vec::with_capacity(count + 1);
         offsets.push(0);

@@ -1329,8 +1329,8 @@ pub(crate) fn decode_column_with(
                             "Text dictionary length exceeds remaining bytes".into(),
                         ));
                     }
-                    let mut dict_bytes: Vec<u8> = Vec::with_capacity(dict_len.saturating_mul(8));
-                    let mut offsets: Vec<usize> = Vec::with_capacity(dict_len + 1);
+                    let mut dict_bytes: Vec<u8> = buffers.take(dict_len.saturating_mul(8));
+                    let mut offsets: Vec<usize> = buffers.take(dict_len + 1);
                     offsets.push(0);
                     let mut prev_start = 0usize;
                     let mut prev_len = 0usize;
@@ -1392,7 +1392,7 @@ pub(crate) fn decode_column_with(
                         })?;
                     }
                     let payload = read_slice(buf, pos, total_bytes)?;
-                    let mut offsets = Vec::with_capacity(row_count + 1);
+                    let mut offsets = buffers.take(row_count + 1);
                     offsets.push(0);
                     let mut cur = 0usize;
                     if let Some(ref bm) = valid_opt {
@@ -1409,17 +1409,19 @@ pub(crate) fn decode_column_with(
                             offsets.push(cur);
                         }
                     }
-                    let data_str = std::str::from_utf8(payload)
+                    let mut data = buffers.take(payload.len());
+                    data.extend_from_slice(payload);
+                    let data = String::from_utf8(data)
                         .map_err(|e| Error::Corruption(format!("Invalid UTF-8: {}", e)))?;
                     for &off in &offsets {
-                        if !data_str.is_char_boundary(off) {
+                        if !data.is_char_boundary(off) {
                             return Err(Error::Corruption(
                                 "Invalid UTF-8 boundary in RawSplit text column".into(),
                             ));
                         }
                     }
                     Ok(ColumnVector::Text {
-                        data: TextBuffer::from_raw_parts(data_str.to_owned(), offsets),
+                        data: TextBuffer::from_raw_parts(data, offsets),
                         valid: valid_opt,
                     })
                 }
