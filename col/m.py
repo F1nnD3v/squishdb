@@ -9,8 +9,8 @@ assert digest([a, b], free) == digest([b, a], free) and digest([a, b], fixed) !=
 assert digest([a, b], free) != digest([a, (2, 0.25 + 2**-54)], free) and digest([a, b], free) != digest([a, b, b], free)
 WIN, LINUX = os.name == "nt", sys.platform == "linux"
 KEEP = {"MALLOC_MMAP_THRESHOLD_": "1000000000", "MALLOC_TRIM_THRESHOLD_": "4000000000"}
-VAR = {"base": ("base", {}), "copy": ("copy", {}), **{v: (v, {}) for v in ("join",)}}
-ROUNDS, SAMPLES = 11, 8
+VAR = {"base": ("base", {}), "copy": ("copy", {}), **{v: (v, {}) for v in ("join", "first")}}
+ROUNDS, SAMPLES = 7, 8
 if sys.argv[1:2] == ["w"]:
     sys.path[:0] = ["benchmarks", "bindings/python"]; from latency import open_engine, own_peak_rss
     if WIN:

@@ -9,7 +9,7 @@ jobs:
   measure:
     strategy:
       fail-fast: false
-      matrix: { include: [{os: windows-latest, n: 1}, {os: windows-2022, n: 2}, {os: windows-latest, n: 3}, {os: ubuntu-latest, n: 4}, {os: ubuntu-22.04, n: 5}] }
+      matrix: { include: [{os: windows-latest, n: 1}, {os: windows-2022, n: 2}, {os: windows-latest, n: 3}] }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     defaults: { run: { shell: bash } }
@@ -23,7 +23,7 @@ jobs:
       - run: python -m pip install -q pyarrow==27.0.0 duckdb==2.0.1
       - name: Build
         run: |
-          for v in join base; do
+          for v in join first base; do
             f=""; d=${v%a}; [ $v = $d ] || f="-C llvm-args=-align-all-functions=6 -C llvm-args=-align-all-nofallthru-blocks=5"
             cp col/v/$d/*.rs src/
             RUSTFLAGS="$f" cargo build --release --locked --target-dir t_$v 2>&1 | grep -E "^error|Finished" -A6
