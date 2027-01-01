@@ -179,7 +179,8 @@ impl JoinScan {
         if !self.pages.iter().all(ints) {
             return None;
         }
-        let mut data = vec![0; self.len];
+        let mut data = self.buffers.take(self.len);
+        data.resize(self.len, 0);
         let mut valid = Vec::new();
         self.fill_key(db, at, &mut data, |key| match key {
             ColumnVector::Int64 { data, .. } => Some(data),
@@ -400,6 +401,38 @@ mod tests {
         let want: Vec<_> = rows.iter().map(|row| [hash_value(&row[0]), hash_value(&row[1])]).collect();
         assert!(rows.len() > 50 && hashes.contains(&[hash_value(&Value::Text("s9".into())), hash_value(&Value::Integer(99))]));
         assert_eq!(hashes, want);
+
+        drop(db);
+        for suffix in ["", "-wal", ".lock"] {
+            let _ = std::fs::remove_file(format!("{}{}", path.display(), suffix));
+        }
+    }
+
+    /// Every buffer that the scan took is there again, also if the join after it panics.
+    #[test]
+    fn a_dropped_scan_gives_its_buffers_back() {
+        let path = std::env::temp_dir().join(format!("squishdb_join_scan_buffers_{}.sqdb", std::process::id()));
+        const ROWS: usize = 4096;
+        let opts = DbOptions { page_rows: ROWS, ..DbOptions::default() };
+        let mut db = Database::open_with_options(&path, opts).unwrap();
+        db.execute("CREATE TABLE t (id INTEGER, n INTEGER)").unwrap();
+        let row = |i: i64| vec![Value::Integer(i * 7919 % 10_007), Value::Integer(i % 5)];
+        db.bulk_insert("t", (0..ROWS as i64).map(row).collect()).unwrap();
+        db.execute("DELETE FROM t WHERE id = 0").unwrap();
+
+        let schema = db.table_schema("t").unwrap().clone();
+        let scan = JoinScan::new(&db, &schema, "t", None, &[0, 1], vec![0]).unwrap().unwrap();
+        let Some(ColumnVector::Int64 { data, .. }) = &scan.pages[0].keys[0] else { panic!("no key") };
+        let (key, slots) = (data.as_ptr(), scan.pages[0].slots.as_ref().unwrap().as_ptr());
+        let join = std::panic::AssertUnwindSafe(move || {
+            let _scan = scan;
+            panic!("the join fails")
+        });
+        assert!(std::panic::catch_unwind(join).is_err());
+        let ints: Vec<Vec<i64>> = (0..4).map(|_| db.cache.buffers.take(ROWS)).collect();
+        let rows: Vec<Vec<usize>> = (0..4).map(|_| db.cache.buffers.take(ROWS)).collect();
+        assert!(ints.iter().any(|b| b.as_ptr() == key) && rows.iter().any(|b| b.as_ptr() == slots));
+        assert!(ints.iter().all(Vec::is_empty) && rows.iter().all(Vec::is_empty));
 
         drop(db);
         for suffix in ["", "-wal", ".lock"] {
