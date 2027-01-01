@@ -4366,12 +4366,30 @@ fn cast_value(v: Value, target_type: ColumnType) -> Value {
 
 /// Position after the first match of `part` in `text`, ignoring the case of ASCII letters.
 fn find_ascii_case(text: &[u8], part: &[u8]) -> Option<usize> {
-    let Some(&first) = part.first() else {
+    let (Some(&first), Some(&last)) = (part.first(), part.last()) else {
         return Some(0);
     };
-    text.windows(part.len())
-        .position(|w| (w[0] ^ first) & !0x20 == 0 && w.eq_ignore_ascii_case(part))
-        .map(|i| i + part.len())
+    let find = |from: usize, to: usize| {
+        text[from..to]
+            .windows(part.len())
+            .position(|w| (w[0] ^ first) & !0x20 == 0 && w.eq_ignore_ascii_case(part))
+            .map(|i| from + i + part.len())
+    };
+    // Looks for the first and the last byte at 16 places per round. A loop over one place took up
+    // to 26% longer if it crossed a cache line (#269).
+    let ends = text.get(part.len() - 1..)?;
+    let mut from = 0;
+    for (starts, ends) in text.chunks_exact(16).zip(ends.chunks_exact(16)) {
+        let near = |any, (&a, &b): (&u8, &u8)| any | (((a ^ first) | (b ^ last)) & !0x20 == 0);
+        if starts.iter().zip(ends).fold(false, near) {
+            let found = find(from, from + 15 + part.len());
+            if found.is_some() {
+                return found;
+            }
+        }
+        from += 16;
+    }
+    find(from, text.len())
 }
 
 pub(crate) fn sql_like(text: &str, pattern: &str) -> bool {
@@ -8196,6 +8214,49 @@ fn execute_statement_inner(db: &mut Database, stmt: Statement) -> Result<QueryRe
                 }),
                 _ => Err(Error::Sql(format!("Unknown PRAGMA '{}'", key))),
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn like_finds_a_part_at_every_place_of_a_block() {
+        let plain = |text: &[u8], part: &[u8]| {
+            (part.len()..=text.len()).find(|&end| text[end - part.len()..end].eq_ignore_ascii_case(part))
+        };
+        // '@' and '`', '[' and '{' differ in the bit of the case, and are no letters.
+        let parts = ["", "k", "@", "Kq", "k[z", "ß", "日K", "kilobyteskilobytes", "kilobytes-kilobytes-kilobytes-KQ"];
+        for part in parts {
+            let middle = part.len() / 2;
+            let (upper, lower) = (part.to_ascii_uppercase(), part.to_ascii_lowercase());
+            let case_bit: Vec<u8> = part.bytes().map(|b| b ^ 0x20).collect();
+            // Right at both ends and wrong between them.
+            let mut wrong = part.as_bytes().to_vec();
+            if part.len() > 2 {
+                wrong[middle] = b'~';
+            }
+            for len in [0, 1, 15, 16, 17, 31, 32, 33, 50] {
+                for fill in ["x", "K", "é"] {
+                    let text = &fill.repeat(len).into_bytes()[..len];
+                    assert_eq!(find_ascii_case(text, part.as_bytes()), plain(text, part.as_bytes()), "{part:?} in {len} {fill:?}");
+                    for at in 0..(len + 1).saturating_sub(part.len()) {
+                        for put in [upper.as_bytes(), lower.as_bytes(), &case_bit, &wrong] {
+                            let mut text = text.to_vec();
+                            text[at..at + put.len()].copy_from_slice(put);
+                            let found = find_ascii_case(&text, part.as_bytes());
+                            assert_eq!(found, plain(&text, part.as_bytes()), "{put:?} at {at} of {len} {fill:?}");
+                        }
+                    }
+                }
+            }
+        }
+        for at in 0..40 {
+            let text = format!("{}日本KILO{}", "é".repeat(at), "ü".repeat(40 - at));
+            assert!(sql_like(&text, "%本kilo%") && sql_like(&text, "%é%kilo%ü%") == (at > 0), "{text}");
+            assert!(!sql_like(&text, "%kilo%本%") && !sql_like(&text, "%É%"), "{text}");
         }
     }
 }
