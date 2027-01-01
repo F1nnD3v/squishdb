@@ -155,6 +155,25 @@ The checks against SQLite run outside the timed regions. The timed runs only cou
 
 Percentiles use linear interpolation between order statistics, which is Hyndman-Fan type 7 and `statistics.quantiles(method="inclusive")` in Python. A percentile needs at least 10 expected samples above it, so p95 needs 200 samples and p99 needs 1,000. With fewer samples the report has `null` and the README has `n/a`. A full run has 1,000 lookups and 200 `GROUP BY` queries per engine. The samples of all rounds count together.
 
+## Place of the code
+
+A change can make a query faster or slower that does not use the changed code, because it moves the functions in the library. A loop of 20 to 32 bytes is slower on some CPUs if it crosses the border between two cache lines.
+
+[A test](https://github.com/F1nnD3v/squishdb/issues/269) linked the same code in 9 orders and measured the 74 queries of the presets on six machines. The median query moved by 2.5 to 5.6%, and the worst query on each machine by 13 to 51%. The total of the 74 queries stayed within 1.5%. So with one build per version:
+
+- Trust a change of the total above about 1.5%.
+- Do not trust a change of a single short query below about 10%. On some CPUs even more is not enough.
+
+To judge one query, build the old and the new version in several random orders. Compare the medians and the slowest orders. Measure all builds in turns on the same machine and the same file. On Linux, the linker that comes with Rust 1.90 or newer can change the order:
+
+```bash
+for seed in 1 2 3 4 5 6 7 8; do
+  RUSTFLAGS="-C link-arg=-Wl,--shuffle-sections=.text*=$seed" cargo build --release --target-dir target/order-$seed
+done
+```
+
+`SQUISHDB_LIB_PATH` tells the Python binding which library to load.
+
 ## Report format
 
 `v2_results.json` has these sections:
