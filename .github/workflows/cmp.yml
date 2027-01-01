@@ -1,0 +1,30 @@
+name: Compare
+on:
+  push:
+    branches: [bench/query-memory]
+    paths: [col/cmp.txt]
+permissions:
+  contents: read
+jobs:
+  compare:
+    strategy:
+      fail-fast: false
+      matrix: { os: [ubuntu-latest, windows-latest, macos-latest] }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    defaults: { run: { shell: bash } }
+    env: { PYTHONUTF8: 1, CARGO_INCREMENTAL: 0 }
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build
+        run: |
+          rustc -V; rm -rf src; git checkout -q origin/main -- src Cargo.toml Cargo.lock
+          for v in old first new old2; do
+            cp col/c/${v%2}/join_scan.rs src/; rm -rf t
+            cargo build --release --locked --target-dir t 2>&1 | grep -E "^error|^warning|Finished" -A6
+            mkdir -p out/$v; for x in squishdb squishdb.exe libsquishdb.so libsquishdb.dylib squishdb.dll; do [ -f t/release/$x ] && cp t/release/$x out/$v/; done; true
+          done; sha256sum out/*/* || shasum -a 256 out/*/*
+      - name: Compare
+        run: python3 col/cmp.py || python col/cmp.py
