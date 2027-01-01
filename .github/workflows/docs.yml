@@ -1,4 +1,4 @@
-name: Docs command
+name: Old Rust
 on:
   push:
     branches: [bench/layout]
@@ -6,18 +6,11 @@ on:
 permissions:
   contents: read
 jobs:
-  docs:
+  old:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    strategy: { fail-fast: false, matrix: { ref: [main, perf/min-max-blocks, perf/like-blocks, perf/dictionary-check-blocks] } }
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - run: |
-          for seed in 1 2; do
-            RUSTFLAGS="-C link-arg=-Wl,--shuffle-sections=.text*=$seed" cargo build --release --target-dir target/order-$seed 2>&1 | tail -1
-          done
-          for s in 1 2; do nm target/order-$s/release/libsquishdb.so | grep -E "8sql_like|18update_batch_range"; done
-          python3 - <<'P'
-          import ctypes
-          for s in 1, 2: print(ctypes.CDLL(f"target/order-{s}/release/libsquishdb.so").squishdb_open)
-          P
+        with: { ref: "${{ matrix.ref }}" }
+      - run: rustup toolchain install 1.75 --profile minimal; cargo +1.75 check --lib 2>&1 | tail -15; exit ${PIPESTATUS[0]}
