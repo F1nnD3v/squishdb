@@ -1,2 +1,2 @@
-clickbench/Q21
-clickbench/Q22
+nyc-taxi/text equality on store_and_fwd_flag
+flights/text equality on dest
