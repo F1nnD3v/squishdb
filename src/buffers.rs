@@ -65,13 +65,17 @@ impl Buffers {
         let bytes = len.saturating_mul(std::mem::size_of::<T>());
         if (MIN_BYTES..=self.max_bytes).contains(&bytes) {
             let mut lists = self.lists.lock().unwrap_or_else(|e| e.into_inner());
-            // The smallest one that is large enough, so columns of other sizes keep theirs.
+            // The smallest one that is large enough, so columns of other sizes keep theirs. If there
+            // is none, the smallest one makes room for a larger one.
             let list = T::list(&mut lists);
             let fits = (0..list.len()).filter(|&i| list[i].capacity() >= len);
-            if let Some(i) = fits.min_by_key(|&i| (list[i].capacity(), std::cmp::Reverse(i))) {
+            let best = fits.min_by_key(|&i| (list[i].capacity(), std::cmp::Reverse(i)));
+            if let Some(i) = best.or_else(|| (0..list.len()).min_by_key(|&i| list[i].capacity())) {
                 let buffer = list.remove(i);
                 lists.bytes -= buffer.capacity() * std::mem::size_of::<T>();
-                return buffer;
+                if best.is_some() {
+                    return buffer;
+                }
             }
         }
         Vec::with_capacity(len)
