@@ -4,9 +4,10 @@
 //! planner. The other columns are then read for the rows whose key has a partner on the other side.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use crate::aggregate::Plan;
+use crate::buffers::Buffers;
 use crate::index::hash_value;
 use crate::join_columns::{concat, gather};
 use crate::memory::{value_rows_bytes, Held};
@@ -49,7 +50,25 @@ pub(crate) struct JoinScan {
     hot: Vec<Vec<Value>>,
     pub(crate) len: usize,
     pub(crate) metrics: ScanMetrics,
+    buffers: Arc<Buffers>,
     _held: Held,
+}
+
+/// Whether the next query reads its pages into the buffers of a scan. On Windows that makes TPC-H 13%
+/// faster. The allocator of Linux keeps the memory itself, and there Q5 got 20% slower.
+/// Debug builds do it too, so that the tests cover it on every system.
+const GIVE_BACK: bool = cfg!(any(windows, debug_assertions));
+
+impl Drop for JoinScan {
+    fn drop(&mut self) {
+        if !GIVE_BACK {
+            return;
+        }
+        for page in &mut self.pages {
+            self.buffers.give_columns(std::mem::take(&mut page.keys));
+            self.buffers.give(page.slots.take().unwrap_or_default());
+        }
+    }
 }
 
 /// Hash table of the other side, and the position in `JoinScan::kept` of each part of its key.
@@ -145,7 +164,8 @@ impl JoinScan {
         held.add(&what, || value_rows_bytes(&hot))?;
         len += hot.len();
         let (schema, kept) = (schema.clone(), kept.to_vec());
-        Ok(Some(JoinScan { schema, kept, keys, pages, hot, len, metrics, _held: held }))
+        let buffers = Arc::clone(&db.cache.buffers);
+        Ok(Some(JoinScan { schema, kept, keys, pages, hot, len, metrics, buffers, _held: held }))
     }
 
     /// Hash of a join key in row `row` of the kept rows, or `None` for NULL.
@@ -276,7 +296,7 @@ impl JoinScan {
     /// The kept rows in scan order. With `partners`, rows without a partner may be missing. With
     /// `next` too, so may rows that the next join removes, and the second result counts their pairs.
     pub(crate) fn rows(
-        self,
+        mut self,
         db: &Database,
         partners: Option<Partners>,
         next: Option<NextKeys>,
@@ -359,7 +379,7 @@ impl JoinScan {
             rows.extend(part.0);
             skipped += part.1;
         }
-        rows.extend(self.hot);
+        rows.extend(std::mem::take(&mut self.hot));
         Ok((rows, skipped))
     }
 }
@@ -387,6 +407,40 @@ mod tests {
         let want: Vec<_> = rows.iter().map(|row| [hash_value(&row[0]), hash_value(&row[1])]).collect();
         assert!(rows.len() > 50 && hashes.contains(&[hash_value(&Value::Text("s9".into())), hash_value(&Value::Integer(99))]));
         assert_eq!(hashes, want);
+
+        drop(db);
+        for suffix in ["", "-wal", ".lock"] {
+            let _ = std::fs::remove_file(format!("{}{}", path.display(), suffix));
+        }
+    }
+
+    /// Every buffer that the scan took is there again, also if the join after it panics.
+    #[test]
+    fn a_dropped_scan_gives_its_buffers_back() {
+        let path = std::env::temp_dir().join(format!("squishdb_join_scan_buffers_{}.sqdb", std::process::id()));
+        const ROWS: usize = 4096;
+        let opts = DbOptions { page_rows: ROWS, ..DbOptions::default() };
+        let mut db = Database::open_with_options(&path, opts).unwrap();
+        db.execute("CREATE TABLE t (id INTEGER, n INTEGER)").unwrap();
+        let row = |i: i64| vec![Value::Integer(i * 7919 % 10_007), Value::Integer(i % 5)];
+        db.bulk_insert("t", (0..ROWS as i64).map(row).collect()).unwrap();
+        db.execute("DELETE FROM t WHERE id = 0").unwrap();
+
+        let schema = db.table_schema("t").unwrap().clone();
+        let scan = JoinScan::new(&db, &schema, "t", None, &[0, 1], vec![0]).unwrap().unwrap();
+        let Some(ColumnVector::Int64 { data, .. }) = &scan.pages[0].keys[0] else { panic!("no key") };
+        let (key, slots) = (data.as_ptr(), scan.pages[0].slots.as_ref().unwrap().as_ptr());
+        let join = std::panic::AssertUnwindSafe(move || {
+            let _scan = scan;
+            panic!("the join fails")
+        });
+        assert!(std::panic::catch_unwind(join).is_err());
+        let ints: Vec<Vec<i64>> = (0..4).map(|_| db.cache.buffers.take(ROWS)).collect();
+        let rows: Vec<Vec<usize>> = (0..4).map(|_| db.cache.buffers.take(ROWS)).collect();
+        if GIVE_BACK {
+            assert!(ints.iter().any(|b| b.as_ptr() == key) && rows.iter().any(|b| b.as_ptr() == slots));
+        }
+        assert!(ints.iter().all(Vec::is_empty) && rows.iter().all(Vec::is_empty));
 
         drop(db);
         for suffix in ["", "-wal", ".lock"] {

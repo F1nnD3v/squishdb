@@ -540,3 +540,30 @@ fn a_left_join_does_not_fail_on_rows_that_where_removes() {
         ON w.k = b.k AND b.big * 2 > 0 WHERE w.id = 2";
     assert_eq!(format!("{:?}", run(&mut db, cte).unwrap().1), "[[Integer(2), Integer(5)]]");
 }
+
+/// A join reads its pages into buffers of the joins before it, also of one that failed.
+#[test]
+fn earlier_joins_do_not_change_a_join() {
+    let queries = [
+        "SELECT SUM(a.k), COUNT(a.id), MAX(a.name) FROM {a} JOIN {b} ON a.id = b.id",
+        "SELECT b.v, COUNT(*), SUM(a.v) FROM {a} JOIN {b} ON a.k = b.k WHERE a.id > 20 GROUP BY b.v",
+        "SELECT SUM(a.id), SUM(a.id + 9223372036854775807) FROM {a} JOIN {b} ON a.id = b.id",
+        "SELECT COUNT(*), COUNT(b.only_b) FROM {a} JOIN {b} ON a.id = b.id AND a.k = b.k JOIN {c} ON a.k = c.k",
+        "SELECT a.k, MIN(a.id), MAX(b.wide) FROM {a} LEFT JOIN {b} ON a.id = b.id WHERE a.id < 90 GROUP BY a.k",
+    ];
+    std::thread::scope(|scope| {
+        for thread in 0..3 {
+            scope.spawn(move || {
+                let (mut db, _file) = open(&format!("earlier_{thread}"));
+                tables(&mut db);
+                for round in 0..8 {
+                    let at = (round * (thread + 2) + round / 5) % queries.len();
+                    for query in [queries[at], queries[(at + 2) % queries.len()], queries[at]] {
+                        let fails = query.contains("9223372036854775807");
+                        assert_eq!(check(&mut db, query).is_none(), fails, "{query}");
+                    }
+                }
+            });
+        }
+    });
+}
