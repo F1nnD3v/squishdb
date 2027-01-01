@@ -4,10 +4,9 @@
 //! planner. The other columns are then read for the rows whose key has a partner on the other side.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
 use crate::aggregate::Plan;
-use crate::buffers::Buffers;
 use crate::index::hash_value;
 use crate::join_columns::{concat, gather};
 use crate::memory::{value_rows_bytes, Held};
@@ -45,25 +44,38 @@ pub(crate) struct JoinScan {
     kept: Vec<usize>,
     /// Positions in `kept` of the join keys.
     keys: Vec<usize>,
-    pages: Vec<KeptPage>,
+    pages: KeptPages,
     /// Buffered rows that the filter keeps, with the columns of `kept`.
     hot: Vec<Vec<Value>>,
     pub(crate) len: usize,
     pub(crate) metrics: ScanMetrics,
-    buffers: Arc<Buffers>,
     _held: Held,
 }
 
-/// Whether the next query reads its pages into the buffers of a scan. On Windows that makes TPC-H 13%
-/// faster. The allocator of Linux keeps the memory itself, and there Q5 got 20% slower.
-/// Debug builds do it too, so that the tests cover it on every system.
-const GIVE_BACK: bool = cfg!(any(windows, debug_assertions));
+#[cfg(not(any(windows, debug_assertions)))]
+type KeptPages = Vec<KeptPage>;
 
-impl Drop for JoinScan {
+/// Pages whose buffers the next query uses again. On Windows that makes TPC-H 13% faster. The
+/// allocator of Linux keeps the memory itself, and there Q5 got 20% slower.
+/// Debug builds do it too, so that the tests cover it on every system.
+#[cfg(any(windows, debug_assertions))]
+struct KeptPages {
+    pages: Vec<KeptPage>,
+    buffers: std::sync::Arc<crate::buffers::Buffers>,
+}
+
+#[cfg(any(windows, debug_assertions))]
+impl std::ops::Deref for KeptPages {
+    type Target = [KeptPage];
+
+    fn deref(&self) -> &[KeptPage] {
+        &self.pages
+    }
+}
+
+#[cfg(any(windows, debug_assertions))]
+impl Drop for KeptPages {
     fn drop(&mut self) {
-        if !GIVE_BACK {
-            return;
-        }
         for page in &mut self.pages {
             self.buffers.give_columns(std::mem::take(&mut page.keys));
             self.buffers.give(page.slots.take().unwrap_or_default());
@@ -164,8 +176,9 @@ impl JoinScan {
         held.add(&what, || value_rows_bytes(&hot))?;
         len += hot.len();
         let (schema, kept) = (schema.clone(), kept.to_vec());
-        let buffers = Arc::clone(&db.cache.buffers);
-        Ok(Some(JoinScan { schema, kept, keys, pages, hot, len, metrics, buffers, _held: held }))
+        #[cfg(any(windows, debug_assertions))]
+        let pages = KeptPages { pages, buffers: db.cache.buffers.clone() };
+        Ok(Some(JoinScan { schema, kept, keys, pages, hot, len, metrics, _held: held }))
     }
 
     /// Hash of a join key in row `row` of the kept rows, or `None` for NULL.
@@ -219,7 +232,7 @@ impl JoinScan {
         of_page: impl Fn(&ColumnVector) -> Option<&[T]> + Sync,
     ) {
         let mut parts = Vec::with_capacity(self.pages.len());
-        for page in &self.pages {
+        for page in self.pages.iter() {
             let (part, rest) = values.split_at_mut(page.len);
             parts.push((page, Mutex::new(part)));
             values = rest;
@@ -249,7 +262,7 @@ impl JoinScan {
         let largest = || self.pages.iter().map(|p| page_bytes(&p.page)).max().unwrap_or(0);
         let mut used = Vec::new();
         let mut left = rows;
-        for page in &self.pages {
+        for page in self.pages.iter() {
             let end = left.partition_point(|&row| row < page.before + page.len);
             if end > 0 {
                 used.push((page, &left[..end]));
@@ -296,7 +309,7 @@ impl JoinScan {
     /// The kept rows in scan order. With `partners`, rows without a partner may be missing. With
     /// `next` too, so may rows that the next join removes, and the second result counts their pairs.
     pub(crate) fn rows(
-        mut self,
+        self,
         db: &Database,
         partners: Option<Partners>,
         next: Option<NextKeys>,
@@ -379,7 +392,7 @@ impl JoinScan {
             rows.extend(part.0);
             skipped += part.1;
         }
-        rows.extend(std::mem::take(&mut self.hot));
+        rows.extend(self.hot);
         Ok((rows, skipped))
     }
 }
@@ -437,7 +450,7 @@ mod tests {
         assert!(std::panic::catch_unwind(join).is_err());
         let ints: Vec<Vec<i64>> = (0..4).map(|_| db.cache.buffers.take(ROWS)).collect();
         let rows: Vec<Vec<usize>> = (0..4).map(|_| db.cache.buffers.take(ROWS)).collect();
-        if GIVE_BACK {
+        if cfg!(any(windows, debug_assertions)) {
             assert!(ints.iter().any(|b| b.as_ptr() == key) && rows.iter().any(|b| b.as_ptr() == slots));
         }
         assert!(ints.iter().all(Vec::is_empty) && rows.iter().all(Vec::is_empty));
