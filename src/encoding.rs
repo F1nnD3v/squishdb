@@ -1367,7 +1367,9 @@ pub(crate) fn decode_column_with(
                     let dict = TextBuffer::from_raw_parts(dict_str, offsets);
                     let code = |v| u32::try_from(v).unwrap_or(u32::MAX);
                     let mut codes = decode_ints(buf, pos, non_null, buffers, false, code)?;
-                    if codes.iter().any(|&code| code as usize >= dict_len) {
+                    // The largest code alone decides. A loop that stops at the first wrong one took up
+                    // to twice as long if it crossed a cache line (#269).
+                    if codes.iter().fold(0, |max: u32, &code| max.max(code)) as usize >= dict_len {
                         return Err(Error::Corruption("Dict idx out of bounds".into()));
                     }
                     if let Some(bm) = &valid_opt {
@@ -1854,5 +1856,30 @@ mod tests {
         *stream.last_mut().unwrap() = 0xff;
         let error = decode_column_with(ColumnType::Text, &stream, &mut 0, n, &buffers).err().expect("a wrong index");
         assert!(error.to_string().contains("Dict idx out of bounds"), "{error}");
+    }
+
+    #[test]
+    fn a_wrong_dictionary_index_is_an_error_at_every_row() {
+        let decode = |codes: &[i64]| {
+            // Every row has a value, front-coded dictionary, the three texts "a", "b" and "c".
+            let mut stream = vec![0, 1, 3, 0, 1, b'a', 0, 1, b'b', 0, 1, b'c'];
+            encode_i64_stream(codes, &mut stream);
+            decode_column_vector(ColumnType::Text, &stream, &mut 0, codes.len())
+        };
+        for len in [1, 2, 7, 8, 9, 15, 16, 17, 31, 32, 33, 50] {
+            let right: Vec<i64> = (0..len).map(|i| i * 7 % 3).collect();
+            let column = decode(&right).unwrap();
+            for (row, &code) in right.iter().enumerate() {
+                assert!(matches!(column.get_value(row), Value::Text(t) if t == ["a", "b", "c"][code as usize]), "row {row}");
+            }
+            for at in 0..right.len() {
+                for wrong in [3, 4, u32::MAX as i64, 1 << 32, 1 << 40, i64::MAX, -1, i64::MIN] {
+                    let mut codes = right.clone();
+                    codes[at] = wrong;
+                    let error = decode(&codes).err().expect("a wrong index").to_string();
+                    assert!(error.contains("Dict idx out of bounds"), "{wrong} at {at} of {len}: {error}");
+                }
+            }
+        }
     }
 }
