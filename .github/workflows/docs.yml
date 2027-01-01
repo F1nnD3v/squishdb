@@ -13,4 +13,4 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with: { ref: "${{ matrix.ref }}" }
-      - run: rustup toolchain install 1.75 --profile minimal; cargo +1.75 check --lib 2>&1 | tail -15; exit ${PIPESTATUS[0]}
+      - run: rustup toolchain install 1.75 --profile minimal; rm Cargo.lock; cargo +1.75 check --lib 2>&1 | tail -15; exit ${PIPESTATUS[0]}
