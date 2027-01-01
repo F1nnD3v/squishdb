@@ -54,9 +54,16 @@ pub(crate) struct JoinScan {
     _held: Held,
 }
 
-/// The next query reads its pages into the same buffers.
+/// Whether the next query reads its pages into the buffers of a scan. On Windows that makes TPC-H 13%
+/// faster. The allocator of Linux keeps the memory itself, and there Q5 got 20% slower.
+/// Debug builds do it too, so that the tests cover it on every system.
+const GIVE_BACK: bool = cfg!(any(windows, debug_assertions));
+
 impl Drop for JoinScan {
     fn drop(&mut self) {
+        if !GIVE_BACK {
+            return;
+        }
         for page in &mut self.pages {
             self.buffers.give_columns(std::mem::take(&mut page.keys));
             self.buffers.give(page.slots.take().unwrap_or_default());
@@ -179,8 +186,7 @@ impl JoinScan {
         if !self.pages.iter().all(ints) {
             return None;
         }
-        let mut data = self.buffers.take(self.len);
-        data.resize(self.len, 0);
+        let mut data = vec![0; self.len];
         let mut valid = Vec::new();
         self.fill_key(db, at, &mut data, |key| match key {
             ColumnVector::Int64 { data, .. } => Some(data),
@@ -431,7 +437,9 @@ mod tests {
         assert!(std::panic::catch_unwind(join).is_err());
         let ints: Vec<Vec<i64>> = (0..4).map(|_| db.cache.buffers.take(ROWS)).collect();
         let rows: Vec<Vec<usize>> = (0..4).map(|_| db.cache.buffers.take(ROWS)).collect();
-        assert!(ints.iter().any(|b| b.as_ptr() == key) && rows.iter().any(|b| b.as_ptr() == slots));
+        if GIVE_BACK {
+            assert!(ints.iter().any(|b| b.as_ptr() == key) && rows.iter().any(|b| b.as_ptr() == slots));
+        }
         assert!(ints.iter().all(Vec::is_empty) && rows.iter().all(Vec::is_empty));
 
         drop(db);

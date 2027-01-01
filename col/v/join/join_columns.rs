@@ -404,7 +404,6 @@ pub(crate) fn try_join_aggregate(
             let (own, rest) = needed.split_at(side.columns.len());
             needed = rest;
             if !own.contains(&true) {
-                db.cache.buffers.give_columns(std::mem::take(keys));
                 columns.extend(own.iter().map(|_| None));
                 numbers.push(Vec::new());
                 continue;
@@ -576,16 +575,10 @@ fn side_columns(
     let mut columns: Vec<Option<ColumnVector>> = side.columns.iter().map(|_| None).collect();
     let mut rest = needed.to_vec();
     for (c, key) in keys.iter_mut().enumerate() {
-        let Some(key) = key.take() else { continue };
-        if needed[c] {
+        if let Some(key) = key.take().filter(|_| needed[c]) {
             rest[c] = false;
-            if rows.len() == key.len() {
-                columns[c] = Some(key);
-                continue;
-            }
-            columns[c] = Some(gather(&key, rows.iter().copied(), &db.cache.buffers));
+            columns[c] = Some(if rows.len() == key.len() { key } else { gather(&key, rows.iter().copied(), &db.cache.buffers) });
         }
-        db.cache.buffers.give_columns([Some(key)]);
     }
     let read = match side.input {
         _ if !rest.contains(&true) => return Ok(columns),
