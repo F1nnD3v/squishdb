@@ -23,11 +23,11 @@ jobs:
       - run: python -m pip install -q pyarrow==27.0.0 duckdb==2.0.1
       - name: Build
         run: |
-          cargo test --release --locked --lib --target-dir t_test -- buffers encoding vector 2>&1 | grep -E "^error|test result|FAILED|panicked" -A6
-          for v in text keep big small cap16 cap64 base; do
-            unset KEEP_LOW KEEP_HIGH KEEP_CAP; f="--cfg keep"
-            case $v in base) git checkout -q origin/main -- src/buffers.rs src/encoding.rs src/vector.rs src/aggregate.rs; f="";; text) f="";;
-              big) export KEEP_LOW=512;; small) export KEEP_HIGH=512;; cap16) export KEEP_CAP=16384;; cap64) export KEEP_CAP=65536;; esac
+          cp col/v/maps/*.rs src/; cargo test --release --locked --lib --target-dir t_test 2>&1 | grep -E "^error|test result|FAILED|panicked" -A12
+          for v in maps join split cap16 base; do
+            unset KEEP_CAP; f=""; d=$v
+            [ $v = cap16 ] && export KEEP_CAP=16384 f="--cfg keep" d=base
+            cp col/v/$d/*.rs src/
             RUSTFLAGS="$f" cargo build --release --locked --target-dir t_$v 2>&1 | grep -E "^error|Finished" -A6
             mkdir -p out/$v; for x in squishdb squishdb.exe libsquishdb.so libsquishdb.dylib squishdb.dll; do [ -f t_$v/release/$x ] && cp t_$v/release/$x out/$v/; done; rm -rf t_$v
           done; cp -r out/base out/copy; ls -la out/*
