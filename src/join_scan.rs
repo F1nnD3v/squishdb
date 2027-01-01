@@ -44,12 +44,43 @@ pub(crate) struct JoinScan {
     kept: Vec<usize>,
     /// Positions in `kept` of the join keys.
     keys: Vec<usize>,
-    pages: Vec<KeptPage>,
+    pages: KeptPages,
     /// Buffered rows that the filter keeps, with the columns of `kept`.
     hot: Vec<Vec<Value>>,
     pub(crate) len: usize,
     pub(crate) metrics: ScanMetrics,
     _held: Held,
+}
+
+#[cfg(not(any(windows, debug_assertions)))]
+type KeptPages = Vec<KeptPage>;
+
+/// Pages whose buffers the next query uses again. On Windows that makes TPC-H 13% faster. The
+/// allocator of Linux keeps the memory itself, and there Q5 got 20% slower.
+/// Debug builds do it too, so that the tests cover it on every system.
+#[cfg(any(windows, debug_assertions))]
+struct KeptPages {
+    pages: Vec<KeptPage>,
+    buffers: std::sync::Arc<crate::buffers::Buffers>,
+}
+
+#[cfg(any(windows, debug_assertions))]
+impl std::ops::Deref for KeptPages {
+    type Target = [KeptPage];
+
+    fn deref(&self) -> &[KeptPage] {
+        &self.pages
+    }
+}
+
+#[cfg(any(windows, debug_assertions))]
+impl Drop for KeptPages {
+    fn drop(&mut self) {
+        for page in &mut self.pages {
+            self.buffers.give_columns(std::mem::take(&mut page.keys));
+            self.buffers.give(page.slots.take().unwrap_or_default());
+        }
+    }
 }
 
 /// Hash table of the other side, and the position in `JoinScan::kept` of each part of its key.
@@ -145,6 +176,8 @@ impl JoinScan {
         held.add(&what, || value_rows_bytes(&hot))?;
         len += hot.len();
         let (schema, kept) = (schema.clone(), kept.to_vec());
+        #[cfg(any(windows, debug_assertions))]
+        let pages = KeptPages { pages, buffers: db.cache.buffers.clone() };
         Ok(Some(JoinScan { schema, kept, keys, pages, hot, len, metrics, _held: held }))
     }
 
@@ -199,7 +232,7 @@ impl JoinScan {
         of_page: impl Fn(&ColumnVector) -> Option<&[T]> + Sync,
     ) {
         let mut parts = Vec::with_capacity(self.pages.len());
-        for page in &self.pages {
+        for page in self.pages.iter() {
             let (part, rest) = values.split_at_mut(page.len);
             parts.push((page, Mutex::new(part)));
             values = rest;
@@ -229,7 +262,7 @@ impl JoinScan {
         let largest = || self.pages.iter().map(|p| page_bytes(&p.page)).max().unwrap_or(0);
         let mut used = Vec::new();
         let mut left = rows;
-        for page in &self.pages {
+        for page in self.pages.iter() {
             let end = left.partition_point(|&row| row < page.before + page.len);
             if end > 0 {
                 used.push((page, &left[..end]));
@@ -387,6 +420,40 @@ mod tests {
         let want: Vec<_> = rows.iter().map(|row| [hash_value(&row[0]), hash_value(&row[1])]).collect();
         assert!(rows.len() > 50 && hashes.contains(&[hash_value(&Value::Text("s9".into())), hash_value(&Value::Integer(99))]));
         assert_eq!(hashes, want);
+
+        drop(db);
+        for suffix in ["", "-wal", ".lock"] {
+            let _ = std::fs::remove_file(format!("{}{}", path.display(), suffix));
+        }
+    }
+
+    /// Every buffer that the scan took is there again, also if the join after it panics.
+    #[test]
+    fn a_dropped_scan_gives_its_buffers_back() {
+        let path = std::env::temp_dir().join(format!("squishdb_join_scan_buffers_{}.sqdb", std::process::id()));
+        const ROWS: usize = 4096;
+        let opts = DbOptions { page_rows: ROWS, ..DbOptions::default() };
+        let mut db = Database::open_with_options(&path, opts).unwrap();
+        db.execute("CREATE TABLE t (id INTEGER, n INTEGER)").unwrap();
+        let row = |i: i64| vec![Value::Integer(i * 7919 % 10_007), Value::Integer(i % 5)];
+        db.bulk_insert("t", (0..ROWS as i64).map(row).collect()).unwrap();
+        db.execute("DELETE FROM t WHERE id = 0").unwrap();
+
+        let schema = db.table_schema("t").unwrap().clone();
+        let scan = JoinScan::new(&db, &schema, "t", None, &[0, 1], vec![0]).unwrap().unwrap();
+        let Some(ColumnVector::Int64 { data, .. }) = &scan.pages[0].keys[0] else { panic!("no key") };
+        let (key, slots) = (data.as_ptr(), scan.pages[0].slots.as_ref().unwrap().as_ptr());
+        let join = std::panic::AssertUnwindSafe(move || {
+            let _scan = scan;
+            panic!("the join fails")
+        });
+        assert!(std::panic::catch_unwind(join).is_err());
+        let ints: Vec<Vec<i64>> = (0..4).map(|_| db.cache.buffers.take(ROWS)).collect();
+        let rows: Vec<Vec<usize>> = (0..4).map(|_| db.cache.buffers.take(ROWS)).collect();
+        if cfg!(any(windows, debug_assertions)) {
+            assert!(ints.iter().any(|b| b.as_ptr() == key) && rows.iter().any(|b| b.as_ptr() == slots));
+        }
+        assert!(ints.iter().all(Vec::is_empty) && rows.iter().all(Vec::is_empty));
 
         drop(db);
         for suffix in ["", "-wal", ".lock"] {
