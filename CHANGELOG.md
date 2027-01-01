@@ -4,6 +4,21 @@ All notable changes to SquishDB are listed here. The format follows Keep a Chang
 
 ## [Unreleased]
 
+## [0.6.0-alpha.7] - 2027-01-01
+
+This release makes joins on Windows, text searches and some filters faster. It does not change the file format or the results of queries. It writes format 5 (`SQSHDB05`), as every release since `v0.5.0-alpha.1` does, and those releases can open its files. It upgrades `SQSHDB04` files when it opens them for writing. That upgrade cannot be reversed, so copy such a file first.
+
+### Changed
+
+- Over the 74 real workload queries, a query takes 4 to 5% less time than in `v0.6.0-alpha.6` on average, on the same four Linux and three Windows runners ([run](https://github.com/F1nnD3v/squishdb/actions/runs/53203566773)). The next four entries come from the same run.
+- On Windows, queries with joins take less time, because a join keeps its buffers for the next query. TPC-H Q3, Q5, Q14 and Q19 take 22 to 31% less. Linux does not gain from this. An idle connection can hold about 6 MiB more (#267).
+- `LIKE '%text%'` takes less time on texts longer than 16 bytes. ClickBench Q21 and Q22 take 30 to 33% less on Linux and 16 to 23% less on Windows (#269).
+- `MIN` and `MAX` of integer columns without NULLs take less time. ClickBench Q7 takes 28 to 36% less on Linux and 15 to 28% less on Windows. A separate test on an Apple M1 found no change (#269).
+- Queries that read TEXT columns with a dictionary take less time. An equality filter on such a column of the taxi data takes 11 to 23% less (#269).
+- Some queries can take longer, depending on the CPU and the build. Grouping the taxi data by hour took 5% longer on a Linux AMD EPYC 7763. A full scan of the taxi data took 10% longer on a Windows AMD EPYC 7763, in an earlier test of the `MIN` and `MAX` change alone.
+- Building SquishDB needs Rust 1.83, or 1.88 with the `arrow` or `parquet` feature. The guide said 1.75, which no longer worked (#273).
+- The README, guide and site have benchmark results measured at commit 04f6ffa. SquishDB beats SQLite on all 74 real workload queries that ran and DuckDB on 49 of them. It cannot run 13 other queries (#275).
+
 ## [0.6.0-alpha.6] - 2026-12-31
 
 This release makes `import-bin` faster and use less memory. It writes format 5 (`SQSHDB05`), as every release since `v0.5.0-alpha.1` does, and those releases can open its files. It upgrades `SQSHDB04` files when it opens them for writing. That upgrade cannot be reversed, so copy such a file first.
