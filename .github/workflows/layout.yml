@@ -25,10 +25,9 @@ jobs:
             L=$W/lay/link.cmd; export PY=$(python -c "import sys;print(sys.executable)") LLD=$(rustc --print sysroot | tr '\\' '/')/lib/rustlib/x86_64-pc-windows-msvc/bin/rust-lld.exe
             export REAL_LINK=$("/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe" -latest -products '*' -find 'VC/Tools/MSVC/**/Hostx64/x64/link.exe' | tail -1 | tr -d '\r'); echo "$REAL_LINK"
           fi
-          git checkout -q 5ecce06 -- src
-          one() { # name, seeds, prefix, flags. The same source and path every time.
-            LAY_NAME=$1 SEEDS=$2 PRE=$3 cargo rustc --release --locked --lib --target-dir t -- -C linker=$L $4 2>&1 | grep -E "^error|Finished" -A30; ls -l out/$1/*squishdb.{so,dll} 2>/dev/null || true; }
-          one fun 6 a "-C llvm-args=-align-all-functions=6"; one loop 6 l "-C llvm-args=-x86-experimental-pref-innermost-loop-alignment=5"; one main "" s ""; rm -rf out/fun out/loop out/a0 out/l0; cargo build --release --locked --bin squishdb --target-dir t 2>&1 | tail -1
+          one() { # name, commit, prefix. The same path every time.
+            git checkout -q $2 -- src; LAY_NAME=$1 SEEDS=8 PRE=$3 cargo rustc --release --locked --lib --target-dir t -- -C linker=$L 2>&1 | grep -E "^error|Finished" -A30; ls -l out/$1/*squishdb.{so,dll} 2>/dev/null || true; }
+          one new $(head -1 lay/run.txt) n; one main 7ec799e s; rm -rf out/s0 out/n0; cargo build --release --locked --bin squishdb --target-dir t 2>&1 | tail -1
           cp t/release/squishdb$([ $RUNNER_OS = Windows ] && echo .exe) out/cli/; mkdir out/copy; cp out/main/* out/copy/; [ $RUNNER_OS = Windows ] || true
           find out -name "*.pdb" -delete; ls -la out/*
       - uses: actions/upload-artifact@v4
@@ -38,7 +37,7 @@ jobs:
     if: always()
     strategy:
       fail-fast: false
-      matrix: { include: [{os: ubuntu-latest, n: 1}, {os: ubuntu-22.04, n: 2}, {os: ubuntu-latest, n: 3}, {os: windows-latest, n: 4}, {os: windows-2022, n: 5}, {os: windows-latest, n: 6}] }
+      matrix: { include: [{os: ubuntu-latest, n: 1}, {os: ubuntu-22.04, n: 2}, {os: ubuntu-latest, n: 3}, {os: ubuntu-22.04, n: 4}, {os: windows-latest, n: 5}, {os: windows-2022, n: 6}] }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 150
     defaults: { run: { shell: bash } }

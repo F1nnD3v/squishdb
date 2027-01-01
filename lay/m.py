@@ -4,9 +4,9 @@ def digest(rows, sql):
     """Bit for bit. The order counts only if the outer query has an ORDER BY."""
     rows = [repr([x.hex() if isinstance(x, float) else x for x in row]) for row in rows]
     return hashlib.sha1("\n".join(rows if sql.rfind(" ORDER BY ") > sql.rfind(" FROM ") else sorted(rows)).encode()).hexdigest()
-WIN = os.name == "nt"; FILE = "squishdb.dll" if WIN else "libsquishdb.so"
+WIN = os.name == "nt"; FILE = "squishdb.dll" if WIN else "libsquishdb.dylib" if sys.platform == "darwin" else "libsquishdb.so"
 ROUNDS, SAMPLES = int(os.environ.get("ROUNDS", 7)), 8
-FOCUS = [("clickbench", q) for q in ("Q3", "Q7", "Q21", "Q22", "Q24")] + [("nyc-taxi", "text equality on store_and_fwd_flag"), ("flights", "text equality on dest"), ("tpch", "Q1")]
+FOCUS = [tuple(x.split("/", 1)) for x in open("lay/focus.txt", encoding="utf8").read().split("\n") if x]
 if sys.argv[1:2] == ["w"]:
     sys.path[:0] = ["benchmarks", "bindings/python"]; from latency import open_engine
     _, execute, fetch, *_ = open_engine("squishdb", sys.argv[2])
