@@ -4,7 +4,7 @@ This guide covers `v0.6.0-alpha.6`. The examples use `./target/release/squishdb`
 
 ## Prerequisites and installation
 
-SquishDB compiles as pure Rust with three crate dependencies (`brotli`, `flate2`, `crc32fast`) and no C toolchain. Install Rust 1.75 or newer from [rustup.rs](https://rustup.rs).
+SquishDB compiles as pure Rust with three crate dependencies (`brotli`, `flate2`, `crc32fast`) and no C toolchain. Install Rust 1.83 or newer from [rustup.rs](https://rustup.rs).
 
 ### Install the released CLI with Cargo
 
@@ -370,7 +370,7 @@ Exports, `export-bin` included, read the table page by page, so memory use does 
 
 Page metadata loads when the database opens and still grows with the file.
 
-CSV and TSV work in the default build with no extra crates. Parquet and Arrow IPC require optional Cargo features:
+CSV and TSV work in the default build with no extra crates. Parquet and Arrow IPC require optional Cargo features and Rust 1.88 or newer:
 
 ```bash
 cargo build --release --features arrow         # Arrow IPC only

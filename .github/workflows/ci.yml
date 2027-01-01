@@ -23,6 +23,13 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
+      # Oldest supported Rust, the same as rust-version in Cargo.toml. `+1.83.0` leaves the default toolchain alone.
+      - name: Check the library and the program with Rust 1.83
+        if: runner.os == 'Linux'
+        run: |
+          rustup toolchain install 1.83.0 --profile minimal --no-self-update
+          cargo +1.83.0 check --locked --target-dir "$RUNNER_TEMP/rust-1.83"
+
       - name: Cache Cargo registry & build
         uses: actions/cache@v4
         with:
