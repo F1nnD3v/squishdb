@@ -12,7 +12,7 @@ Rules marked **Proposal** need a decision from the project owner before 1.0. The
 | File format version | Superblock bytes 0 to 12 | The bytes on disk change in a way that an older release cannot read |
 | Binding ABI | `include/squishdb.h` | A C function, struct, or constant changes |
 
-One file format can span many crate versions. Every published release so far (`v0.5.0-alpha.1` to `v0.6.0-alpha.6`) writes format 5.
+One file format can span many crate versions. Every published release so far (`v0.5.0-alpha.1` to `v0.6.0-alpha.7`) writes format 5.
 
 **Proposal.** From 1.0, a patch release never changes the file format or the C ABI. A minor release may add a format version or C functions. Removing or changing a C function needs a major release.
 
@@ -22,7 +22,7 @@ One file format can span many crate versions. Every published release so far (`v
 |---|---|---|---|
 | `v0.4.0-alpha.1` (no published binary) | Read, write | Refuses | Refuses |
 | `v0.5.0-alpha.1` to `alpha.3` | Do not use, see below | Read, write | Refuses |
-| `v0.6.0-alpha.1` to `alpha.6` | Read, upgrade | Read, write | Refuses |
+| `v0.6.0-alpha.1` to `alpha.7` | Read, upgrade | Read, write | Refuses |
 | Current source | Read, upgrade | Read, write | Refuses |
 
 "Refuses" means that the open returns an error and leaves the main file and the WAL unchanged. The only write is the empty lock sidecar.
